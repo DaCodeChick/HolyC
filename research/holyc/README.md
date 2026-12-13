@@ -1,0 +1,76 @@
+# HolyC — Research Corpus
+
+**Purpose.** Implementation-agnostic, evidence-backed research into the HolyC programming
+language as implemented by the TempleOS toolchain, using `~/Documents/GitHub/TempleOS`
+as the single authoritative, immutable reference. This corpus documents language
+semantics, and explicitly separates them from compiler internals, runtime requirements,
+operating-system dependencies, and architecture-specific behavior.
+
+**Reference repository.**
+`~/Documents/GitHub/TempleOS`
+- Revision: `c26482bb6ad3f80106d28504ec5db3c6a360732c`
+- Commit: `c26482b Fix corrupted Compiler.BIN, remove files that were not present in the final snapshot`
+- Date: 2020-02-24
+- The repository is **read-only** for the purposes of this corpus. Nothing under
+  `research/holyc/` modifies, rewrites, or depends on any change to the reference tree.
+
+**How to read this corpus.**
+- Facts are tagged inline as **Verified** (confirmed by authoritative source or
+  reproducible inspection), **Source-derived** (directly supported by inspected source),
+  **Inferred** (reasoned from evidence), **Proposed** (recommended decision, not established),
+  or **Unresolved** (insufficient evidence).
+- Every consequential claim carries a source reference: file path, symbol, and line range.
+- Examples are quoted or adapted from the reference tree; they are illustrative, not
+  guaranteed to compile in isolation.
+- Architecture-specific behavior is called out explicitly and isolated in
+  `13-architecture-portability.md`. Nothing here should be read as "HolyC is an x86-64 language";
+  the *language* is not, the *implementation* is.
+
+**Corpus map**
+
+| # | Document | Contents |
+|---|----------|----------|
+| 01 | [01-overview.md](01-overview.md) | What HolyC is, design philosophy, scope vs C/C++, repository/toolchain orientation |
+| 02 | [02-lexical-grammar.md](02-lexical-grammar.md) | Lexer, tokens, identifiers, numbers, strings, char constants, comments, keywords, directives, `$$`, preprocessing semantics |
+| 03 | [03-types-classes-layout.md](03-types-classes-layout.md) | Built-in types, classes, unions, arrays, memory layout, alignment, member offsets, `$$=`, meta-data, `sizeof`/`offset`, `lastclass` |
+| 04 | [04-operators-expressions.md](04-operators-expressions.md) | Operator set, precedence, associativity, expressions, unary/binary/postfix, `$$`, casts, `defined()`, short-circuit, range comparisons |
+| 05 | [05-statements.md](05-statements.md) | Statements: blocks, if/else, for/while/do, switch (incl. sub-switch, null cases, ranges, unbound), goto, return, break, `lock{}`, `no_warn`, `try/catch`, asm blocks, labeled statements |
+| 06 | [06-functions-scoping-linkage.md](06-functions-scoping-linkage.md) | Function declarations/definitions, return types, default args (incl. non-trailing), `...`/`argc`/`argv`, `static`, `public`, `extern`/`import`/`_extern`/`_import`, `_intern`, scoping rules, hash-table sym tables, `lastclass` |
+| 07 | [07-calling-conventions.md](07-calling-conventions.md) | Argument passing (stack, caller-cleanup), return in RAX, `RET1`/`argpop`/`noargpop`, reg-var conventions, clobber masks, `interrupt`/`haserrcode`, calling external/JIT/AOT, `Call()`, `LastFun`, frame layout |
+| 08 | [08-compile-time-execution.md](08-compile-time-execution.md) | `#exe {}` blocks, `StreamPrint`/`StreamExePrint`, compile-time execution semantics, `Option()`, JIT vs AOT, `.PRJ` → `.BIN`, hash-table semantics, `Cmp`/`ExePrint`/`ExeFile` |
+| 09 | [09-exceptions-reflection.md](09-exceptions-reflection.md) | `throw`/`try`/`catch`, `Fs->except_ch`, `Fs->catch_except`, `PutExcept`, `Caller`, reflection (`ClassRep`, `DocForm`, `MemberMetaData`), `sizeof`/`offset`, `$$` in classes |
+| 10 | [10-assembly.md](10-assembly.md) | Integrated asm: syntax, opcodes, labels, `USE16/32/64`, `ALIGN`, `ORG`, `DU8/16/32/64`, `DUP()`, `BINFILE`, `IMPORT`, `LIST/NOLIST`, `.BIN` format, `RET1`, `$$`, `@@` local labels, exports |
+| 11 | [11-semantics-edge-cases.md](11-semantics-edge-cases.md) | Signedness/width rules, shifts, floats, `Carry`, undocumented behavior, quirks, warnings/errors, `no_warn`, function flags |
+| 12 | [12-runtime-architecture.md](12-runtime-architecture.md) | Runtime requirements, OS dependencies, architecture (x86-64), ring-0, identity-mapped memory, heap/code-heap, JIT/AOT, .BIN loading, boot, tasks/threads, multi-core, interrupts |
+| 13 | [13-architecture-portability.md](13-architecture-portability.md) | Which behaviors are language-intrinsic vs implementation-specific, portability constraints, instruction-set/register/width/endianness/alignment/calling-convention/memory-ordering/hardware assumptions |
+| 14 | [14-compiler-pipeline.md](14-compiler-pipeline.md) | Compiler architecture: Lex → Prs → Opt → Back → Asm, intermediate codes, optimization passes, AOT/JIT paths, data structures |
+| 15 | [15-examples.md](15-examples.md) | Minimal, documented HolyC examples demonstrating documented behavior |
+
+**Appendix index**
+- [appendices/operator-precedence.md](appendices/operator-precedence.md) — authoritative precedence table from `Compiler/CompilerA.HH` (PREC_*) + `Compiler/PrsExp.HC` (associativity)
+- [appendices/tokens-keywords.md](appendices/tokens-keywords.md) — full token and keyword lists
+- [appendices/asm-opcode-categories.md](appendices/asm-opcode-categories.md) — asm opcode families (summary)
+
+**Provenance and fidelity.** All references cite `Compiler/`, `Kernel/`, `Adam/`, `Demo/`, `Doc/`, and `Kernel/KernelA.HH` of the reference tree. No claim is made beyond the inspected sources. Where the docs and the compiler disagree (e.g. float handling, the "no F32" note), the discrepancy is recorded, not smoothed over.
+
+**Discrepancies and open questions**
+
+The following discrepancies between the documentation and the compiler were recorded
+during research and are documented in the relevant section:
+
+1. **`sizeof`/`offset` levels** — `Doc/HolyC.DD` says both accept one level of member
+   vars; the source in `Compiler/PrsExp.HC` (`PrsSizeOf()` vs `PrsOffsetOf()`)
+   allows `offset()` to accept multiple levels.
+2. **F32** — `Doc/HolyC.DD` says "no F32 float"; `Compiler/CInit.HC` and
+   `Kernel/KernelA.HH` list `F32`/`UF32` in the internal types table (as "Not
+   implemented"/"Fictitious"). The doc is the intended semantics; the source is
+   aspirational.
+3. **`#define` directives and `#ifdef`/`#ifndef`** — the doc lists `#define` as a
+   preprocessing directive; the source treats `#define` as a lexical extension, not
+   a separate preprocessor pass.
+4. **`lock{}`** — `Doc/HolyC.DD` says "a little shoddy"; the source applies `LOCK`
+   prefixes to *relevant* instructions only.
+5. **`try`/`catch`** — the doc says the `interrupt` flag is set on the try/catch
+   function; this is not visible in the docs and is source-derived.
+6. **`#exe {}` block visibility** — the docs say the `#exe` block can be used in
+   `#ifjit` blocks; the source uses the `CmpJoin()` path.
