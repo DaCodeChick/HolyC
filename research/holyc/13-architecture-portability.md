@@ -147,4 +147,8 @@ RBP, RSI, RDI, R10-R15 because the compiler uses these for reg vars."
 - The `RET1` opcode is an x86-specific extension (`RET imm`).
 - The `IRET` opcode is an x86-specific extension.
 - The `lock{}` feature applies `LOCK` prefixes to code — an x86-specific feature.
-- The `Carry` built-in function returns the CPU carry flag — an x86-specific feature.
+- The `Carry` built-in function (`_intern IC_CARRY`, `KernelB.HH`:251) returns
+  the CPU carry flag — an x86-specific feature; flag adjacency between the
+  producing operation and the read is an implicit IC-machine contract
+  (attribution corrected 2026-12-12, see `AUDIT.md` §7; earlier text cited
+  `KernelA.HH` in error).

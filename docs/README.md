@@ -3,7 +3,9 @@
 **Status:** for review. No implementation has begun. Nothing in these documents
 has been executed or benchmarked; backend and toolchain facts marked
 *verify-at-M0* derive from model knowledge and must be confirmed before the
-first milestone closes.
+first milestone closes. A **critical verification pass** (`05`) re-checked the
+architecture against the corpora and reference trees line-by-line and revised
+`01`–`04` accordingly (including two corrections to the research corpus itself).
 
 **Companion material.** All language facts cited here come from the research
 corpus, which is the authoritative semantic baseline:
@@ -27,7 +29,8 @@ corpus, which is the authoritative semantic baseline:
 | 01 | [01-architecture.md](01-architecture.md) | Design drivers from the corpus, compiler stages, crate boundaries, IR design, dialect handling, runtime/OS/architecture layering, ABI & entry decisions, diagnostics, licensing & provenance |
 | 02 | [02-backend-evaluation.md](02-backend-evaluation.md) | Requirement extraction, Cranelift vs LLVM vs custom codegen evaluation, inline-asm integration analysis, recommendation and fallback triggers |
 | 03 | [03-conformance-and-testing.md](03-conformance-and-testing.md) | Test strategy, corpus-ID → milestone mapping, harness design, evidence-class handling, negative/differential testing, CI gates |
-| 04 | [04-roadmap.md](04-roadmap.md) | Milestones M0–M8 with conformance gates and exit criteria, deferred features, unresolved-research mapping, open questions for reviewers |
+| 04 | [04-roadmap.md](04-roadmap.md) | Milestones M0–M8 with conformance gates and exit criteria, deferred features (+ design-now constraints), unresolved-research mapping, open questions for reviewers |
+| 05 | [05-critical-verification.md](05-critical-verification.md) | Verification pass over the nine review areas: island semantics, assembler necessity, conversion model, diagnostic classes, top-level execution, ABI separation, target parity, exception fidelity, deferred-feature constraints; corpus corrections applied |
 
 ## Key decisions at a glance
 
@@ -36,22 +39,28 @@ corpus, which is the authoritative semantic baseline:
 | D1 | One parameterized frontend (HolyC + ZealC dialects); dialect constants vs compiler options separated | `ZC-DIFF-13` core-language invariance; parsers/back ends are structural 0-diffs after rename normalization (`../research/zealc/01` §4) |
 | D2 | Stage pipeline: lexer-with-directives → parser → sema → MIR → Cranelift IR → Cranelift backend | Corpus `02`,`05`,`06`,`14`; IC machine treated as compiler-internal, not semantics (`08`,`14`) |
 | D3 | Custom typed MIR; no SSA framework, no custom optimizer; Cranelift's optimizer used as-is | Avoid unnecessary abstractions; language is integer/syscall-centric |
-| D4 | Exceptions as **software frames** compatible with the documented CExcept model, not native unwinding | `HC-STM-12…15`; `TempleOS/Compiler/CExcept.HC` state machine is compiler/runtime-cooperative, backend-portable |
-| D5 | Platform C ABI for all functions and externs; internal HolyC ABI (doc 07) recorded as non-observable implementation detail | Corpus `07`, `13` (portability analysis) |
-| D6 | Inline asm: built-in x86-64 assembler (`holyc-asm`), blocks emitted as out-of-line raw-code islands called through save/restore stubs; x86-64 targets only | Doc `10`; Cranelift has no asm injection; byte-faithful encodings incl. U3/U10 quirks |
+| D4 | Exceptions as **library-level KExcept-compatible machinery** (compiler emits `SysTry`/`SysUntry` + label placement; `holyc-runtime` implements the documented state machine), not native unwinding and not heavyweight MIR frames | `HC-STM-12…15`; `TempleOS/Kernel/KExcept.HC` re-verified line-level (`05` Area 8) |
+| D5 | Platform C ABI for all functions and externs, with explicit separation rules (FP prologues everywhere, hidden argc/argv variadic vectors, caller-side default materialization, class values ≤8 B scalar / >8 B sret); internal HolyC ABI recorded as non-observable | Corpus `07`, `13`; `_extern`/`_import` are C bindings (`06` §6.12); `05` Area 6 |
+| D6 | Inline asm: **custom assembler required** (the asm language is non-standard by design — "They're not standard…"; permissiveness must not be inverted); blocks emitted as out-of-line raw-code islands (save all GP+rflags, adjacent-block fusion, FP prologues) with T-class constraints; x86-64 targets only | Doc `10`, `Doc/Asm.DD`; `05` Areas 1–2 |
 | D7 | JIT via Cranelift JIT; AOT via Cranelift object emission + system linker; HolyC-style relocatable module formats (TOSB/ZXE) deferred | `08`, `12`; module format fully documented (`../research/zealc/04`) for later |
 | D8 | `#exe {}` compile-time execution deferred (JIT-reuse design sketch only); `#assert`/`#if*`/`#include`/`#define` are in-scope lexer-level features | Corpus `02` §2.10; no `HC-*` requirement covers `#exe` execution |
-| D9 | Structured diagnostics with stable condition IDs mapped to the 82 documented conditions; per-dialect message templates; `no_warn` scoping | `ZC-DIFF-08/09/10`; `HC-ERR-*`; `05` (`no_warn`) |
+| D9 | Four diagnostic classes (D language / C compiler-original / R runtime / T target-capability); permissiveness rule: no new warnings beyond catalogued conditions by default | `ZC-DIFF-08/09/10`; `HC-ERR-*`; `05` Area 4 |
 | D10 | Four-layer separation: permissive `no_std` language runtime / host-OS externs (embedder-provided) / compiler host services / target layer with capability table | Requirements; corpus `12`, `13`, `HC-ARC-*` |
 | D11 | License split: compiler crates **AGPL-3.0-only**; `holyc-runtime` **MIT OR Apache-2.0**; no TempleOS/ZealOS code incorporated; conformance tests are original minimal programs | Requirement; repo `LICENSE` is the unmodified AGPL-3.0 text |
+| D12 | **Top-level statements auto-execute** (synthetic init block; JIT runs after compile, AOT at startup); no mandatory entry symbol — `--entry` optional | `Doc/Glossary.DD` (**Verified**); `05` Area 5 — retracts the original `--entry`-required design |
+| D13 | Deterministic value/conversion model: truncate-on-store, extend-on-load, 64-bit evaluation, signedness-driven shifts; `i4` reg-retention example advisory **[U]** | `Doc/HolyC.DD` via `holyc/11` §11.1; `05` Area 3 |
+| D14 | Both x86-64 and AArch64 first-class from M3 (first codegen); x86-only surface confined to the capability table | `05` Area 7 |
+| D15 | Flag-model builtins (`Carry`/`GetRFlags`/`GetRBP`/`SetRFlags`) via flag-adjacent fusion islands on x86-64; T-class elsewhere — cross-backend gap, not an LLVM fallback trigger | `KernelB.HH`:251–254, `OptPass789A.HC`:748–765; `05` Area 3 |
 
 ## Reading guide for reviewers
 
+- What changed after the critical review, and why → `05-critical-verification.md`
+  (nine areas, each with evidence and verdict).
 - Semantic fidelity questions → `01-architecture.md` §2 (every design driver
   carries a corpus citation and an evidence tag).
-- Backend choice → `02-backend-evaluation.md` §7 (recommendation) and §4
+- Backend choice → `02-backend-evaluation.md` §6 (recommendation) and §4
   (inline-asm integration, the least-settled area).
 - "What does *tested* mean here" → `03-conformance-and-testing.md` §1: every
   expected result in the corpus is **Source-derived**, not experimentally
   verified; the harness records that status explicitly.
-- Decisions needing your input → `04-roadmap.md` §5 (Q1–Q8).
+- Decisions needing your input → `04-roadmap.md` §5 (Q1 resolved; Q2–Q12 open).

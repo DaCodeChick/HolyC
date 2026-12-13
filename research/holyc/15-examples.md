@@ -63,6 +63,13 @@ U0 BigCnt()
 BigCnt;
 ```
 
+> Attribution note (architecture-verification pass, 2026-12-12): `Carry` is
+> an `_intern IC_CARRY` builtin declared at `Kernel/KernelB.HH`:251 (an
+> earlier text elsewhere in this corpus cited `KernelA.HH` in error — see
+> `AUDIT.md` §7). Its correctness depends on flag adjacency between
+> `lo+=1<<58` and `hi+=Carry`; the demo's own header comment says
+> "Unassemble to make sure it is right".
+
 ## 15.3 Sub-switch
 
 From `Demo/SubSwitch.HC`:

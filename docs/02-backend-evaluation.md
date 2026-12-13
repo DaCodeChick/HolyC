@@ -12,8 +12,8 @@ see §8).
 | R1 | Generate correct code for x86-64 **and** AArch64 | requirement statement; F16 (`holyc/13`) | must |
 | R2 | In-process JIT with fast startup (HolyC culture is compile-and-run; the reference compiler JITs) | `holyc/08`, `holyc/12`, `HC-ARC-*` | must |
 | R3 | AOT native object emission, linkable with a system toolchain | requirement statement | must |
-| R4 | Software exception frames (§01 §5.4) — **no** native unwinding needed; the CExcept model is compiler/runtime-cooperative **[S]** `holyc/09`, `HC-STM-12…15` | corpus | must |
-| R5 | Raw x86-64 inline asm with byte-faithful encodings, quirks included (U3, U10), emitted as islands around Cranelift-style IR code | `holyc/10`, `zealc/03`, U3/U10 | must (x86-64 only) |
+| R4 | Library-level exception model (§01 §5.4, revised) — **no** native unwinding needed; the reference mechanism is KExcept library code + `SysTry`/`SysUntry` compiler emission **[S]** `holyc/09` (re-verified), `HC-STM-12…15` | corpus | must |
+| R5 | Raw x86-64 inline asm with byte-faithful encodings, quirks included (U3, U10), emitted as islands around Cranelift-style IR code. **The asm language is non-standard** ("They're not standard … will not report certain invalid forms", `Doc/Asm.DD`): custom parsing required regardless of backend; permissiveness (silent acceptance of invalid forms) must not be inverted by an external assembler | `holyc/10`, `zealc/03`, U3/U10; verification pass `05` Area 2 | must (x86-64 only) |
 | R6 | Full control of packed-aggregate layout (classes packed; no bit fields) | F5 **[S]** | must — but layout is *our* job in any backend (aggregates never reach the backend, §01 §5.2) |
 | R7 | F64 arithmetic only (no F32); C-like float semantics as documented | F6 **[S]** | must |
 | R8 | `PopCount`: instruction where available, software fallback otherwise; no CPUID gating in either reference tree (U4 resolved) | F12 **[S]**, `zealc/03` | must |
@@ -21,6 +21,7 @@ see §8).
 | R10 | Integer/syscall-centric code: no heavy vectorizer or loop-optimizer needed for v1; correctness of scalar codegen dominates | `holyc/12`, `holyc/13` | context |
 | R11 | Dependency weight, build simplicity, Rust-native toolchain, auditability, Edition-2024 alignment | requirement statement | must |
 | R12 | Debug info beyond symbol names | none in corpus (language documents no debug format) | won't-have (v1) |
+| R13 | Flag-model builtins (`Carry`, `GetRFlags`, `GetRBP`, `SetRFlags` — `_intern IC_*`, `KernelB.HH`:251–254; IC machine models an implicit flag contract, `OptLib.HC`:260–268) | F24; verification pass `05` Area 3 | must on x86-64 (best-effort), T-class elsewhere |
 
 Note what is *not* required: native unwind tables (R4 removes the usual
 LLVM ace), DWARF (R12), LTO/PGO (out of scope), SIMD intrinsics beyond
@@ -50,8 +51,9 @@ whatever asm provides, cross-endian or non-LP64 targets (F16).
 | R1 | ✅ both ISAs | AArch64 backend mature for LP64-LE **[V]** |
 | R2 | ✅ | `cranelift-jit` is the design center; finalize-to-buffer + symbol resolution fits our host-resolver hook (§01 §6.2) |
 | R3 | ⚠️ usable | `cranelift-object` emits ELF/Mach-O/COFF **[V]**; maturity is moderate — M0 verification task; fallback: JIT-compile-then-dump is *not* acceptable, system-`cc` linking path must be proven at M5 |
-| R4 | ✅ | software frames need zero backend support; Cranelift's *lack* of native EH is irrelevant (and avoids importing DWARF semantics that would be less faithful) |
-| R5 | ⚠️ no asm injection | Cranelift cannot inject raw bytes mid-function. Mitigation (§4): out-of-line islands + save/restore stubs + direct calls — works with stock Cranelift because an island is just an out-of-line code blob reached by a call. Constraint: islands are statement-granular; `RET1`/`argpop`-style frame interaction inside asm is constrained and tested |
+| R4 | ✅ | the library-level exception model needs zero backend support; Cranelift's *lack* of native EH is irrelevant (and avoids importing DWARF semantics that would be less faithful) |
+| R5 | ⚠️ no asm injection | Cranelift cannot inject raw bytes mid-function. Mitigation (§4): out-of-line islands + save/restore stubs + direct calls + adjacent-block fusion — works with stock Cranelift because an island is just an out-of-line code blob reached by a call. Constraints (T-class diagnostics): RET/IRET/RET1 and jmp-out in islands, USE16/32, absolute-RSP assumptions; `$$`-in-asm is island-local |
+| R13 | ⚠️ no flag model | Cranelift IR has no flag values. Mitigation (§01 §7.5): flag-adjacent fusion islands on x86-64 (`add; setc al; and eax,1` as one raw blob); non-adjacent uses get T-class warnings. **LLVM has the same gap** (no flags as IR values) — not a differentiator |
 | R6 | ✅ | we own layout; MIR lowers aggregates to scalar ops before Cranelift IR |
 | R7 | ✅ | f64 ops, documented float semantics implemented in lowering; Cranelift float behavior is IEEE — matches HolyC F64 expectations as documented (`holyc/11`); float edge conformance tests at M3+ |
 | R8 | ✅ | Cranelift has a `popcnt`-class opcode or it lowers to a runtime call/software sequence **[V]**; capability table picks instruction vs fallback; software fallback is always available, so this is never a blocker |
@@ -72,7 +74,7 @@ in IR is minimal (we never use it — by design).
 | R1 | ✅ | both ISAs, best-in-class |
 | R2 | ⚠️ | JIT possible (ORC/MCJIT) but heavyweight; startup and process-integration cost |
 | R3 | ✅ best | object emission via `llc`/clang driver; however this pulls a C++ toolchain into the build/deploy story |
-| R4 | ✅ | software frames still our choice for faithfulness; native unwind available but *unused* |
+| R4 | ✅ | the library-level exception model remains our choice for faithfulness; native unwind available but *unused* |
 | R5 | ⚠️ | inline-asm *strings* exist, but HolyC asm is raw register-level text with its own operand syntax and quirk encodings; mapping it onto LLVM's constraint model loses byte fidelity (U3/U10) and adds a translation layer. MC-level raw emission is possible but means driving LLVM's MC layer directly — deep FFI |
 | R6/R7/R8 | ✅ | trivially |
 | R9 | ✅ | (frontend concern) |
@@ -105,10 +107,13 @@ backend can meet.
 
 ## 4. Inline-asm integration analysis (the decisive technical risk)
 
-The requirement (R5/F11): HolyC `asm{}` blocks contain raw x86 instructions
-with register-level operand syntax, intra-block flags flow, fall-through to
-the next statement, and documented encoder quirks (U3, U10) that are part of
-the observable artifact for anyone comparing emitted bytes.
+The requirement (R5/F11, refined by the verification pass `05` Areas 1–2):
+HolyC `asm{}` blocks contain raw x86 instructions in a **non-standard**
+opcode language with register-level operand syntax, intra-block flags flow,
+fall-through to the next statement, a documented register-preservation
+contract (preserve RBP/RSI/RDI/R10–R15; free to clobber RAX/RBX/RCX/RDX/R8/R9
+— `Doc/GuideLines.DD`), and documented encoder quirks (U3, U10) that are part
+of the observable artifact for anyone comparing emitted bytes.
 
 Analysis of the three integration strategies:
 
@@ -120,19 +125,30 @@ Analysis of the three integration strategies:
    layer could do this; Cranelift cannot; custom could. Even with LLVM this
    means driving MC directly (FFI-heavy) because HolyC asm text is not LLVM
    asm-string syntax.
-3. **Out-of-line islands + stubs** (chosen, **[P]**): each `asm{}` block is
-   assembled by `holyc-asm` into a raw blob; codegen emits a call to an
-   out-of-line stub that saves all volatile GP registers + `rflags`, jumps to
-   the blob, and restores on completion. Intra-block flags/registers work
-   natively (the blob is real machine code with real fixups). Cross-statement
-   register/flag preservation is *stronger* than the reference (which does
-   not model EFLAGS across ICs — **[I]**, flagged for ground truth). Works
-   with stock Cranelift: an island is a separate code location reached by a
-   normal call; the JIT/AOT pipelines need no backend extension. Constraint:
-   statement granularity — asm that assumes it is inlined into the caller's
-   frame (`RET1`, `argpop`, direct stack-frame manipulation) is documented as
-   constrained, with dedicated conformance tests; `holyc/10`'s examples are
-   the test seed.
+3. **Out-of-line islands + stubs** (chosen, **[P]**, refined by `05` Area 1):
+   each `asm{}` block is assembled by `holyc-asm` into a raw blob;
+   codegen emits a call to an out-of-line stub that saves **all GP
+   registers + `rflags`** (stronger than the documented contract — compliant
+   code unaffected; contract violations protected instead of corrupting reg
+   vars; leniency divergence documented), jumps to the blob, and restores.
+   Intra-block flags/registers work natively (real machine code, real
+   fixups). Works with stock Cranelift: an island is a separate code location
+   reached by a normal call; JIT/AOT pipelines need no backend extension.
+   Refinements from the verification pass:
+   - **Frame-pointer prologues everywhere** (documented reference frame
+     layout `PUSH RBP; MOV RBP,RSP`) → island code reaches locals/args via
+     RBP exactly as inline code does; the RBP chain also backs `Caller(i)`.
+   - **Adjacent-block fusion**: consecutive blocks in one basic block merge
+     into a single island, preserving the register/flag flow the reference's
+     in-place `IC_ASM` emission gives them.
+   - **T-class constraints**: RET/IRET/RET1 and jumps out of the island
+     rejected (they would act on the stub, not the function); USE16/USE32
+     rejected in-function (image-mode concern, deferred); `$$`-in-asm
+     island-local; stack balanced by the stub; XMM not saved by default
+     (contract silent; Q11).
+   - Precedent: the reference itself compiles blocks separately
+     (`CmpJoin(cc,CMPF_ASM_BLK)` → `IC_ASM`) — islands differ in placement,
+     not unit.
 
 This strategy is backend-neutral (would work with LLVM or custom too) and
 keeps `holyc-asm` independently testable with byte-level goldens
@@ -145,8 +161,9 @@ keeps `holyc-asm` independently testable with byte-level goldens
 | R1 x86-64 + AArch64 | ✅ | ✅ | ✅ (years of work) |
 | R2 JIT | ✅ design center | ⚠️ heavy | build-it |
 | R3 AOT objects | ⚠️ verify `cranelift-object` | ✅ best | build-it |
-| R4 software exceptions | ✅ (no support needed) | ✅ (unused) | ✅ |
+| R4 library-level exceptions | ✅ (no support needed) | ✅ (unused) | ✅ |
 | R5 asm islands | ✅ via §4 design | ⚠️ awkward/FFI | ✅ trivial |
+| R13 flag builtins | ⚠️ fusion islands | ⚠️ same gap (no IR flags) | ✅ |
 | R6/R7/R8 | ✅ | ✅ | ✅ |
 | R10 scalar-centric fit | ✅ | overkill | ✅ |
 | R11 deps/build/audit | ✅ best | ❌ | ✅ (but all cost is ours) |
@@ -158,8 +175,10 @@ keeps `holyc-asm` independently testable with byte-level goldens
 
 **Cranelift** as the v1 backend, with:
 
-- `holyc-asm` (own assembler) for R5 — backend-independent by the §4 design;
-- software exception frames — backend-independent;
+- `holyc-asm` (own assembler — *required*, not merely preferred: the asm
+  language is non-standard, §3.1/R5) for R5 — backend-independent by the §4
+  design;
+- library-level exception model (§01 §5.4) — backend-independent;
 - AOT via `cranelift-object` + system linker, **gated on M0 verification**
   of object-format coverage (ELF on Linux, Mach-O on macOS) and M5 proof;
 - capability table gating `popcnt`/asm/`LOCK`/`interrupt` per target.
@@ -182,8 +201,14 @@ under any backend.
 ## 7. What each choice does *not* buy
 
 - Cranelift: no LTO/PGO, limited debug info, no mid-function asm injection
-  (mitigated), AOT emitter less proven (verified at M0/M5).
+  (mitigated), AOT emitter less proven (verified at M0/M5), no IR flag model
+  (R13 mitigated by fusion islands).
 - LLVM would add: DWARF, native EH, linker-driver polish — none required.
+  It would **not** fix the three cross-backend fidelity gaps: flag-model
+  builtins (LLVM IR has no flag values either), `$$`-in-expression
+  patch-points (position values are backend-agnostic work), and physical
+  register pinning for `reg Rn` + asm interaction (no stable public API in
+  either). These are therefore **not** LLVM fallback triggers.
 - Custom would add: total control — at the cost of the project's success
   probability.
 
@@ -198,6 +223,10 @@ under any backend.
 | V5 | License texts: Cranelift Apache-2.0 WITH LLVM-exception; compatibility note for AGPL-3.0-only distribution | LICENSE files + counsel (Q6) |
 | V6 | MSRV: Edition 2024 requires Rust ≥ 1.85; confirm Cranelift MSRV compatibility | crates.io metadata |
 | V7 | AArch64 CI runner availability for gating (Q7) | CI provider docs |
+| V8 | Cranelift frame-pointer preservation control (forced FP prologues — §01 §7.3/§8.1) | cranelift settings/docs + smoke test |
+| V9 | setjmp-style context-switch approach for the runtime exception model per target (cranelift-free; runtime is hand-written `no_std` Rust) | `core::arch` docs per target |
+| V10 | `$$`-in-expression position patch-points: feasible finalize-time patching in Cranelift (HC-EXP-07 is a conformance requirement, §01 §13.7) | cranelift docs + smoke test |
+| V11 | Keystone license/maturity (recorded for completeness; rejected on syntax/permissiveness/quirk grounds regardless — `05` Area 2) | upstream repo |
 
 Each verified fact gets recorded with date + source in
 `research/notes/backend-verification.md` (created at M0; the research corpus

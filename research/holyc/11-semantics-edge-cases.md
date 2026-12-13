@@ -64,8 +64,17 @@ U0 BigCnt()
 }
 ```
 
-**Verified** (`Kernel/KernelA.HH`): `Carry` is a built-in function that returns the
-CPU carry flag.
+**Corrected attribution (architecture-verification pass, 2026-12-12; see
+`AUDIT.md` §7):** an earlier revision cited `Kernel/KernelA.HH` here as
+"Verified" — `Carry` does not occur in KernelA.HH. The binding is
+`Kernel/KernelB.HH`:251 `public _intern IC_CARRY I64 Carry();` (ZealOS
+`KernelB.HH`:204) — an `_intern`-bound builtin; the backend emits
+`SETC AL; AND EAX,1` (`OptPass789A.HC`:752–755), and the optimizer fuses
+branches on the live carry flag (`OptLib.HC`:260–268, 387–395 →
+`IC_BR_CARRY`/`IC_BR_NOT_CARRY`). The semantic claim ("returns the CPU carry
+flag") stands; flag adjacency between the producing operation and the read is
+an implicit IC-machine contract (the demo's own comment says "Unassemble to
+make sure it is right").
 
 ## 11.4 `sizeof` and `offset`
 

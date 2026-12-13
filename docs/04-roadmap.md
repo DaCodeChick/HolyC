@@ -12,9 +12,9 @@ the plan of record for review.
 | M0 | Foundations | workspace, licenses, CI, diagnostics skeleton, harness skeleton, backend verification | V1–V7 closed; CI green |
 | M1 | Lexer & parser (HolyC) | tokens, directives, full grammar with quirks → AST | HC-LEX-01…31 golden; parser snapshots |
 | M2 | Semantic analysis | scopes, permissive types, layout, functions, diagnostics registry | HC-TYP/HC-FUN/HC-EXP (semantics)/HC-ERR; 82-condition triggers |
-| M3 | MIR + x86-64 JIT | lowering, const-eval, Cranelift JIT, host ABI, entry shim | T1–T7 subset, HC-EXP-16a execution, HC-STM basic execution |
-| M4 | Control flow & exceptions | goto, try/catch/throw software frames, switch completeness, lock | T8–T23 execution; HC-STM-05…16, 19, 05a; TZ-16 |
-| M5 | AOT + AArch64 | object emission, system linking, `#ifaot/#ifjit`, AArch64 enablement | T-suite parity JIT vs AOT; AArch64 run of non-x86 tests |
+| M3 | MIR + JIT (x86-64 **and AArch64**) | lowering, const-eval, Cranelift JIT, host ABI, top-level init execution | T1–T7 subset + T24, HC-EXP-16a execution, HC-STM basic execution — both targets |
+| M4 | Control flow & exceptions | goto, library-level try/catch/throw (`SysTry`/`SysUntry` + runtime KExcept semantics), switch completeness, lock | T8–T23 execution; HC-STM-05…16, 19, 05a; TZ-16 |
+| M5 | AOT + cross-target parity | object emission, system linking, `#ifaot/#ifjit`, parity hardening | T-suite parity JIT vs AOT on both targets |
 | M6 | ZealC dialect | DialectSpec, PopCount, decimal-only, extensions, wording deltas | TZ-01…22; ZC-DIFF-01…16 coverage; differential suite |
 | M7 | Inline asm (x86-64) | `holyc-asm`, island integration, quirk fidelity | ZC-INS-01…09; U3/U10 byte goldens; doc-10 examples |
 | M8 | Hardening | cross-target polish, docs, (optional) `#exe` sketch review | full-suite green on both targets & dialects |
@@ -64,8 +64,11 @@ trailing-`;` quirk; recursive-descent parser for the full documented grammar
 with quirks: postfix-only casts, no ternary, no `continue`, `do..while`
 trailing `;`, bare-case switch entries, `start:`/`end:` groups, labeled
 statements, `lock{}`, `asm{}` (parse-only at this stage; semantics M7),
-`_extern`/`_import`/`_intern` keywords, default args incl. non-trailing,
-`...`/`argc`/`argv` forms.
+`_extern`/`_import`/`_intern` keywords, default args incl. non-trailing with
+**empty argument slots** (`Test(,3);` — F23), **paren-less calls** (`Dir;` —
+F23, gap G2), **top-level statements** (F19/HC-STM-22 — parsed and collected;
+execution lands in M3), and the lexer's **programmatically injectable
+stream stack** (`01` §13.1, for deferred `#exe`).
 
 **Gates:** HC-LEX-01…31 golden token-stream tests; parser snapshot suite
 (one fixture per grammar quirk, each citing its HC-* ID); rejection tests
@@ -80,13 +83,23 @@ facade's lookahead depth explicit and tested (HC-LEX citations).
 
 **Scope:** scopes & symbol tables (hash-table semantics documented; Rust
 HashMap internally — observables are the diagnostics, not the table
-structure); permissive type assignment & conversion rules (`holyc/11`);
-packed layout engine (classes, arrays, multi-level `sizeof`/`offset`,
-`lastclass` metadata recorded); function signatures, linkage
+structure); permissive type assignment & conversion rules (`holyc/11`) per the
+**value & conversion model** (`01` §5.5: truncate-on-store / extend-on-load /
+64-bit evaluation / signedness-driven shifts; `i4` reg-retention case
+advisory); built-in float-constant table (`pi`, `log2_10`, `log2_e`,
+`log10_2`, `loge_2` — F25, gap G6; bit patterns **[U]**); `To*` conversion
+helper origin resolved (library vs builtin — **[U]** closed); packed layout
+engine (classes, arrays, multi-level `sizeof`/`offset`, `$$=` member offsets
+HC-TYP-18, `lastclass` metadata recorded — type names retained per `01`
+§13.6); function signatures, linkage
 (`static`/`public`/`extern`/`import`/`_extern`/`_import`/`_intern`),
-duplicate-label detection; pointer-star count enforcement via `DialectSpec`
+`_intern` builtin table seeded with the register/flag family (`Carry`,
+`GetRBP`, `GetRFlags`, `SetRFlags` — F24, HC-FUN-22); top-level statement
+collection into the synthetic init block (F19); duplicate-label detection;
+pointer-star count enforcement via `DialectSpec`
 (`PTR_STARS_NUM`); full 82-condition diagnostic registry wired to parse
-sites; `no_warn` scoping; warning/error counts → exit status.
+sites; `no_warn` scoping; warning/error counts → exit status; diagnostic
+classes D/C/R/T per `01` §9.
 
 **Gates:** HC-TYP-01…23 (+ZC-DIFF-01 amendment as differential seed);
 HC-FUN-01…21 (sema-level); HC-EXP-01…19+16a (type/precedence level);
@@ -98,55 +111,87 @@ deltas stubbed but untested (M6).
 **Risks:** permissive-typing edges where the corpus is silent → recorded
 **[U]**, handled permissively (reinterpret, no warning) per `01` §5.3.
 
-### M3 — MIR + x86-64 JIT  **[P]**
+### M3 — MIR + JIT (x86-64 and AArch64)  **[P — revised by `05` Area 7]**
 
-**Scope:** MIR construction (typed CFG, explicit conversions, no-short-circuit
-lowering with the HC-EXP-16a guard comment, switch primitive, exception-frame
-nodes, goto/label edges); const-eval (global initializers, `#assert`, case
-ranges, array sizes, constant `sizeof`/`offset`); Cranelift lowering for the
-core instruction set (integers, F64, comparisons, calls, memory); capability
-table skeleton; `cranelift-jit` session with host-resolver hook; `_start`
-shim + `--entry` (Q1); AOT/JIT mode plumbing for `#ifaot/#ifjit`.
+**Scope:** MIR construction (typed CFG **with spans**, explicit conversions
+per `01` §5.5, no-short-circuit lowering with the HC-EXP-16a guard comment,
+switch primitive, goto/label edges, top-level init block, variadic hidden
+`(argc, argv)` argument vectors, class values ≤8 B scalar / >8 B sret);
+const-eval (global initializers, `#assert`, case ranges, array sizes,
+constant `sizeof`/`offset`); Cranelift lowering for the core instruction set
+(integers, F64, comparisons, calls, memory) — **target-neutral by
+construction; no x86-specific assumptions in MIR or lowering**; frame-pointer
+prologues on both targets (V8); `$$`-in-expression patch-points (V10; T-class
+constrained diagnostic only if verification fails); capability table
+skeleton; `cranelift-jit` session with host-resolver hook; **top-level init
+execution** (JIT: driver runs the init block after compilation — F19/HC-STM-
+22; `--entry` optional addition, `01` §8.2); AOT/JIT mode plumbing for
+`#ifaot/#ifjit`.
 
-**Gates (execution):** T1–T7 subset runnable under `--jit`; HC-EXP-16a
+**Both targets from this milestone** (verification pass, `05` Area 7): the
+JIT suite runs on x86-64 and AArch64 (runner availability per Q7; if
+unavailable at M3, the AArch64 lane joins at the first milestone with a
+runner and the deferral is recorded, not silent). Deferring AArch64 invited
+x86-centric assumptions; capability-gated features (asm, flag builtins,
+`LOCK`, `interrupt`, `popcnt` instruction selection) are the only x86
+surface.
+
+**Gates (execution):** T1–T7 subset runnable under `--jit` on both targets;
+**T24 top-level execution** (gap G1); HC-EXP-16a
 execution test (both operands of `&&`/`||`/`^^` observed to evaluate —
 side-effect counters); precedence/assoc execution fixtures; HC-STM-01…04
 (blocks/if/for/while/do) execution; function call/return/default-args
-execution (HC-FUN subset); F64 arithmetic fixtures vs documented semantics.
-**Exit:** JIT lane green; AOT lane stubbed.
+execution incl. non-trailing/empty-slot calls (HC-FUN subset); variadic
+`...`/`argc`/`argv` execution; class return/pass fixtures; F64 arithmetic
+fixtures vs documented semantics; `$$`-in-expression fixture (V10 outcome).
+**Exit:** JIT lanes green on both targets; AOT lane stubbed.
 **Risks:** Cranelift API churn (pinned versions, V1/V6); float edge behavior
 vs `holyc/11` — fixtures added per documented rule, any mismatch investigated
-against corpus before touching codegen.
+against corpus before touching codegen; V10 (`$$` patch-points) may force the
+T-class constrained diagnostic — recorded, not silent.
 
-### M4 — Control flow & exceptions  **[P]**
+### M4 — Control flow & exceptions  **[P — revised by `05` Area 8]**
 
 **Scope:** `goto`/labels (HC-STM-18/19 incl. duplicate-label diagnostic);
 switch completeness: bare-case auto-numbering, range validation & clamp,
 duplicate-case error, sub-switch group desugaring with epilogue fall-through
 (HC-STM-05a), no-match/no-`default` resume-after-switch (T23), `lock{}`
-capability-gated (HC-STM-16); software exception frames end-to-end
-(HC-STM-12…15): frame chain, depth cap 8 (`TASK_EXCEPT_CALLERS`), payload
-≤8 bytes, local spill in `try` (HC-STM-13), handler-selection behavior per
-`holyc/09`; `throw` outside `try` behavior per corpus.
+capability-gated (HC-STM-16); **library-level exception model end-to-end**
+(HC-STM-12…15, `01` §5.4): compiler emits `SysTry(catch,untry)`/`SysUntry()`
+around try blocks with addressable labels + local-spill marking (HC-STM-13);
+`holyc-runtime` implements KExcept semantics — per-host-thread task state
+(`except_ch`, `except_callers[8]` cap, `catch_except` stop flag,
+innermost-first handler queue), setjmp-style context switch with the
+documented restore set (RBP/RSI/RDI/R10–R15/RFLAGS → platform callee-saved +
+FP chain via capability table, V9), FP-chain `Caller(i)` walk, host
+log/panic hooks; `throw` lowers to a runtime call (payload ≤ 8 bytes);
+`throw` outside `try` behavior per corpus (unhandled → panic hook).
 
 **Gates:** T8–T23 execution green (T9/T10 as diagnostics, T23 as execution);
 TZ-16 differential seed; HC-STM-05…11, 19, 05a, 12…16 execution + diagnostic
 tests; SubSwitch-shaped regression (original rewrite of `Demo/SubSwitch.HC`
 semantics: bare cases print without epilogue, grouped cases fall through to
-epilogue — citing HC-STM-05a).
-**Exit:** full HolyC execution suite green under JIT; exception model matches
-every documented observable.
+epilogue — citing HC-STM-05a); exception runtime unit tests independent of
+any backend (handler order, payload, stop flag, caller capture, unhandled
+path); `Caller()` edge semantics advisory fixtures.
+**Exit:** full HolyC execution suite green under JIT on both targets;
+exception model matches every documented observable.
 **Risks:** exception observable-behavior gaps (corpus documents mechanism,
 not every interleaving) → permissive choices recorded **[U]** + advisory
-tests; ground-truth candidates for W-GT.
+tests; ground-truth candidates for W-GT; AArch64 restore-set equivalence
+(callee-saved + FP chain) verified by the same runtime unit tests.
 
-### M5 — AOT + AArch64  **[P]**
+### M5 — AOT + cross-target parity  **[P — re-scoped by `05` Area 7]**
+
+AArch64 lowering/JIT landed in M3 (both targets first-class from first
+codegen); M5 adds the AOT pipeline and hardens cross-target parity.
 
 **Scope:** `cranelift-object` emission (ELF/Mach-O per host; coverage per V2),
-system-linker integration, extern relocations, `--entry` in AOT; `#ifaot`
-behavior tests; AArch64 enablement: capability table completion, run the
-non-x86-gated suite on an aarch64 target (Q7); `popcnt` instruction-vs-
-fallback selection per target; `LOCK`/`interrupt` capability handling
+system-linker integration, extern relocations, top-level init execution at
+program start (runtime `_start` sequence / init array, `01` §8.2); `#ifaot`
+behavior tests; parity hardening: run the full non-x86-gated suite on
+AArch64 under both modes; `popcnt` instruction-vs-fallback selection per
+target; `LOCK`/`interrupt` capability handling
 (HC-ARC §2 no-gating note respected: semantics identical, mechanisms differ).
 
 **Gates:** T-suite parity: every `run` test green under both `--jit` and
@@ -180,17 +225,27 @@ by the differential harness.
 citations); decimal-only lexing edge cases (the ZC-DIFF-03 trace is detailed —
 transcribe into tests verbatim).
 
-### M7 — Inline asm, x86-64  **[P]**
+### M7 — Inline asm, x86-64  **[P — refined by `05` Areas 1–2]**
 
-**Scope:** `holyc-asm`: opcode tables transcribed from `OpCodes.DD` semantics
-(both trees; deltas per ZC-INS-*), operand syntax & register forms, `@@`
-local labels, `USE16/32/64`, `ALIGN`, `DU8/16/32/64`, `DUP()`, two-pass
-fixups; island integration per `01` §7.3 (stub save/restore of volatile GP
-regs + `rflags`); quirk fidelity: U3 (MOVHLPS/MOVLHPS `XMM128` kludge) and
-U10 (REX-from-register-number without clamp; `size_arg_mask` consumption)
-reproduced by default with byte-level goldens; `LIST/NOLIST`, `IMPORT` per
-doc `10`; AArch64 `asm{}` → documented diagnostic (arch separation);
-constrained-interaction docs/tests (`RET1`/`argpop` inside asm).
+**Scope:** `holyc-asm` — a custom assembler is **required** (the asm language
+is non-standard: "They're not standard … will not report certain invalid
+forms", `Doc/Asm.DD`; system assemblers/Keystone cannot consume it without a
+custom parser anyway and would invert permissiveness): opcode tables
+transcribed from `OpCodes.DD` semantics (325 `OPCODE` entries, 1,297 lines;
+both trees; deltas per ZC-INS-*), `IEF_*` operand-form flags, operand syntax
+& register forms (type-prefixed, segment overrides), `LABEL:`/`LABEL::`/`@@`
+local labels, `ALIGN`, `DU8/16/32/64`, `DUP()`, `IMPORT`, two-pass fixups;
+**permissiveness fidelity**: no validation errors the reference would not
+emit (gap G8 fixtures); island integration per `01` §7.3 (stub saves/restores
+**all GP regs + `rflags`**; XMM not saved by default — Q11; adjacent-block
+fusion; FP prologues); quirk fidelity: U3 (MOVHLPS/MOVLHPS `XMM128` kludge)
+and U10 (REX-from-register-number without clamp; `size_arg_mask` consumption)
+reproduced by default with byte-level goldens; flag-fusion islands for
+`Carry`/`GetRFlags` (`01` §7.5); T-class constraints: RET/IRET/RET1 and
+jmp-out rejected in islands, USE16/32 rejected in-function (image mode
+defered), `$$`-in-asm island-local; `LIST/NOLIST` per doc `10`; AArch64
+`asm{}` → documented diagnostic (arch separation); API separates island
+codegen from image-mode output now (`01` §13.3).
 
 **Gates:** ZC-INS-01…09; byte-golden fixtures for every documented quirk
 encoding; doc-`10` example programs (original rewrites) assembling to
@@ -212,6 +267,12 @@ commitment); performance sanity spot-checks only if a real workload appears.
 **Exit:** v1 candidate tagged; deferred-feature list re-reviewed.
 
 ## 3. Explicitly deferred features (with rationale)
+
+Every deferral carries a **design-now constraint** (`01` §13, `05` Area 9):
+lexer stream injectability, first-class symbol/extern model, island/image API
+split in `holyc-asm`, versioned runtime host-hook ABI, spans in MIR from M3,
+type-name metadata, and `$$`-in-expression patch-points (not deferrable —
+HC-EXP-07).
 
 | Feature | Why deferred | Where documented for later |
 |---------|--------------|---------------------------|
@@ -238,6 +299,13 @@ From `../research/zealc/07-unresolved.md` and `holyc/AUDIT.md` §6:
 | U8 0xA9 separator (`⌐`, `20 a9 20`) | RESOLVED | none (OS logging) | host-service concern |
 | U9 `BCnt`/`set_bits_table` | RESOLVED | none (kernel runtime) | runtime-adjacent; out of compiler scope |
 | U10 REX-without-clamp matrix | PARTIAL (mechanism proven; per-opcode XMM8–15 matrix open) | M7 | goldens for documented cases; matrix gaps advisory |
+| `i4` reg-var retention (`I32 i4=0x80000000; i4>>1` → `0x40000000`) | NEW **[U]** (`05` Area 3) — reproducible only under opaque reg-var retention | M2/M3 advisory fixture | deterministic storage model (`01` §5.5) reproduces 4/5 documented examples; fixture advisory; W-GT candidate |
+| Flag-builtins flag adjacency (`Carry`/`GetRFlags`) | NEW **[U]** — cross-backend gap (no IR flag model in Cranelift *or* LLVM) | M3/M7 | fusion islands on x86-64; T-class warning non-adjacent; diagnostic AArch64; advisory fixtures |
+| `To*` conversion-helper origin (library vs builtin) | NEW **[U]** | M2 | resolve by inspecting `KernelA.HH`/library declarations at M2; either way Layer 1/2 placement documented |
+| Built-in float-constant bit patterns (x87 10-byte vs F64) | NEW **[U]** | M2 | F64 approximations; fixtures advisory |
+| `$$`-in-expression patch-points (HC-EXP-07) | NEW **[V]** (V10) | M3 | Cranelift finalize-time patching verified at M0; constrained diagnostic only if it fails |
+| `Caller(i)` chain-edge semantics; nested-throw interleavings | NEW **[U]** (`05` Area 8) | M4 advisory fixtures | permissive choices recorded; W-GT candidates |
+| `Carry` corpus citation (KernelA.HH → KernelB.HH:251) | CORRECTED (this pass) | — | corpus fixed with audit note (`holyc/AUDIT.md` §7) |
 | Doc-vs-source discrepancies (holyc/README notes 1–7) | recorded | M1–M4 fixtures | each note maps to a fixture or a recorded permissive choice |
 | All expectations Source-derived | standing caveat | harness metadata | `03` §1 banner + promotion workflow (W-GT, optional) |
 
@@ -245,14 +313,18 @@ From `../research/zealc/07-unresolved.md` and `holyc/AUDIT.md` §6:
 
 | # | Question | Proposal |
 |---|----------|----------|
-| Q1 | Entry-point convention (HolyC has no `main()`) | `--entry <symbol>` required; runtime `_start` shim calls it. Default symbol name? (`main` would collide with F1's spirit; propose no default — explicit flag only) |
-| Q2 | C ABI for externs vs faithful internal ABI for prebuilt-module interop | C ABI now; module interop deferred (`01` §8). Confirm deferral |
+| Q1 | ~~Entry-point convention~~ **RESOLVED by `05` Area 5**: top-level statements auto-execute (Verified, `Doc/Glossary.DD`); synthetic init block; `--entry` optional addition, no default symbol | `01` §8.2 (revised) |
+| Q2 | C ABI for externs vs faithful internal ABI for prebuilt-module interop | C ABI now (strengthened: `_extern`/`_import` are C bindings); module interop deferred (`01` §8). Confirm deferral |
 | Q3 | `#exe {}` in v1? | Defer to post-v1 decision (M8 review) |
 | Q4 | Global asm `.BIN` data generation | Defer (M7 note) |
 | Q5 | Byte-fidelity default in `holyc-asm` | Reproduce documented quirks (U3/U10) by default; no "cleanup" mode |
 | Q6 | Licensing formalities: SPDX `AGPL-3.0-only` per compiler crate + `MIT OR Apache-2.0` runtime; Cranelift compatibility confirmed by counsel | M0 action item |
-| Q7 | AArch64 CI runner availability | Provision at M0; if unavailable, AArch64 gating moves to M5-with-local-runner and the claim narrows accordingly |
+| Q7 | AArch64 CI runner availability | Both targets first-class from M3 (`05` Area 7); provision at M0; if unavailable, the AArch64 lane joins at the first milestone with a runner — recorded, not silent |
 | Q8 | Authorize W-GT (ground-truth runs of reference compilers in emulation) now or later? | Later; expectations stay Source-derived (provisional) meanwhile |
+| Q9 | Accept island constraints as T-class diagnostics (RET/IRET/RET1, jmp-out, USE16/32 in-function, `$$`-in-asm island-local, `reg Rn`+asm warning)? | Proposed yes (`05` Area 1) — alternatives (in-place injection) require a backend change Cranelift doesn't offer |
+| Q10 | `Carry`/flag-builtins: fusion-island best-effort on x86-64 + T-class warning when non-adjacent; T-class diagnostic on AArch64? | Proposed yes (`05` Area 3) — cross-backend gap, not LLVM-solvable |
+| Q11 | Island stubs do not save XMM registers by default (documented contract is silent; reference gives no cross-statement XMM guarantee) | Proposed yes; opt-in save later if evidence appears |
+| Q12 | `i4`-style reg-retention fixtures advisory (not gate-failing) pending W-GT | Proposed yes (`05` Area 3) |
 
 ## 6. Standing assumptions
 
@@ -267,4 +339,5 @@ From `../research/zealc/07-unresolved.md` and `holyc/AUDIT.md` §6:
    modified by implementation work; new verification notes go to
    `research/notes/` (created at M0).
 5. This roadmap contains no implementation; commencement requires review
-   approval of Q1–Q8 and the milestone gates above.
+   approval of the open questions (Q2–Q12; Q1 resolved by `05` Area 5) and
+   the milestone gates above.

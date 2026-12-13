@@ -52,6 +52,15 @@ their *expectations* remain Source-derived (not experimentally verified —
 | F16 | Platform assumptions: x86-64, little-endian, 64-bit pointers, identity-mapped kernel memory, ring-0 **[S]** `holyc/12`, `holyc/13`, `HC-ARC-*` | LP64-LE assumed for AArch64 (layout-compatible); kernel-specific assumptions (ring-0, identity mapping) are *host* concerns outside the compiler (§6) |
 | F17 | 82 diagnostic conditions identical across dialects; wording deltas catalogued; `no_warn` suppresses warnings in scope; error/warning counts drive compiler exit status **[S]** `zealc/02` ZC-DIFF-08/09/10, `holyc/05` (`no_warn`), `holyc/11`, `HC-ERR-*` | Diagnostics registry with stable IDs + per-dialect templates (§7) |
 | F18 | `lock{}` applies `LOCK` prefixes to relevant instructions (x86-specific); `interrupt`/`haserrcode` function flags are x86 attribute-level **[S]** `holyc/05`, `holyc/README` note 4, `holyc/06` | Capability-gated codegen behavior; non-x86 targets: documented warning, semantics otherwise unchanged **[P]** |
+| F19 | **Top-level statements auto-execute**: "There is no main() routine. Instead, stmts outside functions are automatically executed upon loading" **[S]** `Doc/Glossary.DD` via `holyc/08` §8.5 (**Verified**); JIT executes via `CmpJoin` (`CMain.HC` ~35–150); demos use it (`Demo/Carry.HC`: `BigCnt;`) | Synthetic init block; no mandatory entry symbol (§8.2) |
+| F20 | The asm language is **non-standard by design**: "They're not standard. Some invalid insts are not flagged and some valid insts are not implemented"; `IMUL`/`IMUL2` arg-count split; `IEF_*` operand flags; type-prefixed operands (`I64 FS:DISP[RSI+RDI*8]`); 325 `OPCODE` entries in 1,297-line `OpCodes.DD` **[S]** `holyc/10` §10.1/§10.3, `Doc/Asm.DD` (**Verified**) | Custom table-driven assembler is *required* (`holyc-asm`); permissiveness (accepting invalid forms silently) is a fidelity requirement (§7.3) |
+| F21 | **Documented asm register contract**: preserve RBP, RSI, RDI, R10–R15 (reg vars); free to clobber RAX, RBX, RCX, RDX, R8, R9; `PUSH_C_REGS`/`POP_C_REGS` macros; masks `REGG_CLOBBERED 0x013F`, `REGG_LOCAL_VARS 0xCCC0`, `REGG_LOCAL_NON_PTR_VARS 0x3000` (`KernelA.HH`:1801–1805) **[S]** `Doc/GuideLines.DD` via `holyc/07` §7.5, §10.16 (**Verified**) | Island stub save policy (§7.3); `reg`/`noreg` are hints whose *binding* is asm-observable only (§7.3 constraints) |
+| F22 | **Exceptions are library-level**: `throw` is an ordinary HolyC function (`KExcept.HC`:85–110); the compiler only emits `SysTry(catch_start, untry_start)`/`SysUntry()` around try blocks (`PrsTryBlk()` :830–880); state lives in the task struct (`Fs->except_ch`, `except_callers[8]`, `catch_except`, handler queue — innermost-first via `QueIns` head-insert); `TestExcept` restores RBP/RSI/RDI/R10–R15/RFLAGS → `hndlr_catch`; `TakeExcept` restores RSP → `hndlr_untry`; unhandled → `Panic("Unhandled Exception")` **[S]** `holyc/09` (re-verified line-level) | Runtime implements KExcept semantics; compiler job is label placement + two calls (§5.4) |
+| F23 | User-defined variadics exist: `...` parameter marker with built-in `argc`/`argv[]` (I64s; `PrsVar.HC` `PrsDotDotDot()` :373–410) **[S]** `Doc/HolyC.DD` via `holyc/06` §6.4 (**Verified**); default args may be **non-trailing** with **empty slots** (`Test(I64 i=4,I64 j,I64 k=5)` called `Test(,3);`) and defaults are compile-time constant expressions compiled as code called via `Call()` (`PrsVar.HC`:625–645); paren-less calls (`Dir;`) for no-arg/default-only functions; return type may be a **class** (`holyc/06`:17) | Grammar + ABI rules (§8.1): hidden argc/argv vector, caller-side default materialization, class values ≤8 B scalar / >8 B platform convention |
+| F24 | `Carry`, `GetRBP`, `GetRFlags` are `_intern`-bound compiler builtins: `KernelB.HH`:251/253/254 `public _intern IC_CARRY I64 Carry();` etc. (ZealOS `KernelB.HH`:204…); `IC_CARRY` emits `SETC AL; AND EAX,1` (`OptPass789A.HC`:752–755); the optimizer fuses flag branches (`OptLib.HC`:260–268/387–395 → `IC_BR_CARRY`/`IC_BR_NOT_CARRY`) — the IC machine models an implicit **flag contract** between flag-producing and flag-consuming ops **[S]** (citation corrected — see `05` §Area 3) | Flag-builtins family: x86-64 fusion-island lowering, T-class diagnostics elsewhere (§7.5) |
+| F25 | Built-in float constants `pi`, `log2_10`, `log2_e`, `log10_2`, `loge_2` are compiler-provided (`ICBuiltInFloatConst`, `BackLib.HC` ~420–430; 10-byte x87 consts; `OPTf_NO_BUILTIN_CONST` disables) **[S]** `holyc/11` §11.2; float↔int is "normal C" with `ToI64()`/`ToBool()`/`ToF64()` overriders (**Verified** `Doc/HolyC.DD`) | Frontend injects the constant table; bit-pattern fidelity **[U]** (§5.5) |
+| F26 | Value model: "All values are extended to 64-bit when accessed. Intermediate calculations are done with 64-bit values" (**Verified** `Doc/HolyC.DD` via `holyc/11` §11.1) — *not* C usual arithmetic conversions; `>>` arithmetic/logical by signedness, `<<` logical (`CInit.HC`:289–302); documented examples include a reg-var-retention case (`I32 i4=0x80000000; i4>>1` → `0x40000000`, "const is loaded into a 64-bit reg var") that a pure storage model cannot reproduce | Deterministic storage model + advisory fixtures (§5.5) |
+| F27 | `$$` has three contexts: member-offset setter in classes (`$$=-16;`, HC-TYP-18), current asm instruction pointer in asm blocks (`aotc->rip`), current instruction address in HolyC expressions (HC-EXP-07: AOT link-time / JIT runtime) **[S]** `holyc/11` §11.10, `Doc/Asm.DD` | Sema-level (classes) is free; asm/island and expression contexts constrained/patch-point (§7.3, §13) |
 
 ## 3. Compiler stages
 
@@ -76,7 +85,7 @@ their *expectations* remain Source-derived (not experimentally verified —
                                     ▼
  ┌──────────────────────────────── holyc-mir ─────────────────────────────────┐
  │ MIR build: typed CFG, explicit conversions/reinterprets, no-short-circuit  │
- │ lowering (F7), switch artifacts, exception-frame nodes, goto/label CFG     │
+ │ lowering (F7), switch artifacts, SysTry/SysUntry calls, goto/label CFG    │
  │ passes: const-eval (global initializers, #assert, case ranges), layout     │
  │ verification, dead-code removal (minimal; no optimizer framework)          │
  └──────────────────────────────────┬─────────────────────────────────────────┘
@@ -141,10 +150,17 @@ A typed, block-structured CFG IR — deliberately small:
 
 - **Types** exist only to drive layout and codegen (F4): integer widths +
   signedness, pointer, F64, and *packed* aggregates whose layout sema already
-  computed (F5). No aggregate-typed operations reach MIR — member access is
-  lowered to pointer arithmetic + loads/stores at the documented packed
-  offsets, so the backend never needs struct arguments/returns beyond
-  ≤ 8-byte scalar ABI shapes.
+  computed (F5). Member access inside function bodies is lowered to pointer
+  arithmetic + loads/stores at the documented packed offsets. **Correction
+  (verification pass, `05` Area 3):** class values *do* cross the ABI
+  boundary — a function's return type may be a class (`holyc/06`:17) — so
+  MIR/codegen must handle class values at call/return boundaries: ≤ 8 bytes
+  as scalar bit-cast, > 8 bytes via the platform convention (sret/memarg).
+  The wire shape is compiler-internal; HolyC-observable semantics are
+  unchanged.
+- **Spans**: every MIR node carries its source span (debug-info and ICE
+  attribution are deferred features that must not require retrofitting —
+  `05` Area 9).
 - **Explicit conversions**: every implicit conversion documented in `holyc/11`
   (signedness/width rules) is a visible MIR node (`SExt`/`ZExt`/`Trunc`/
   `Bitcast`). Nothing is implicit downstream — this is where "no type
@@ -158,8 +174,15 @@ A typed, block-structured CFG IR — deliberately small:
   may render as a jump table or branch tree. The epilogue fall-through of
   sub-switch groups (HC-STM-05a) is *desugared in MIR build* into ordinary
   blocks/labels — no special backend knowledge.
-- **Exceptions**: `TryBlock { handler }`, `Throw { payload ≤ 8 bytes }`,
-  frame setup/teardown markers (F10, §5.4).
+- **Exceptions**: try/catch label structure, `SysTry`/`SysUntry` runtime
+  calls, and local-spill markers only (F22, §5.4) — no heavyweight frame
+  machinery in MIR.
+- **Top-level init block**: top-level statements (F19) are collected by sema
+  into a synthetic init function — a first-class MIR artifact executed by the
+  driver (JIT) or runtime startup (AOT), §8.2.
+- **Variadic argument vectors**: calls to user-defined `...` functions pass a
+  hidden `(argc, argv)` pair (F23, §8.1) — compiler-internal, not part of
+  HolyC-observable semantics.
 - **Control flow**: `goto`/labels are first-class MIR edges (no structured
   control-flow assumption anywhere downstream).
 
@@ -179,24 +202,61 @@ would violate F4. Any place where the corpus does not document the reference
 behavior for a mismatch is recorded **[U]** and handled permissively
 (reinterpret + no warning) until ground truth exists.
 
-### 5.4 Exception model (software frames)
+### 5.4 Exception model (library-level, KExcept-compatible)
 
-The reference exceptions are a compiler/runtime-cooperative state machine
-(`CExcept.HC`; caller capture `TASK_EXCEPT_CALLERS 8`; `try` forces locals to
-memory; payload ≤ 8 bytes — F10, HC-STM-12…15). Native unwinding (DWARF/
-Win64 tables) would be *less* faithful and is not needed. Design **[P]**:
+**Redesigned by the verification pass (`05` Area 8).** The reference
+exception mechanism is *library* code, not compiler machinery (F22): `throw`
+is an ordinary HolyC function with default args; the compiler only wraps
+`try {A} catch {B}` with `SysTry(catch_start, untry_start)` / `SysUntry()`
+calls around addressable label positions and forces locals to memory
+(HC-STM-13). Native unwinding (DWARF/Win64 tables) would be *less* faithful
+and is not needed. Design **[P]**:
 
-- Sema/MIR emit per-function exception-frame metadata: try-range table,
-  handler list, local-variable spill list (locals forced to stack — HC-STM-13).
-- `holyc-runtime` implements the frame chain: on `try` entry push a frame
-  (handler address, spill area, caller-chain slot capped at depth 8);
-  `throw(payload)` walks the chain, runs handlers, and reproduces the
-  documented observable behavior (which handler wins, what the catch block
-  sees). Payload passing uses a register-sized (≤ 8-byte) slot, HC-STM-14.
-- The OS-level services (`Fs->except_ch`, `PutExcept`, `Caller`) are host
-  concerns; the runtime exposes hooks an embedder can bind (§6).
-- Backend-portable by construction: works on any Cranelift target with no
-  unwind-table support.
+- **Compiler job (small):** emit the `SysTry`/`SysUntry` calls with catch and
+  untry label addresses; place the blocks; mark locals spilled; lower
+  `throw(expr)` to a call of the runtime's `throw` (same observable
+  contract: `I64` payload ≤ 8 bytes, HC-STM-14).
+- **Runtime job (`holyc-runtime`, permissive, `no_std`):** implement the
+  KExcept semantics transcribed from documented behavior — per-host-thread
+  task state (`except_ch`, `except_callers[8]` capped at
+  `TASK_EXCEPT_CALLERS`, `catch_except` stop flag, innermost-first handler
+  queue), context switch (setjmp-style; the documented x86 restore set
+  RBP/RSI/RDI/R10–R15/RFLAGS maps to the platform callee-saved set + FP
+  chain on AArch64 via the capability table), FP-chain `Caller(i)` walk,
+  unhandled → host panic hook. `PutExcept`-shaped handler and logging go
+  through host hooks (§6).
+- **Host boundary:** `Fs->`-style direct task-state references are Layer 2
+  (an Fs-compatible host exposes them); the runtime owns the equivalent
+  state and exposes accessors.
+- Backend-portable by construction; testable independently of any backend.
+  Residual **[U]**: `Caller(i)` edge semantics, nested-throw interleavings
+  (advisory fixtures), host-hook shapes (`05` Area 8).
+
+### 5.5 Value & conversion model (F24–F26)
+
+The documented evaluation model (**Verified**, `Doc/HolyC.DD` via `holyc/11`
+§11.1): values are extended to 64-bit on access; all intermediate arithmetic
+is 64-bit. This is **not** C's usual arithmetic conversions. The closed
+operation set MIR needs:
+
+| Operation | When | Evidence |
+|---|---|---|
+| `Trunc` | store to declared width (narrow lvalues, members, globals) | `holyc/11` §11.1 `i1` example |
+| `SExt`/`ZExt` | load/extend per declared signedness | "extended to 64-bit when accessed" |
+| shift semantics | `>>` arithmetic (signed) / logical (unsigned); `<<` logical | `CInit.HC`:289–302 |
+| `Bitcast` | pointer↔integer, class↔integer reinterpretation (no type checking) | HC-FUN-16, `holyc/03` |
+| float↔int | "normal C float<->int conversion"; `ToI64()`/`ToBool()`/`ToF64()` overriders (origin **[U]** — library vs builtin, verify M2) | `holyc/11` §11.2 |
+
+**Deterministic storage model [P]:** locals/globals occupy declared-width
+storage; stores truncate, loads extend per signedness; evaluation is 64-bit;
+signedness drives shifts/comparisons. This reproduces 4 of the 5 documented
+§11.1 examples. The fifth (`I32 i4=0x80000000; i4>>1` → `0x40000000`) is
+reproducible only under the reference's opaque reg-var retention ("const is
+loaded into a 64-bit reg var") — recorded **[U]**, fixture **advisory**,
+W-GT candidate. Built-in float constants (F25) are injected by the frontend
+from a constant table; exact bit patterns (x87 10-byte vs F64) are **[U]** —
+fixtures advisory. The flag-builtins family (F24: `Carry`, `GetRFlags`,
+`GetRBP`, `SetRFlags`) is handled in §7.5.
 
 ## 6. Runtime / OS / architecture separation
 
@@ -279,14 +339,26 @@ desugaring, and the no-match/no-`default` resume-after-switch semantics
 job. Test anchors: T8, T9, T10, T23, TZ-16, HC-STM-05…11, HC-STM-05a,
 HC-STM-19.
 
-### 7.3 Inline asm (F11)
+### 7.3 Inline asm (F11, F20, F21)
 
 `holyc-asm` is a self-contained x86-64 assembler driven by opcode tables
-transcribed from `OpCodes.DD` (both trees; deltas per `ZC-INS-*`):
+transcribed from `OpCodes.DD` (both trees; deltas per `ZC-INS-*`). **A custom
+assembler is required, not merely preferred** (verification pass, `05` Area
+2): the asm language is non-standard by design ("They're not standard … will
+not report certain invalid forms" — `Doc/Asm.DD`), so no existing assembler
+(GAS/Keystone/system `as`) can consume HolyC asm text without a custom parser
+anyway, and all of them would *reject* forms the reference accepts
+(permissiveness inversion) and none reproduces the quirk encodings. Scope is
+bounded: 325 `OPCODE` entries, table-driven exactly as the reference is
+(`AsmInit.HC`).
 
-- Parsing/encoding of the documented operand syntax, `@@` local labels,
-  `USE16/32/64`, `ALIGN`, `DU8/16/32/64`, `DUP()`, two-pass label resolution
-  (mirroring the reference `AsmResolve` structure at the design level).
+- Parsing/encoding of the documented operand syntax (type-prefixed operands,
+  segment overrides, `IEF_*` operand-form flags), `LABEL:`/`LABEL::`/`@@`
+  local labels, `ALIGN`, `DU8/16/32/64`, `DUP()`, `IMPORT`, `LIST/NOLIST`,
+  two-pass label resolution (mirroring the reference `AsmResolve` structure
+  at the design level). **Permissiveness is a fidelity requirement**: forms
+  the reference does not flag are not flagged here; no new validation errors
+  (§9 permissiveness rule).
 - **Quirk fidelity**: documented encoder quirks are reproduced by default —
   U3 (MOVHLPS/MOVLHPS `XMM XMM128` second-arg kludge, `OpCodes.DD`:315–316)
   and U10 (REX derived from register numbers with no 0–7 clamp,
@@ -295,19 +367,35 @@ transcribed from `OpCodes.DD` (both trees; deltas per `ZC-INS-*`):
   (redundant-REX decoding, `zealc/07`) affects only a hypothetical
   disassembler — out of scope. **[U]** items are tracked in
   `04-roadmap.md` §4.
-- **Integration**: each in-function `asm{}` block becomes an out-of-line raw
-  code island; the surrounding function calls it through a generated stub
-  that saves all volatile GP registers + `rflags`, executes the island, and
-  restores. Flags and registers therefore do not cross *statement*
-  boundaries. **[I]** This matches the reference behavior as far as the
-  corpus documents it (the IC machine does not model EFLAGS across ICs);
-  flagged for ground-truth verification. Edge cases where asm interacts with
-  caller frames (`RET1`/`argpop` inside asm) are documented as constrained
-  and covered by dedicated tests.
-- Global (non-function) asm blocks in `.BIN` data-generation mode (`ORG`,
-  `BINFILE`, exports — doc `10`) are **deferred** (they are tooling, not
-  in-function language semantics); `holyc-asm`'s encoder is reusable for them
-  later.
+- **Island integration (revised, `05` Area 1):** each in-function `asm{}`
+  block becomes an out-of-line raw code island called through a generated
+  stub. The stub saves/restores **all GP registers + `rflags`** (stronger
+  than the documented contract F21 — compliant code is unaffected; contract
+  violations that corrupt reg vars in the reference are instead protected;
+  leniency divergence documented). XMM registers are *not* saved by default
+  (the contract is silent; no cross-statement XMM guarantee exists in the
+  reference) — Q11. Precedent: the reference itself compiles each block
+  separately (`CmpJoin(cc,CMPF_ASM_BLK)` → `IC_ASM`, `holyc/10` §10.17);
+  islands differ in *placement*, not unit.
+- **Frame-pointer prologues everywhere** (the reference frame layout `PUSH
+  RBP; MOV RBP,RSP` is documented behavior, `holyc/07` §7.2): island code
+  reaches locals/args via RBP exactly as inline code does; the RBP chain also
+  backs `Caller(i)` (§5.4). AArch64: x29 FP chain.
+- **Adjacent-block fusion**: consecutive `asm{}` blocks in the same basic
+  block (no intervening statements) fuse into one island, preserving the
+  register/flag flow the reference's in-place `IC_ASM` emission gives them.
+- **Constraints (T-class diagnostics, Q9):** `RET`/`IRET`/`RET1` inside an
+  in-function island would return from the stub, not the function — rejected;
+  jumps to labels outside the island — rejected; `CALL`/`JMP` to `IMPORT`ed
+  or module symbols — allowed (host-resolver / AOT relocations, C ABI);
+  `USE16`/`USE32` in islands — rejected (64-bit mode only; "16-bit asm
+  support is limited", `Doc/Asm.DD`; belongs to deferred image mode);
+  `$$` in asm yields the island-local position (reference: inline `aotc->rip`)
+  — documented; stack must be left balanced (stub enforces); absolute-RSP
+  assumptions constrained.
+- Global (non-function) asm blocks in `.BIN` image mode (`ORG`, `BINFILE`,
+  exports — doc `10`) are **deferred**; `holyc-asm`'s API separates island
+  codegen from image-mode output now (§13) so the encoder is reusable.
 
 ### 7.4 `#exe {}` (deferred; design sketch)
 
@@ -315,28 +403,96 @@ If revisited: compile the block through the normal pipeline, JIT it in-process
 with compiler-host services (`StreamPrint` writes into the lexer's include
 stream), and reproduce the documented hash-table reset quirk (note 6) by
 running the block against a fresh local symbol scope chained to the caller's.
-No `HC-*` requirement exists for it, so deferral costs no conformance.
+No `HC-*` requirement exists for it, so deferral costs no conformance. The
+lexer's file/stream stack must be programmatically injectable from M1 (§13).
+
+### 7.5 Register/flag builtins (F24)
+
+`Carry`, `GetRBP`, `GetRFlags`, `SetRFlags` are `_intern`-bound compiler
+builtins (F24). The reference IC machine models an implicit flag contract
+between flag-producing and flag-consuming operations (optimizer fusion
+`IC_BR_CARRY`/`IC_BR_NOT_CARRY`, `OptLib.HC`:260–268). Neither Cranelift nor
+LLVM IR models flags as values, so this is a **cross-backend** fidelity gap —
+not an LLVM fallback trigger. Design **[P]**:
+
+- x86-64: MIR performs *flag-adjacent fusion* — when `Carry`/`GetRFlags`
+  immediately follows a flag-producing operation in the same basic block, the
+  pair lowers into one raw-code island (e.g. `add; setc al; and eax,1`),
+  guaranteeing flag adjacency inside the island. Non-adjacent uses: T-class
+  warning ("flag state not guaranteed"); result best-effort.
+- AArch64: T-class diagnostic (no flag-value model exposed through the
+  backend).
+- `reg`/`noreg` declarations (F21): honored as optimization hints; machine
+  level *binding* to a named register is not supported by either backend
+  (no stable physical-register assignment API) — asm that references reg-var
+  registers (`MOV RAX,R15` on a `reg R15` variable) is constrained: T-class
+  warning when `reg Rn` coexists with `asm{}` in one function (Q9).
+- Conformance: `Demo/Carry.HC` BigCnt/Branch patterns as advisory fixtures;
+  ground-truth candidates.
 
 ## 8. ABI, entry point, modules
 
-### 8.1 Calling convention (F15) **[P]**
+### 8.1 Calling convention (F15, F23) **[P]**
 
 All HolyC/ZealC functions use the platform C ABI of the target (System V /
 Win64 on x86-64; AAPCS on AArch64). Rationale: the internal HolyC ABI
-(stack args, caller cleanup, RAX return, `RET1`/`argpop` — `holyc/07`) is an
-IC-machine implementation detail that portable source code cannot observe
-(F15); the C ABI maximizes host-interop value (Layer 2) at zero observable
-semantic cost. Documented divergences: (a) asm islands that assume the
-internal frame layout are constrained (§7.3); (b) interop with prebuilt
-TOSB/ZXE modules (internal ABI) is deferred.
+(stack args pushed in reverse, caller cleanup, RAX return, `RET1`/`argpop`/
+`noargpop`, reg vars, clobber masks — `holyc/07`) is an IC-machine
+implementation detail that portable source code cannot observe (F15), and
+`holyc/13` already classifies it as implementation-specific. The C ABI choice
+is *strengthened* by the reference's own host-interop mechanism: `_extern`/
+`_import` exist to bind **C functions** to symbols (**Verified**
+`Doc/ScopingLinkage.DD` via `holyc/06` §6.12). Explicit separation rules
+(verification pass, `05` Area 6):
 
-### 8.2 Entry point **[P]**
+1. **Frame-pointer prologues everywhere** (documented reference frame layout;
+   backs island RBP-relative access and `Caller(i)` FP-chain walks — §5.4,
+   §7.3).
+2. **User-defined variadic `...` functions**: hidden `(argc, argv)`
+   argument-vector wire convention (F23). Platform C varargs rejected: zero
+   named parameters and an all-I64 `argv` do not map onto `va_arg`. Internal
+   to the compiler; asm/host interop *with variadic functions* is T-class
+   constrained.
+3. **Default args are materialized by the caller** — including non-trailing
+   defaults and empty slots (`Test(,3);`, F23). The reference compiles each
+   default as code invoked via `Call()` (`PrsVar.HC`:625–645); ours uses
+   call-site const-eval or a thunk — no observable difference. `lastclass`
+   defaults require type-name metadata (sema retains names; also needed for
+   deferred reflection).
+4. **Class values**: ≤ 8 bytes pass/return as scalar bit-cast; > 8 bytes via
+   the platform convention (sret/memarg). Wire shape internal; HolyC
+   semantics unchanged.
+5. **Paren-less calls** (`Dir;` for no-arg/default-only functions, F23) are
+   grammar, resolved at call sites to full argument lists.
+6. **`&name` function addresses** are C function pointers (HC-FUN-18
+   declarator form).
+7. **Asm sees the compiler ABI (= C ABI)**: `CALL sym` inside islands follows
+   the same rules as compiled calls — internally consistent; divergence from
+   the reference's internal ABI is documented (prebuilt TOSB/ZXE interop
+   deferred, §8.3).
+8. **`interrupt`/`haserrcode`** (IRET-based, `OptPass789A.HC` ~380–420) are
+   x86 attribute-level; T-class diagnostic on AArch64.
 
-HolyC has no `main()` (F1). The driver takes `--entry <symbol>` (required for
-AOT; for JIT the harness supplies it). `holyc-runtime` provides a minimal
-`_start` that resolves and calls the entry symbol with no arguments, then
-exits via a host hook. This is a proposed convention, not corpus fact, and is
-listed as review question Q1.
+### 8.2 Execution model: top-level auto-execution (F19) **[P — revised]**
+
+The documented behavior is unambiguous (**Verified**, `Doc/Glossary.DD` via
+`holyc/08` §8.5): *"There is no main() routine. Instead, stmts outside
+functions are automatically executed upon loading."* The original
+`--entry`-required design violated this and is retracted (verification pass,
+`05` Area 5).
+
+- Sema collects top-level statements into a synthetic **init block** (a
+  first-class MIR artifact, §5.2).
+- **JIT**: the driver executes the init block immediately after compilation
+  (mirrors `CmpJoin`/`ExePrint` behavior).
+- **AOT**: the runtime startup sequence executes the init block before
+  handing control to the host (init-array or `_start` sequence — mechanism
+  per target; "no way to unload except by killing the task" has no portable
+  counterpart and is not reproduced).
+- `--entry <symbol>` is an **optional addition**: run an extra function
+  after top-level statements (or standalone when no top-level statements
+  exist). No default symbol name is imposed — HolyC has no `main()`.
+- Q1 in `04` §5 is resolved by this design.
 
 ### 8.3 Module formats (deferred)
 
@@ -348,17 +504,26 @@ signature handling before any consumer exists.
 
 ## 9. Diagnostics infrastructure (F17)
 
-- **Registry**: an enum of diagnostic conditions with stable IDs. Seeds: the
-  82 conditions catalogued as identical across dialects (ZC-DIFF-08), the
-  `HC-ERR-*` requirements, and conformance/06 trigger messages
-  (`"Missing 'end' at "`, `"switch range error at "`, `"Too many *'s at "`,
-  `"Duplicate case at "`, `"Expecting '(' or '[' at "`, …). New conditions
-  (needed for permissivity edges, §5.3) get new IDs and are marked as
-  compiler-original.
-- **Structure**: `Diagnostic { id, severity, span, args }`; rendering is
-  per-dialect (ZealC templates append file:line where ZC-DIFF-09/10 say so).
-  Human output preserves the reference message wording as a prefix so
-  golden tests can match documented strings exactly.
+**Four diagnostic classes with different governance** (verification pass,
+`05` Area 4):
+
+| Class | Contents | Governance |
+|---|---|---|
+| **D — language/reference** | the 82 catalogued conditions (ZC-DIFF-08), HC-ERR-*, conformance trigger messages (`"Missing 'end' at "`, `"switch range error at "`, `"Too many *'s at "`, `"Duplicate case at "`, `"Expecting '(' or '[' at "`, …) | stable IDs; per-dialect templates; exact reference message prefixes; conformance-tested |
+| **C — compiler-original** | ICEs, CLI/option errors, permissive-typing edges with no reference counterpart (§5.3) | IDs marked `compiler-original`; never expected by D-class tests |
+| **R — runtime** | exception reporting (`PutExcept`/Panic-shaped output via host hooks), unhandled-exception termination | owned by `holyc-runtime` + host, not the compiler |
+| **T — target/capability** | unsupported-feature diagnostics from the capability table (AArch64 `asm{}`/`interrupt`/flag builtins, USE16/32 + RET/jmp-out in islands, non-adjacent `Carry` warning, `reg Rn`+asm warning) | emitted only when the feature is used |
+
+- **Permissiveness rule**: the reference silently accepts a great deal (no
+  type checking; asm "will not report certain invalid forms"; `%o`
+  silently discarded). Adding *new* warnings would change observable
+  compiler output, so D-class output stays exactly catalogued and C-class
+  extras are opt-in (`--extra-warnings`, off by default) — conformance
+goldens remain stable.
+- **Structure**: `Diagnostic { class, id, severity, span, args }`;
+  rendering is per-dialect (ZealC templates append file:line where
+  ZC-DIFF-09/10 say so). Human output preserves the reference message wording
+  as a prefix so golden tests can match documented strings exactly.
 - **Machine output**: JSON diagnostics for the harness (`03` §3).
 - **`no_warn`**: scope-based warning suppression parsed as a statement
   (HC-STM/`holyc/05`); error conditions are never suppressed.
@@ -418,3 +583,34 @@ JIT/AOT (both are thin orchestrations over `holyc-codegen`).
   report-and-continue in ZealC — behavior is per-dialect and tested).
 - Compiler-internal invariant violations are `unreachable!`/ICE with a
   diagnostic dump; ICEs are bugs, tracked, and never silently tolerated.
+
+## 13. Design-now constraints from deferred features
+
+Deferred features must not force retrofits (verification pass, `05` Area 9).
+These interfaces/shapes are fixed now, implemented later:
+
+1. **Lexer stream stack is programmatically injectable** — `#exe {}`'s
+   `StreamPrint` writes text into the compile stream; the file/stream stack
+   supports embedder-driven injection from M1 even though `#exe` execution is
+   deferred.
+2. **Symbol/extern model is first-class from M2** — names, linkage classes
+   (`static`/`public`/`extern`/`import`/`_extern`/`_import`/`_intern`),
+   external references. The JIT resolver hook and AOT relocations consume it;
+   a future TOSB/ZXE module format is then a serializer over the same model.
+3. **`holyc-asm` API separates island codegen from image-mode output** —
+   origin base, raw data sinks (`DU*`/`DUP()`/`BINFILE`), and patch records
+   exist in the API from M7; `.BIN` image generation (`ORG`/exports/patch
+   table) is a placement policy added later over the same encoder.
+4. **Runtime host-hook ABI frozen early and versioned** — symbol resolution,
+   task-state accessors, log/panic hooks; the runtime stays `no_std` so a
+   future kernel-API shim project can bind without touching the compiler.
+5. **MIR nodes carry spans from M3** — debug info and precise ICE attribution
+   are deferred; retrofitting spans is not.
+6. **Type names and member metadata retained in sema** — required *now* by
+   `lastclass` default args (F23) and by deferred reflection
+   (`ClassRep`/`DocForm` layer).
+7. **`$$` in expressions is not deferrable** — HC-EXP-07 is a conformance
+   requirement (AOT link-time / JIT runtime address of the `$$` site);
+   codegen must support position patch-points (V item in `02` §8; T-class
+   constrained diagnostic only if verification fails). `$$` in classes
+   (HC-TYP-18) is pure sema; `$$` in asm is island-local (§7.3 constraint).

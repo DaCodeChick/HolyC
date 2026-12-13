@@ -272,3 +272,38 @@ test expectations** in this corpus, now corrected:
 
 Evidence class of all of the above: Source-derived (parser/backend traced
 line-by-line; two shipping demo files as existence proofs); not executed.
+
+## 7. Architecture-verification-pass corrections (2026-12-12)
+
+The compiler-architecture verification pass (`../../docs/05-critical-verification.md`)
+re-checked load-bearing claims line-by-line against the reference trees and
+found two corpus errors, corrected here (audit-trail policy: recorded, not
+silently edited):
+
+1. **`Carry` attribution (wrong citation).** `11-semantics-edge-cases.md` §11.3
+   and `13-architecture-portability.md` claimed "**Verified**
+   (`Kernel/KernelA.HH`): `Carry` is a built-in function…". `Carry` does not
+   occur in KernelA.HH (nor anywhere in `Compiler/`). The actual binding is
+   `Kernel/KernelB.HH`:251 `public _intern IC_CARRY I64 Carry();` (ZealOS
+   `KernelB.HH`:204); emission `SETC AL; AND EAX,1` at
+   `Compiler/OptPass789A.HC`:752–755; optimizer flag-branch fusion at
+   `Compiler/OptLib.HC`:260–268/387–395. The semantic claim stands; the
+   citation is corrected in place in both files, and `15-examples.md` §15.2
+   carries an attribution note. Method note: an initial grep truncated by
+   `head -8` briefly suggested `Carry` existed nowhere in the tree — the
+   negative was rejected after line-level re-verification (no negative
+   conclusions from truncated greps).
+2. **HC-FUN-17 (wrong requirement).** The conformance spec claimed "HolyC has
+   no user-defined varargs … the `...` token appears in this context only".
+   Contradicted by `Doc/HolyC.DD` (**Verified** in `06-functions…md` §6.4:
+   `I64 AddNums(...)` with built-in `argc`/`argv[]`) and `PrsVar.HC`
+   `PrsDotDotDot()` :373–410. HC-FUN-17 rewritten; **HC-FUN-22** added
+   (`_intern`-bound register/flag builtins `Carry`/`GetRBP`/`GetRFlags`,
+   `KernelB.HH`:251/253/254).
+
+Additions from the same pass: **HC-STM-22** (top-level statements
+auto-execute — `Doc/Glossary.DD` via `08` §8.5, **Verified**; demo evidence
+`Demo/Carry.HC` top-level `BigCnt;`); **HC-FUN-03** amended (non-trailing
+defaults, empty slots `Test(,3);`, paren-less calls — `Doc/HolyC.DD`
+**Verified**). Companion executable tests (T24 et al.) are logged as gaps
+G1/G2 in `docs/05-critical-verification.md` for milestone ingestion.

@@ -13,9 +13,16 @@ Source of truth: `Compiler/PrsVar.HC` (declarations), `Compiler/PrsStmt.HC`
   not allowed in parameter lists: `"No arrays in fun args at "`
   (`Compiler/PrsVar.HC`:257). Pointer parameters are the norm.
 - **HC-FUN-03.** Default arguments are supported: a parameter may carry a default
-  value expression; call sites omit trailing defaulted args. `lastclass` is a
+  value expression; call sites omit trailing defaulted args. Defaults need
+  **not** be trailing and **empty argument slots** take the defaults:
+  `U0 Test(I64 i=4,I64 j,I64 k=5)` is valid and `Test(,3);` passes
+  i=default, j=3, k=default (`Doc/HolyC.DD`, **Verified** — amended by the
+  architecture-verification pass; the original text mentioned only trailing
+  omission). A default is a compile-time constant expression compiled to code
+  and invoked via `Call()` (`PrsVar.HC`:625–645). `lastclass` is a
   default-arg keyword bound to the previous arg's class name
-  (`Compiler/PrsVar.HC`:631; `Demo/LastClass.HC`).
+  (`Compiler/PrsVar.HC`:631; `Demo/LastClass.HC`). A function with no args,
+  or only defaulted args, may be called **without parentheses** (`Dir;`).
 - **HC-FUN-04.** Functions may be recursive (name is in scope inside the body).
   There is no separate prototype requirement; a call to a not-yet-defined
   function at global scope follows the forward-reference rules (`"Illegal fwd ref
@@ -76,10 +83,26 @@ Source of truth: `Compiler/PrsVar.HC` (declarations), `Compiler/PrsStmt.HC`
   type-checked**: values are passed as 64-bit words; the callee interprets per its
   declared parameter types only where codegen requires (register/stack placement
   is uniform 8-byte slots in the reference).
-- **HC-FUN-17.** Variadic: HolyC has no user-defined varargs in the C sense;
-  `Print`/`StrPrint`-style variadics are implemented as kernel functions with
-  fixed leading args plus a vararg tail (see `Kernel/StrPrint.HC`). The
-  `"..."` token appears in this context only.
+- **HC-FUN-17.** User-defined variadic functions: `...` is a standalone
+  argument marker; the body accesses the arguments through the built-in
+  members `argc` (I64 count) and `argv[]` (array of I64s) — e.g.
+  `I64 AddNums(...) { ... for (i=0;i<argc;i++) res+=argv[i]; ... }`
+  (`Doc/HolyC.DD`, **Verified**; `PrsVar.HC` `PrsDotDotDot()` :373–410).
+  This is **not** C-style `va_arg` variadics. *(Architecture-verification
+  pass correction: an earlier revision claimed HolyC has no user-defined
+  varargs and that `...` appears only in kernel vararg tails — contradicted
+  by the sources above. Kernel `Print`/`StrPrint`-style variadics exist as
+  well (`Kernel/StrPrint.HC`) but are ordinary functions, not the `...`
+  marker.)*
+- **HC-FUN-22.** Register/flag builtins are `_intern`-bound: `public _intern
+  IC_CARRY I64 Carry();`, `public _intern IC_GET_RBP U8 *GetRBP();`,
+  `public _intern IC_GET_RFLAGS I64 GetRFlags();` (`Kernel/KernelB.HH`:251,
+  253, 254; ZealOS `KernelB.HH`:204 ff.). `IC_CARRY` is emitted as
+  `SETC AL; AND EAX,1` (`OptPass789A.HC`:752–755); `IC_GET_RFLAGS` as
+  `PUSHF; pop RAX` (:748–751); the optimizer fuses branches on the live flag
+  (`OptLib.HC`:260–268, 387–395 → `IC_BR_CARRY`/`IC_BR_NOT_CARRY`).
+  x86-specific; flag adjacency between a flag-producing operation and the
+  read is an implicit IC-machine contract.
 - **HC-FUN-18.** Function pointer type: `Type (*fp)(args)` — the reference parses
   pointer-to-function declarators with the `(*name)` form
   (`Demo/ClassMeta.HC`:35 `U0 (* fp_output_fun)(I64 i);`).

@@ -156,3 +156,13 @@ The statement parser (`PrsStmt`, `Compiler/PrsStmt.HC`) recognizes exactly:
   used raises `"import not needed at "` (:270, :315); `"Illegal fwd ref at "`
   (`PrsExp.HC`:839) guards forward references; a class may be forward-referenced
   with `extern` but only pointer references are valid (`Doc/Quirks.DD`).
+- **HC-STM-22.** Top-level statements (outside any function) are automatically
+  executed: "There is no main() routine. Instead, stmts outside functions are
+  automatically executed upon loading" (`Doc/Glossary.DD`, **Verified**, cited
+  in `../08-compile-time-execution.md` §8.5); in JIT mode, `CmpJoin()`
+  compiles the statements into immediately executable blocks
+  (`Compiler/CMain.HC` ~35–150). Shipping demos rely on it: `Demo/Carry.HC`
+  contains top-level paren-less calls (`BigCnt;`). *(Added by the
+  architecture-verification pass, 2026-12-12 — see `../AUDIT.md` §7; the
+  companion executable test T24 is gap G1, ingested at architecture
+  milestone M3.)*

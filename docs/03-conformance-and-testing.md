@@ -38,8 +38,8 @@ IDs directly so every failing test points at a cited requirement.
 | HC-LEX-01…31 | lexer, literals, comments, directives, lookahead quirk | M1 (golden), M2 (`#assert` eval) |
 | HC-TYP-01…23 (+ZC-DIFF-01 amendment) | types, packed layout, sizeof/offset, pointer stars | M2 |
 | HC-EXP-01…19 + 16a | operators, precedence, casts, no-short-circuit, range comparisons | M2 (semantics), M3 (execution) |
-| HC-STM-01…21 + 19a + 05a | statements, switch/sub-switch, goto, try/catch, lock, asm-in-fun, labeled stmts | M3–M4 |
-| HC-FUN-01…21 | functions, default args, externs, `_intern`, linkage | M2–M3 |
+| HC-STM-01…21 + 19a + 05a + 22 | statements, switch/sub-switch, goto, try/catch, lock, asm-in-fun, labeled stmts, **top-level auto-execution** | M3–M4 |
+| HC-FUN-01…21 + 22 (03/17 amended) | functions, default args (incl. non-trailing/empty slots), linkage, **intern-bound register/flag builtins** | M2–M3 |
 | HC-ERR-01…03 + 82-condition registry | diagnostics | M2 (golden), ongoing |
 | HC-ARC-* / §2 no-gating note | runtime/OS/arch boundary behavior | M3+ (gating) |
 | T1–T23 | minimal executable test cases (T8/T9/T10 post-audit; T23 added) | M3–M4 execution gates |
@@ -59,7 +59,8 @@ the manifest with `status: deferred` so coverage is visible, not lost.
 | `unit` | lexer tokens, parser AST snapshots, sema symbol/layout tables | `--parse-only` / Rust unit tests | HC-LEX golden token streams; packed-layout offset tables (HC-TYP) |
 | `diag` | exact diagnostic conditions, messages (per-dialect templates), spans, exit codes, `no_warn` suppression | `--parse-only`, JSON diagnostics compared | all 82 conditions ≥1 trigger each (ZC-DIFF-08); T9 (unclosed `start:` group), T10 (range limit), HC-ERR-* |
 | `run` | program stdout/exit status | `--jit` and `--aot` (both must pass) | T1–T23; TZ subset |
-| `bytes` | exact emitted machine-code sequences | `holyc-asm` goldens; optional `--emit-bytes` | ZC-INS-*, U3 kludge encoding, U10 REX-without-clamp fixtures |
+| `bytes` | exact emitted machine-code sequences | `holyc-asm` goldens; optional `--emit-bytes` | ZC-INS-*, U3 kludge encoding, U10 REX-without-clamp fixtures, flag-fusion islands (`add; setc al; and eax,1`) |
+| `advisory` | expectations resting on **[U]** items or known fidelity gaps — run and report, never fail the gate | any | `i4` reg-retention example (§01 §5.5), `Carry` non-adjacent uses, `$$`-in-asm island position |
 | `differential` | same source under both dialects; output identical except the documented ZC-DIFF deltas | both dialects | `PTR_STARS_NUM` (`****p` legal HolyC / error ZealC), `PopCount` presence, `#assert` file:line wording |
 | `layout` | `sizeof`/`offset`/member-offset goldens incl. multi-level access | unit | HC-TYP; `holyc/README` note 1 |
 | `arch-gated` | behavior that exists only on one target | target-filtered | asm tests (x86-64 only), `popcnt` instruction vs fallback, `LOCK` prefixes, `interrupt` flag |
@@ -97,6 +98,12 @@ corpus's ⚠ marker in metadata.
   source spelling (keyword id 24 is `default`); `#define` function-macro form
   is rejected; ternary/`continue`/bit-fields/F32 are rejected or documented
   per HC-LEX/HC-TYP.
+- **Permissiveness tests (fidelity, not laxity):** the reference silently
+  accepts forms other toolchains reject — asm "will not report certain
+  invalid forms" (`Doc/Asm.DD`), `%o` discarded silently, type mismatches
+  reinterpreted. Accept-fixtures for documented quirky forms are required;
+  adding *new* validation errors is a conformance violation (§01 §9 rule).
+  T-class capability diagnostics are tested as emitted-only-on-use.
 - Exit-status tests: error count > 0 → nonzero exit; warnings alone → zero
   exit (matching reference `error_cnt`/`warning_cnt` behavior).
 - `no_warn` scope tests: warning suppressed in scope, errors not.
@@ -132,6 +139,14 @@ the corpus (tracked in `04-roadmap.md` §4): U2 (REX redundancy — asm bytes
 only), U3 (MOVHLPS/MOVLHPS kludge — `bytes` tests), U10 (REX clamp matrix —
 `bytes` tests), plus the corpus's own recorded doc-vs-source discrepancies
 (`holyc/README` notes 1–7, e.g. the resolved `%o` discard behavior).
+
+New fidelity-gap advisories added by the verification pass (`05`): the `i4`
+reg-var-retention example (§01 §5.5 — deterministic storage model diverges,
+fixture advisory), `Carry`/`GetRFlags` flag adjacency (best-effort via
+fusion islands; non-adjacent uses advisory), `$$`-in-asm island-local
+position, `Caller(i)` chain-edge semantics, built-in float-constant bit
+patterns (x87 10-byte vs F64), `To*` conversion-helper origin (library vs
+builtin — resolve at M2).
 
 ## 8. What is deliberately *not* tested in v1
 
