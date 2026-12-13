@@ -73,17 +73,28 @@ Note the doc omits `%=` and `^^`'s position; `%=` is in the assign-op row (the d
 - The `max_prec` parameter controls when the expression ends (e.g. for `if`, the
   expression ends at the `)` or `;`).
 
-## 4.6 Boolean short-circuit
+## 4.6 Boolean operators — NO short-circuit in codegen
 
-**Source-derived** (`Compiler/PrsExp.HC` lines ~180–240):
-- `&&` and `||` are handled with a `NOP1` placeholder and a `PUSH_CMP` (a stack push
-  of the comparison result).
-- The compiler generates short-circuit logic for `&&`/`||` (verified by the
-  `IC_NOP1` and `IC_AND_AND`/`IC_OR_OR` handling in `OptPass012.HC` lines ~141–163).
+**Verified** (`Compiler/BackB.HC`, `ICAndAnd()` lines 30–49, `ICOrOr()` lines
+51–73): the backend materializes **both** operands into scratch registers (RDX and
+RCX) *before* testing either. There is no branch that skips evaluation of the
+second operand. **`&&` and `||` do not short-circuit in the reference
+implementation** — both sides are always evaluated, side effects included.
 
-**Verified** (`Doc/GuideLines.DD`): "In-order, short circuit logic is assumed." and
-"Avoid boolean expression assignments. Boolean assignments don't have short circuit logic
-and are not compiled efficiently."
+**Doc discrepancy** (`Doc/GuideLines.DD`:77,79): "In-order, short circuit logic is
+assumed." and "Avoid boolean expression assignments. Boolean assignments don't have
+short circuit logic and are not compiled efficiently." The doc implies control-flow
+conditions have short-circuit logic; the backend codegen does not implement it for
+any context. The doc statement is a coding guideline, not a description of codegen.
+
+**Source-derived** (`Compiler/PrsExp.HC` lines ~182–184, ~231): the frontend adds
+`IC_NOP1` placeholders around `IC_AND_AND`/`IC_OR_OR`; these are class/bookkeeping
+helpers (see `OptPass012.HC` lines 141–153 for `IC_PUSH_CMP` handling), **not**
+short-circuit branch machinery.
+
+**Consequence:** `f() && g()` always calls both `f` and `g`. A conforming
+implementation that short-circuits would produce different observable behavior.
+See `conformance/03-expressions.md` HC-EXP-16a.
 
 ## 4.7 Chained comparison (range)
 

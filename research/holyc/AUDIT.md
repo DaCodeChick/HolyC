@@ -147,21 +147,74 @@ internal consistency.
 
 ## 3. Remaining uncertainties / unresolved findings
 
-1. **`%03tZ` format** — the exact rendering of the `tZ` (table lookup) format is not
-   documented in `Doc/Print.DD`; it is inferred from usage in `Demo/DateTime.HC`.
-2. **`IC_ADD_RSP1` vs `IC_ADD_RSP`** — the exact difference between these two
-   intermediate-code instructions is not fully documented; the corpus documents the
-   caller-side semantics (RET1/ARGPOP → caller emits IC_ADD_RSP1 (no-op in backend);
-   NOARGPOP → caller emits IC_ADD_RSP).
-3. **`F32`/`UF32`/`UF64`** — these are in the raw-type defines and `ST_RAW_TYPES` but
-   NOT in the `internal_types_table`. The intended semantics (per `Doc/HolyC.DD`) is
-   "no F32 float"; the source is aspirational.
-4. **`sizeof`/`offset` multiple levels** — the doc says one level; the source allows
-   multiple levels. The intended semantics is unresolved.
-5. **`.BIN` file format** — the exact patch-table layout is documented from source
-   inspection but not from docs; the patch table format is not fully documented.
-6. **Doc-mode (`.DD`) token synthesis** — the exact set of `DOCT_*` entries and their
-   token mappings is source-derived but not fully documented.
+**Closure pass (post-audit):** all six original uncertainties were investigated
+against the reference source. Resolutions below; details in
+`conformance/` (HC-STR-01/02, HC-TYP-03/11, `08-compile-time-execution.md` §8.6,
+`02-lexical-grammar.md` doc-mode section).
+
+1. **`%03tZ` format — RESOLVED (source-derived).** `%Z` =
+   `DefineSub(argv[cur_arg],argv[cur_arg+1])`: index into the NUL-separated
+   define-string named by the second arg (`Kernel/StrPrint.HC`:379–384). The `t`
+   flag sets `PRTF_TRUNCATE` (:283–285), and `OutStr()` truncates to the field
+   width (:27–28). So `%03tZ` prints table entry *index*, truncated to 3 chars.
+   (`%z` is the same for literal lists via `LstSub`, :373–378.)
+2. **`IC_ADD_RSP1` vs `IC_ADD_RSP` — RESOLVED (verified).** `IC_ADD_RSP1` is a
+   bookkeeping-only IC with an empty backend handler (`Compiler/OptPass789A.HC`:1038
+   — `case IC_ADD_RSP1: break;`); `IC_ADD_RSP` invokes `ICAddRSP()` which emits a
+   real `add rsp,imm` (`Compiler/BackLib.HC`:59; handler at `OptPass789A.HC`:720).
+   The parser emits RSP1 when the callee pops (Ff_RET1/Ff_ARGPOP, callee `RET
+   imm16`) and RSP when the caller must pop (`Compiler/PrsExp.HC`:574–582,
+   `PrsStmt.HC`:871–873). Indirect calls additionally emit `IC_ADD_RSP,8` for the
+   pushed indirect target.
+3. **`F32`/`UF32`/`UF64` — RESOLVED (source-derived).** Not aspirational, not
+   usable: `RT_F32` 12 `//Not implemented`, `RT_UF32` 13 `//Not implemented,
+   Fictitious`, `RT_UF64` 15 `//Fictitious` (`Kernel/KernelA.HH`:1575–1578), and
+   none appear in `internal_types_table` (`Compiler/CInit.HC`:1–17). The only
+   references (`Adam/DolDoc/DocWidgetWiz.HC`:799–801, `DocForm.HC`:153) are
+   display-range checks. Doc and source agree: F64 is the only float.
+4. **`sizeof`/`offset` multiple levels — RESOLVED as a doc-vs-source discrepancy
+   (source-authoritative).** `PrsSizeOf` loops `while (Lex(cc)=='.')` and
+   `PrsOffsetOf` loops `do{...}while(Lex(cc)=='.')` (`Compiler/PrsExp.HC`
+   ~331–345, ~371–378); both accept arbitrary depth, including through global
+   vars and array dims (`tmpc->size*tmpm->dim.total_cnt`). `Doc/HolyC.DD`:232 is
+   stale. Recorded as conformance gap HC-TYP-11; implementers must choose.
+5. **`.BIN` patch-table format — RESOLVED (source-derived).** Full layout now
+   documented in `08-compile-time-execution.md` §8.6 and `conformance/07`:
+   header (32 B) → AOT code → patch table at `patch_table_offset`; entries are
+   `U8 type, U32 count/val, NUL-terminated name, payload`; writer in
+   `Compiler/CMain.HC` `Cmp()` ~441–535 (ABS_ADDR list, DATA_HEAP blocks with
+   I64 size + U32 ref list, exports then imports, `IET_END`, 16 zero pad bytes,
+   total size rounded to 16); reader in `Kernel/KLoad.HC` `LoadPass1/2` ~67–178
+   (per-type payload consumption; `IET_MAIN` invoked in pass 2).
+6. **Doc-mode token synthesis — RESOLVED (source-derived).** 43 `DOCT_*` types
+   + `DOCT_TYPES_NUM` (`Kernel/KernelA.HH`:904–948). The compiler consumes doc
+   entries in `LexGetChar()` (`Compiler/Lex.HC` ~124–210): `DOCT_TEXT` → text or
+   tag (with `$$` code injection via `LexDollar`), `DOCT_NEW_LINE` → `
+`
+   (line_num=y+2), `DOCT_TAB` → `	`, `DOCT_INS_BIN` → `TK_INS_BIN` (+ `cur_str`
+   = bin_data), `DOCT_INS_BIN_SIZE` → `TK_INS_BIN_SIZE` (+ `cur_i64` = size),
+   `DOCT_SHIFTED_Y` → script tokens or `$$` code, `DOCT_MARKER`/`DOCT_CURSOR` →
+   skipped, others → `$$`-code attempt then skip. Source-eligible types gated by
+   `cmp_type_flags_src_code` (`Compiler/Lex.HC`:322–323).
+
+**New findings from the closure pass** (not in the original audit):
+
+7. **`&&`/`||`/`^^` do NOT short-circuit (verified).** `ICAndAnd`/`ICOrOr`/
+   `ICXorXor` materialize both operands into scratch registers before testing
+   (`Compiler/BackB.HC`:30–100). `Doc/GuideLines.DD`:77,79 ("short circuit logic
+   is assumed") is a coding guideline contradicted by codegen. Corpus
+   `04-operators-expressions.md` §4.6 and `01-overview.md` corrected; recorded as
+   HC-EXP-16a and test T3/T18.
+8. **`/* */` block comments exist and nest (verified).** `Compiler/Lex.HC`
+   ~1119–1145 keeps a depth counter; unterminated comments return `TK_EOF`
+   silently. Recorded as HC-LEX-06a and test T22.
+9. **No ternary `?:` operator (source-derived by absence).** No `'?'` handling in
+   the expression parser; `?` occurs only in format strings/doc syntax. Recorded
+   as HC-EXP-08.
+10. **Chained comparisons (`13<=age<20`) use `IC_PUSH_CMP` AND-ing
+    (verified).** `Compiler/PrsExp.HC` ~227–235; `Doc/HolyC.DD` documents the
+    idiom. Recorded in `04-operators-expressions.md` §4.7 (pre-existing) and now
+    cross-referenced from the conformance spec.
 
 ---
 

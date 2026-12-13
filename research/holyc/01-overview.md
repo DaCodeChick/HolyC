@@ -32,12 +32,15 @@ function addresses."
 - **No `#define` functions.** "I'm not a fan" (`Doc/HolyC.DD`).
 - **No bit fields**, but there are `U64i`-style sub-int unions and bit-access routines
   (`Doc/HolyC.DD`, `Doc/Bit.DD`).
-- **No F32.** `F64` is the only floating type. (`Doc/HolyC.DD`; `Compiler/CInit.HC`
-  internal types table lists `F32`/`UF32` as not implemented.)
+- **No F32.** `F64` is the only floating type. (`Doc/HolyC.DD`:18–19;
+  `RT_F32`/`RT_UF32` marked `//Not implemented` in `Kernel/KernelA.HH`:1575–1576;
+  `F32` absent from the `internal_types_table`, `Compiler/CInit.HC`:1–17.)
 - **No `continue` statement**; use `goto`. (`Doc/HolyC.DD`.)
 - **No `typedef`**; use `class`. (`Doc/HolyC.DD`.)
-- **No `switch` on pointers**, no boolean-short-circuit in boolean assignments, etc.
-  (see [04-operators-expressions.md](04-operators-expressions.md)).
+- **No short-circuit `&&`/`||`**: the backend evaluates both operands before
+  testing either (`Compiler/BackB.HC` `ICAndAnd`/`ICOrOr`). The docs' "short
+  circuit logic is assumed" (`Doc/GuideLines.DD`:77) is a coding guideline, not a
+  description of codegen. See [04-operators-expressions.md](04-operators-expressions.md).
 
 ### Relationship to C / C++
 

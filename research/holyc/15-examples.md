@@ -511,7 +511,12 @@ Date2Struct(&ds,Now+local_time_offset);
 - `local_time_offset` — timezone offset (in CDATE_FREQ units; `CDATE_FREQ=49710` Hz).
 - `CDateStruct` — a struct with `hour`, `min`, `sec`, `day_of_week`, `mon` fields.
 - `Date2Struct()` — converts a `CDate` to a `CDateStruct`.
-- `%03tZ` — table lookup format (`tZ` = lookup from a string table).
+- `%03tZ` — **resolved (source-derived)**: `%Z` = `DefineSub(index, define_name)` —
+  looks up entry *index* in the NUL-separated define-string *define_name*
+  (`Kernel/StrPrint.HC`:379–384). The `t` flag sets `PRTF_TRUNCATE` (:283–285);
+  `OutStr()` truncates the result to the field width (:27–28). So `%03tZ` prints
+  the table entry truncated to 3 characters. `%z` (:373–378) is the same for
+  literal `\0`-separated lists via `LstSub()`.
 
 ## 15.15 Once
 

@@ -203,6 +203,29 @@ class CBinFile
 #define IET_MAIN			25
 ```
 
+**Verified — patch-table record layout** (writer `Compiler/CMain.HC` `Cmp()`
+~441–535; reader `Kernel/KLoad.HC` `LoadPass1`/`LoadPass2` ~67–178). The patch
+table starts at `patch_table_offset` (= `sizeof(CBinFile)+aot_U8s`); each record
+is `U8 type, U32 count-or-value, NUL-terminated name (may be empty), payload`:
+
+| Type | Payload | Reader action |
+|------|---------|---------------|
+| `IET_ABS_ADDR` (20) | `U8 zero` + `count` × `U32` RIP offsets | pass1: `*(U32*)(module_base+rip) += module_base` |
+| `IET_CODE_HEAP`/`ZEROED` (21/22) | `I32 size` + `count` × `U32` refs | pass1: alloc, `*(I32*)(base+rip) += ptr` |
+| `IET_DATA_HEAP`/`ZEROED` (23/24) | `I64 size` + `count` × `U32` refs | pass1: alloc, `*(I64*)(base+rip) += ptr` |
+| `IET_REL32/IMM32_EXPORT` (16/17) | name only | pass1: hash-add export (`val=rip+base` or `val=rip`) |
+| `IET_REL_I0..IET_IMM_I64` (2–11) | import patch | pass1: `LoadOneImport()` (`Kernel/KLoad.HC` ~30–53: `REL_n` stores `i-ptr-n`, `IMM` stores `i`) |
+| `IET_MAIN` (25) | — | pass2: `Call(rip+module_base)` |
+| `IET_END` (0) | — | terminate |
+
+Writer order: ABS_ADDR block first, then DATA_HEAP blocks, then **exports**, then
+**imports**, then `IET_END`, then 16 zero pad bytes; total file size rounded up
+to a multiple of 16 (`size=(sizeof(CBinFile)+aot_U8s+i+15)&-16`). Header fields:
+`jmp=0xEB+256*(sizeof(CBinFile)-2)` (short jmp over the header),
+`bin_signature='TOSB'`, `org` (INVALID_PTR ⇒ loader picks an aligned address;
+`module_align=1<<module_align_bits`, minimum 16 when code/data heaps differ —
+`Kernel/KLoad.HC` `Load()` ~194–220).
+
 ## 8.7 `Cmp()`, `CmpBuf()`, `CmpJoin()`
 
 **Source-derived** (`Compiler/CMain.HC` lines ~419–560):

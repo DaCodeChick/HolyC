@@ -278,17 +278,30 @@ lines ~830–850):
 
 ## 2.13 Doc-mode (.DD) files
 
-**Source-derived** (`Compiler/Lex.HC`, lines ~100–200):
-- When the file is a `.DD` doc (with `LFSF_DOC` set), the lexer reads the doc entries
-  (`DOCT_TEXT`, `DOCT_NEW_LINE`, `DOCT_TAB`, `DOCT_INS_BIN`, `DOCT_INS_BIN_SIZE`,
-  `DOCT_SHIFTED_Y`, `DOCT_MARKER`, `DOCT_CURSOR`) and synthesizes the token stream.
-- `DOCT_TEXT` entries are emitted as the text of the doc (with `$$` substitution via
-  `LexDollar()`).
-- `DOCT_NEW_LINE` produces a `\n` token.
-- `DOCT_TAB` produces a `\t` token.
-- `DOCT_INS_BIN`/`DOCT_INS_BIN_SIZE` produce `TK_INS_BIN`/`TK_INS_BIN_SIZE` tokens
-  with the binary payload available via `cc->cur_str`.
-- `DOCT_SHIFTED_Y` produces a `TK_SUPERSCRIPT`/`TK_SUBSCRIPT`/`TK_NORMALSCRIPT` token.
+**Verified** (`Compiler/Lex.HC` `LexGetChar()` ~107–210; `Kernel/KernelA.HH`
+~904–948 — 43 `DOCT_*` types + `DOCT_TYPES_NUM`=43):
+- When the file is a `.DD` doc (with `LFSF_DOC` set), the lexer walks the doc's
+  `CDocEntry` chain and synthesizes the token stream. Source-eligible entry types
+  are gated by `cmp_type_flags_src_code` (`Compiler/Lex.HC`:322–323:
+  `DOCT_TEXT|DOCT_TAB|DOCT_INS_BIN|DOCT_INS_BIN_SIZE`) plus the explicit switch
+  cases below.
+- `DOCT_TEXT` (0): emits the entry's `$`-code buffer if `LexDollar()` yields one
+  (line_num=y+1), else the entry's `tag` text, else skips to the next entry.
+- `DOCT_NEW_LINE` (1): produces `\n`; `line_num=doc_e->y+2` ("+1 because NEW_LINE
+  is on prev line"); increments `cmp.compiled_lines`.
+- `DOCT_TAB` (3): produces `\t`; `line_num=y+1`.
+- `DOCT_INS_BIN` (38): produces `TK_INS_BIN`; `cc->cur_str` = a copy of
+  `doc_e->bin_data->data` (size `bin_data->size`); prior `cur_str` freed.
+- `DOCT_INS_BIN_SIZE` (39): produces `TK_INS_BIN_SIZE`; `cc->cur_i64` =
+  `bin_data->size` (or 0).
+- `DOCT_SHIFTED_Y` (25): `$`-code if available, else `TK_SUPERSCRIPT`
+  (`attr<0`), `TK_SUBSCRIPT` (`attr>0`), or `TK_NORMALSCRIPT` (`attr==0`).
+- `DOCT_MARKER` (6) / `DOCT_CURSOR` (5): skipped entirely.
+- All other entry types (`default:` ~203–210): attempt `$`-code extraction, else
+  skip to the next entry.
+- The script tokens are re-mapped in ordinary mode: `TK_SUPERSCRIPT`→`>`,
+  `TK_SUBSCRIPT`→`<`, `TK_NORMALSCRIPT`→`=` (`Compiler/Lex.HC` ~452–458), and are
+  folded **into identifiers** as those characters (~478–492).
 
 ## 2.14 Preprocessor semantics — summary
 

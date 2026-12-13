@@ -33,7 +33,7 @@ operating-system dependencies, and architecture-specific behavior.
 | 01 | [01-overview.md](01-overview.md) | What HolyC is, design philosophy, scope vs C/C++, repository/toolchain orientation |
 | 02 | [02-lexical-grammar.md](02-lexical-grammar.md) | Lexer, tokens, identifiers, numbers, strings, char constants, comments, keywords, directives, `$$`, preprocessing semantics |
 | 03 | [03-types-classes-layout.md](03-types-classes-layout.md) | Built-in types, classes, unions, arrays, memory layout, alignment, member offsets, `$$=`, meta-data, `sizeof`/`offset`, `lastclass` |
-| 04 | [04-operators-expressions.md](04-operators-expressions.md) | Operator set, precedence, associativity, expressions, unary/binary/postfix, `$$`, casts, `defined()`, short-circuit, range comparisons |
+| 04 | [04-operators-expressions.md](04-operators-expressions.md) | Operator set, precedence, associativity, expressions, unary/binary/postfix, `$$`, casts, `defined()`, no-short-circuit booleans, range comparisons |
 | 05 | [05-statements.md](05-statements.md) | Statements: blocks, if/else, for/while/do, switch (incl. sub-switch, null cases, ranges, unbound), goto, return, break, `lock{}`, `no_warn`, `try/catch`, asm blocks, labeled statements |
 | 06 | [06-functions-scoping-linkage.md](06-functions-scoping-linkage.md) | Function declarations/definitions, return types, default args (incl. non-trailing), `...`/`argc`/`argv`, `static`, `public`, `extern`/`import`/`_extern`/`_import`, `_intern`, scoping rules, hash-table sym tables, `lastclass` |
 | 07 | [07-calling-conventions.md](07-calling-conventions.md) | Argument passing (stack, caller-cleanup), return in RAX, `RET1`/`argpop`/`noargpop`, reg-var conventions, clobber masks, `interrupt`/`haserrcode`, calling external/JIT/AOT, `Call()`, `LastFun`, frame layout |
@@ -65,10 +65,11 @@ during research and are documented in the relevant section:
 1. **`sizeof`/`offset` levels** — `Doc/HolyC.DD` says both accept one level of member
    vars; the source in `Compiler/PrsExp.HC` (`PrsSizeOf()` and `PrsOffsetOf()`)
    allows multiple levels of member access via `while (Lex(cc)=='.')` loops.
-2. **F32** — `Doc/HolyC.DD` says "no F32 float"; `Compiler/CInit.HC` and
-   `Kernel/KernelA.HH` list `F32`/`UF32` in the internal types table (as "Not
-   implemented"/"Fictitious"). The doc is the intended semantics; the source is
-   aspirational.
+2. **F32** — `Doc/HolyC.DD` says "no F32 float"; the source agrees in effect:
+   `RT_F32`/`RT_UF32` are marked `//Not implemented`/`//Fictitious`
+   (`Kernel/KernelA.HH`:1575–1576) and F32 is absent from `internal_types_table`
+   (`Compiler/CInit.HC`:1–17). F64 is the only floating type. No discrepancy
+   remains — resolved during the closure pass (AUDIT.md §3.3).
 3. **`#define` directives and `#ifdef`/`#ifndef`** — the doc lists `#define` as a
    preprocessing directive; the source treats `#define` as a lexical extension, not
    a separate preprocessor pass.
@@ -81,3 +82,17 @@ during research and are documented in the relevant section:
 6. **`#exe {}` block hash-table reset** — the `#exe` block sees a hash table that is
    reset to `Fs->hash_table` for locals, with `htc->next` pointing at the caller's
    context. This is undocumented.
+7. **Short-circuit booleans** — `Doc/GuideLines.DD`:77,79 says "In-order, short
+   circuit logic is assumed", but the backend evaluates **both** operands of
+   `&&`/`||`/`^^` before testing either (`Compiler/BackB.HC` `ICAndAnd`/`ICOrOr`/
+   `ICXorXor` ~30–100). No short-circuit exists in codegen. Resolved during the
+   closure pass (AUDIT.md §3.7; `04-operators-expressions.md` §4.6;
+   `conformance/03-expressions.md` HC-EXP-16a).
+
+**Conformance specification.** A requirement-level conformance spec derived from
+the same reference lives in [conformance/](conformance/README.md):
+`01-lexical.md` (HC-LEX), `02-types.md` (HC-TYP), `03-expressions.md` (HC-EXP),
+`04-statements.md` (HC-STM), `05-functions.md` (HC-FUN), `06-errors.md` (HC-ERR),
+`07-architecture.md` (HC-ARC / runtime & OS boundaries), and
+`08-test-cases.md` (22 minimal test cases with expected results and citations).
+All expected results are Source-derived (no implementation was executed).
