@@ -2,17 +2,17 @@
 
 ## What HolyC is
 
-HolyC is a small, modern, single-threaded-by-convention, ring-0-only systems language
+HolyC is a small, modern, non-preemptive multi-tasking, ring-0-only systems language
 used to write TempleOS itself. It is "more than C and less than C++"
 (`Doc/Glossary.DD`, "HolyC" entry): it borrows C++-style default arguments, uses
 `class` in place of `struct`, has **no `typedef`** (classes replace it), has different
-operator precedence than C, has **no `main()`**, and has **no `sizeof` for classes**
-beyond a special `offset()` helper. It is not a portability-first language; it is a
+operator precedence than C, has **no `main()`**, and has `sizeof()`/`offset()`
+built-in helpers for classes. It is not a portability-first language; it is a
 language built to be compiled by the TempleOS compiler into TempleOS, with JIT and AOT
 modes.
 
 **Verified** (`Doc/Glossary.DD`, "HolyC" entry): "HolyC is more than C and less than C++.
-It has the default args of C++ and uses class in place of struct. It uses U0,U8,U16,I32,I64
+It has the default args of C++ and uses class in place of struct. It uses U0,U8,U16,U32,I64
 and I0,I8,I16,I32,I64 for signed and unsigned ints. It has different operator precedence.
 It has PASCAL-like function calls with no parens, but requires an & when referring to
 function addresses."
@@ -23,7 +23,7 @@ function addresses."
   both JIT and AOT. (`Doc/HolyC.DD`; `Doc/Glossary.DD`, "AOT Compile Mode".)
 - **JIT and AOT compilation.** Both modes are real compilers, not interpreters
   (`Doc/Features.DD`; `Doc/Glossary.DD`). JIT places code and data in heap-allocated
-  memory ready for in-place execution; AOT produces a flat `.BIN` file with a 16-byte
+  memory ready for in-place execution; AOT produces a flat `.BIN` file with a 32-byte
   `CBinFile` header and a patch table trailing (`Compiler/CMain.HC`, `Cmp()`).
 - **No type checking.** (`Doc/HolyC.DD`.) The compiler does not type-check expressions;
   it is a loose, dynamically-ish typed system with 64-bit arithmetic throughout.

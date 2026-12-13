@@ -115,7 +115,7 @@ switch [expr] { ... }
 with cases with really big, sparse ranges."
 - The jump table is allocated in `CCodeMisc` (`CMT_JMP_TABLE`).
 - The `range` is `hi - lo + 1` and must be `0 < range <= 0xFFFF`.
-- `lo` is clamped to 0 if it is `<= 16`.
+- `lo` is clamped to 0 if `0 < lo <= 16` (verified in `PrsSwitch()` line ~767).
 
 ### 5.7.7 Default case
 **Source-derived** (`Compiler/PrsStmt.HC` lines ~715–740):
@@ -192,5 +192,5 @@ prefix's applied to relevant insts within. It's a little shoddy."
   within the block (not every instruction).
 - The `start`/`end` sub-switch feature requires the `start:` and `end:` labels;
   goto/return/exception out of the `start` front-porch area is forbidden.
-- The `switch` `lo` is clamped to 0 if `lo <= 16` — this is undocumented and appears
+- The `switch` `lo` is clamped to 0 if `0 < lo <= 16` — this is undocumented and appears
   to be an optimization to make the jump table denser.

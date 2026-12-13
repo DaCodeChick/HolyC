@@ -8,8 +8,9 @@ standard. Some invalid insts are not flagged and some valid insts are not implem
 
 **Verified** (`Doc/GuideLines.DD`): "Assembly Language — See ::/Doc/Asm.DD."
 
-**Verified** (`Doc/HolyC.DD`): "The '`$$`' operator raises a base to a power." — no,
-that's a different `$$`. The `$$` in asm is the current instruction address.
+**Verified** (`Doc/HolyC.DD`): the `$$` operator refers to the current instruction
+address. The "raises a base to a power" operator is the backtick `` ` ``, not `$$`.
+The `$$` in asm is the current instruction address (`aotc->rip`).
 
 ## 10.2 Syntax
 
@@ -48,7 +49,7 @@ $$ works in classes.
 - `IMPORT` sym1name, sym2name; — import a system symbol.
 - `LIST`, `NOLIST` — list/no-list asm output.
 - `ALIGN num, fill_byte` — align to num boundary and fill with fill_byte.
-- `ORG num` — set code addr for JIT or set module Load() addr — has 16-byte CBinFile
+- `ORG num` — set code addr for JIT or set module Load() addr — has 32-byte CBinFile
   header and patch table trailing.
 - `BINFILE "FileName.BIN";` — embed a binary file.
 
@@ -202,7 +203,7 @@ class CBinFile
 };
 ```
 
-**Verified** (`Kernel/KernelA.HH` lines ~383–431): the `.BIN` file has a 16-byte
+**Verified** (`Kernel/KernelA.HH` lines ~383–431): the `.BIN` file has a 32-byte
 `CBinFile` header and a patch table trailing.
 
 **Verified** (`Kernel/KernelA.HH` lines ~383–431):

@@ -57,11 +57,17 @@ of endianness in the docs, but the asm opcodes and the `BIN_SIGNATURE_VAL = 'TOS
 
 ## 13.3 Alignment
 
-**Verified** (`Doc/HolyC.DD`): "There is no alignment." — no, that's not accurate.
-**Source-derived** (`Compiler/CMain.HC` lines ~40–50):
+**Source-derived** (`Compiler/PrsVar.HC` lines ~660–670):
+- Classes are **packed**, not aligned: each member is placed at `tmpc->size` (the
+  current size), and `tmpc->size += member_size * dim.total_cnt`. There is no
+  alignment padding between members.
+- The only exceptions are `$$=expr;` (explicit offset) and `union` (shared offset).
+
+**Source-derived** (`Compiler/CMain.HC` lines ~525–560):
 - The compiler emits `ALIGN` instructions as needed (e.g., for `.BIN` file header
   alignment).
-- The `.BIN` file has a `module_align_bits` field (16 = 64KiB).
+- The `.BIN` file has a `module_align_bits` field (the maximum `ALIGN` value
+  used in the module, in bits; `ALIGN 65536` → 16).
 
 **Verified** (`Doc/HolyC.DD`): "There is no F32 float."
 

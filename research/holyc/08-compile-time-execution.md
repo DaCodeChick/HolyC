@@ -157,7 +157,7 @@ object or exe files."
 
 **Verified** (`Compiler/CMain.HC`, `Cmp()`, lines ~419–560):
 - `Cmp()` compiles a `.PRJ` file to a `.BIN` file.
-- The `.BIN` file has a 16-byte `CBinFile` header and a patch table trailing.
+- The `.BIN` file has a 32-byte `CBinFile` header and a patch table trailing.
 - The `.BIN` file signature is `BIN_SIGNATURE_VAL` = `'TOSB'`.
 - The `.BIN` file has a `jmp` field, a `module_align_bits` field, a `reserved` field,
   a `bin_signature` field, and an `org` field.

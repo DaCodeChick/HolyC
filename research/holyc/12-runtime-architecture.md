@@ -2,14 +2,17 @@
 
 ## 12.1 OS assumptions
 
-**Verified** (`README.md`): "TempleOS is a 64-bit OS project aimed at the educational
-purposes and capability and flexibility of legacy OS/compiler tech."
+**Verified** (`ReadMe.TXT`): "TempleOS is 64-bit and will not run on 32-bit hardware."
 
-**Verified** (`README.md`): "It's written in a weird kind of way so that you can see
-the kernel, all of the libraries, even the bootstrap, from a single view."
+**Verified** (`ReadMe.TXT`): "TempleOS requires 512 Meg of RAM minimum."
 
-**Verified** (`README.md`): "The TempleOS boot image is available from the TempleOS
-mirror at <https://www.templeos.com/boot.html>."
+**Verified** (`ReadMe.TXT`): "TempleOS files are compressed and the source code can only
+be compiled by the TempleOS compiler... which is available when you boot the CD/DVD.
+TempleOS is 100% open source with all source present."
+
+**Verified** (`ReadMe.TXT`): "The source code can also be found at the TempleOS web site,
+http://www.templeos.org but cannot be compiled outside TempleOS because it's HolyC,
+a nonstandard C/C++ dialect, and asm."
 
 **Verified** (`Doc/Glossary.DD`): "Mainline TempleOS development starts with a fully
 bootstrapped kernel, compiler and shell. You probably don't want to look at the
@@ -20,8 +23,13 @@ task."
 
 ## 12.2 Task model
 
-**Verified** (`Doc/GuideLines.DD`): "Tasks are very lightweight and are never preempted
-by interrupts."
+**Verified** (`Doc/Welcome.DD`): "TempleOS is a x86_64, multi-cored, non-preemptive
+multi-tasking, ring-0-only, single-address_mapped (identity-mapped), operating system
+for recreational programming."
+
+**Verified** (`Doc/Strategy.DD`): "The Scheduler is for home systems. It is not
+preemptive. Disk requests are not broken-up, so sharing is bad. It's wonderfully
+simple."
 
 **Verified** (`Kernel/KernelA.HH` lines ~3229–3244):
 ```
@@ -75,8 +83,8 @@ class CBinFile
 };
 ```
 
-**Verified** (`Kernel/KernelA.HH` lines ~383–431): the `.BIN` file has a 16-byte
-`CBinFile` header and a patch table trailing.
+**Verified** (`Kernel/KernelA.HH` lines ~383–431): the `.BIN` file has a 32-byte
+`CBinFile` header (packed, no alignment) and a patch table trailing.
 
 **Verified** (`Kernel/KernelA.HH` lines ~383–431):
 - `BIN_SIGNATURE_VAL = 'TOSB'`.
@@ -167,11 +175,13 @@ types with `i` suffix.
 
 ## 12.12 Undocumented behaviors
 
-- The `.BIN` file format is a custom format with a 16-byte header and a patch table
+- The `.BIN` file format is a custom format with a 32-byte header and a patch table
   trailing.
 - The `jmp` field in the header is `0xEB + 256*(sizeof(CBinFile)-2)` — a jump
   instruction that skips the header.
-- The `module_align_bits` field is the alignment of the module in bits (16 = 64KiB).
+- The `module_align_bits` field is the maximum `ALIGN` value (in bits) used in the
+  module. `j=Bsf(i)` where `i` is the ALIGN value; e.g. `ALIGN 65536` (64KiB) → 16
+  (bit position of 65536).
 - The `reserved` field is unused.
 - The `org` field is the module Load() address.
 - The `patch_table_offset` field is the offset of the patch table in the file.

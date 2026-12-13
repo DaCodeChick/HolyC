@@ -43,12 +43,15 @@ RET
 - Args are pushed onto the stack in reverse order (the first arg is pushed last, so
   it ends up at the highest address).
 - The caller then calls the function (`IC_CALL`).
-- The caller pops the args off the stack after the call (`IC_ADD_RSP` or
-  `IC_ADD_RSP1`).
 - The `Ff_RET1` flag is set if `0 < arg_cnt << 3 <= I16_MAX` and the function does
   not have `...` — this enables the callee to pop the args (`RET imm`).
 - The `argpop` flag enables the callee to pop the args (`RET imm`).
-- The `noargpop` flag disables the callee-pop.
+- The `noargpop` flag disables the callee-pop — the caller pops the args via
+  `IC_ADD_RSP`.
+- When the function has `Ff_RET1` or `Ff_ARGPOP` (and not `Ff_NOARGPOP`), the caller
+  emits `IC_ADD_RSP1` (a no-op in the backend) — the callee pops the args via
+  `RET imm`. When the function has `Ff_NOARGPOP` (or `Ff_RET1` is not set), the caller
+  emits `IC_ADD_RSP` — the caller pops the args.
 
 **Verified** (`Compiler/PrsStmt.HC` lines ~140–180):
 ```
@@ -115,7 +118,8 @@ See Compiler Reg Masks (REGG_LOCAL_VARS), PUSH_C_REGS and POP_C_REGS."
 function flags. See IRQKbd()."
 
 **Source-derived** (`Compiler/OptPass789A.HC` lines ~380–420):
-- `interrupt` — the function uses `IRET` (0xCF) instead of `RET`.
+- `interrupt` — the function uses `IRET` (0xCF, preceded by REX.W prefix 0x48 →
+  `IRETQ` in 64-bit mode) instead of `RET`.
 - `haserrcode` — the function pops 8 bytes off the stack before `IRET` (the error
   code).
 
@@ -131,9 +135,15 @@ interrupt U0 IntNop()
 
 ## 7.7 `Call()` and `LastFun`
 
-**Source-derived** (`Compiler/CMain.HC`, lines ~591–629):
-- `Call()` — a function pointer that can be used to call a function by name.
-- `LastFun()` — returns the last function defined (used by `RunFile`).
+**Verified** (`Kernel/KernelB.HH` lines ~44–48):
+- `Call(U8 *machine_code)` — calls a function by its machine-code address. Implemented
+  as an asm function (`_CALL`).
+- `CallExtStr(U8 *name, ...)` — searches the sym table for a function by name and calls
+  it with the given args.
+- `CallInd(I64 (*fp_addr)(...), ...)` — calls a function pointer with the given args.
+- `CallExtNum(I64 num, ...)` — calls an external function by its number.
+- `LastFun(I64 argc, I64 *argv)` — executes the last function defined (used by
+  `ExeFile()`/`RunFile`).
 
 **Verified** (`Doc/HolyC.DD`): "When dealing with function addresses such as for
 callbacks, precede the name with '&'."

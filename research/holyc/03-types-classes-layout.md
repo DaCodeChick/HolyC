@@ -28,9 +28,14 @@ sub-word access (e.g. `I64i` union allows `.u16[1]` access).
 
 **Verified** (`Doc/HolyC.DD`): "There is no F32 float."
 
-**Verified** (`Compiler/CInit.HC` lines ~3–15): the internal types table also lists
-`F32`/`UF32` as "Not implemented" / "Fictitious". `RT_UF64` is "Fictitious". `RT_PTR`
-is numerically equal to `RT_I64` (=10) but treated as a pointer type.
+**Verified** (`Kernel/KernelA.HH` lines ~1564–1578): the internal type codes
+include `RT_F32` (12, "Not implemented"), `RT_UF32` (13, "Not implemented, Fictitious"),
+and `RT_UF64` (15, "Fictitious"). These are NOT in the `internal_types_table`
+(`Compiler/CInit.HC` lines ~6–15) — the table only lists `I0i`, `I0`, `U0i`, `U0`, `I8i`,
+`I8`, `Bool`, `U8i`, `U8`, `I16i`, `U16i`, `I32i`, `U32i`, `I64i`, `U64i`, `F64i`, `F64`
+(17 entries). The `F32`/`UF32`/`UF64` codes appear in the `ST_RAW_TYPES` display string
+(`Compiler/CInit.HC` line ~208) and in the raw-type defines. `RT_PTR` is numerically
+equal to `RT_I64` (=10) but treated as a pointer type.
 
 **Verified** (`Compiler/CInit.HC` line ~3):
 ```
@@ -184,15 +189,15 @@ i.u16[1]=0x9ABC;
 **Verified** (`Compiler/PrsExp.HC`, lines ~303–381):
 - `sizeof(classname)` — size of the class in bytes.
 - `sizeof(classname.member)` — size of the member (or array of members).
-- `sizeof(classname.member.submember)` — only one level is supported (no nested
-  sub-member sizeof). Verified: `if (Lex(cc)=='.') goto pu_sizeof_member;` allows one
-  level of member access, and the `do`/`while` loop in `PrsOffsetOf()` allows
-  multiple levels for `offset()` but the doc says only one level for both.
+- `sizeof(classname.member.submember)` — the `while (Lex(cc)=='.')` loop in
+  `PrsSizeOf()` allows multiple levels of member access (the doc says only one level
+  is supported). Verified in `Compiler/PrsExp.HC` lines ~315–360 (the `pu_sizeof_member:`
+  label is reached via `while (Lex(cc)=='.')`).
 - `sizeof(fun_ptr)` — `sizeof(U8 *)` = 8.
 - `offset(classname.member)` — offset of the member in the class.
 - `offset()` accepts multiple levels (`do { ... } while (Lex(cc)=='.')`) — see
   `PrsOffsetOf()` lines ~369–379. The doc says only one level of member vars is
-  supported; the source appears to allow multiple levels for `offset()`.
+  supported; the source allows multiple levels for both `sizeof()` and `offset()`.
 
 **Verified** (`Doc/HolyC.DD`): "There is a function available similar to sizeof which
 provides the offset of a member of a class. It's called offset. You place the class name
@@ -264,5 +269,5 @@ the explicit offset assignment.
 
 | Doc claim | Source behavior |
 |-----------|-----------------|
-| "Both sizeof() and offset() only accept one level of member vars" | `offset()` accepts multiple levels; `sizeof()` accepts one level (verified in `PrsSizeOf()` vs `PrsOffsetOf()`) |
-| "F32 is not implemented" | `F32`/`UF32` are in the internal types table as "Not implemented" but `F32` is also in `ST_RAW_TYPES` (`Compiler/CInit.HC` line ~287) |
+| "Both sizeof() and offset() only accept one level of member vars" | Both `sizeof()` and `offset()` accept multiple levels (verified in `PrsSizeOf()` vs `PrsOffsetOf()`) |
+| "F32 is not implemented" | `F32`/`UF32` are NOT in the `internal_types_table` (`Compiler/CInit.HC` lines ~6–15); they appear in `ST_RAW_TYPES` (`Compiler/CInit.HC` line ~208) and in the raw-type defines (`Kernel/KernelA.HH` lines ~1575–1578) |

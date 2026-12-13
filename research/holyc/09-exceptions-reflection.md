@@ -123,9 +123,10 @@ Fs->except_callers[i]=Caller(i+1);
 ### 9.1.6 Exception flags
 
 **Source-derived** (`Compiler/PrsStmt.HC`, `PrsTryBlk()`, lines ~830–880):
-- `try`/`catch` forces all local vars to `noreg` (`cc->flags|=CCF_NO_REG_OPT`).
-- The `interrupt` flag is also set on the try/catch function (the function is
-  interrupt-like).
+- `try`/`catch` forces all local vars to `noreg` (`cc->flags|=CCF_NO_REG_OPT`). This is
+  a TODO in the source (`Compiler/PrsStmt.HC` line ~852): "Currently no reg vars in
+  funs with try/catch". The `interrupt` flag is NOT automatically set on try/catch
+  functions — it is set by the `interrupt` keyword only.
 
 ### 9.1.7 `Break()`
 
@@ -175,7 +176,8 @@ Demo/LastClass.HC, ClassRep(), DocForm() and Demo/Dsk/BlkDevRep.HC."
 - `sizeof(classname)` — size of the class in bytes.
 - `sizeof(classname.member)` — size of the member.
 - `offset(classname.member)` — offset of the member in the class.
-- `sizeof()` accepts one level of member vars. `offset()` accepts multiple levels.
+- `sizeof()` accepts multiple levels of member vars (the `while (Lex(cc)=='.')` loop).
+  `offset()` also accepts multiple levels (the `do { ... } while (Lex(cc)=='.')` loop).
 
 ### 9.2.6 `$$` in classes
 

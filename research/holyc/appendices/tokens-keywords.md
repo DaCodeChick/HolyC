@@ -1,177 +1,145 @@
 # Appendix — Tokens and keywords
 
-## Tokens
+**Verified** (`Kernel/KernelA.HH` lines ~2079–2122): token codes.
 
-**Verified** (`Kernel/KernelA.HH` lines ~2079–2122):
-
-| Token | Value | Meaning |
-|-------|-------|---------|
-| `TK_EOF` | 0x00 | End of file |
-| `TK_IDENT` | 0x01 | Identifier |
-| `TK_NUM` | 0x02 | Number |
-| `TK_STRING` | 0x03 | String |
-| `TK_CHAR` | 0x04 | Char |
-| `TK_WS` | 0x05 | Whitespace |
-| `TK_SPACE` | 0x06 | Space |
-| `TK_COMMA` | 0x07 | Comma |
-| `TK_COLON` | 0x08 | Colon |
-| `TK_SEMI` | 0x09 | Semicolon |
-| `TK_LBRACE` | 0x0A | Left brace |
-| `TK_RBRACE` | 0x0B | Right brace |
-| `TK_LPAREN` | 0x0C | Left paren |
-| `TK_RPAREN` | 0x0D | Right paren |
-| `TK_LBRACK` | 0x0E | Left bracket |
-| `TK_RBRACK` | 0x0F | Right bracket |
-| `TK_DOT` | 0x10 | Dot |
-| `TK_GT` | 0x11 | Greater than |
-| `TK_LT` | 0x12 | Less than |
-| `TK_GT_EQ` | 0x13 | Greater than or equal |
-| `TK_LT_EQ` | 0x14 | Less than or equal |
-| `TK_NE` | 0x15 | Not equal |
-| `TK_EQ` | 0x16 | Equal |
-| `TK_NOT` | 0x17 | Not |
-| `TK_AND` | 0x18 | And |
-| `TK_OR` | 0x19 | Or |
-| `TK_XOR` | 0x1A | Xor |
-| `TK_SHL` | 0x1B | Shift left |
-| `TK_SHR` | 0x1C | Shift right |
-| `TK_MUL` | 0x1D | Multiply |
-| `TK_DIV` | 0x1E | Divide |
-| `TK_MOD` | 0x1F | Modulo |
-| `TK_ADD` | 0x20 | Add |
-| `TK_SUB` | 0x21 | Subtract |
-| `TK_ASSIGN` | 0x22 | Assign |
-| `TK_PLUS_ASSIGN` | 0x23 | Plus assign |
-| `TK_SUB_ASSIGN` | 0x24 | Sub assign |
-| `TK_MUL_ASSIGN` | 0x25 | Mul assign |
-| `TK_DIV_ASSIGN` | 0x26 | Div assign |
-| `TK_MOD_ASSIGN` | 0x27 | Mod assign |
-| `TK_SHL_ASSIGN` | 0x28 | Shift left assign |
-| `TK_SHR_ASSIGN` | 0x29 | Shift right assign |
-| `TK_AND_ASSIGN` | 0x2A | And assign |
-| `TK_XOR_ASSIGN` | 0x2B | Xor assign |
-| `TK_OR_ASSIGN` | 0x2C | Or assign |
-| `TK_INC` | 0x2D | Increment |
-| `TK_DEC` | 0x2E | Decrement |
-| `TK_HASH` | 0x2F | Hash (`#`) |
-| `TK_PLUS` | 0x30 | Plus |
-| `TK_MINUS` | 0x31 | Minus |
-| `TK_TILDE` | 0x32 | Tilde |
-| `TK_HASH_DEF` | 0x33 | Hash define (`#define`) |
-| `TK_HASH_INCLUDE` | 0x34 | Hash include (`#include`) |
-| `TK_HASH_EXE` | 0x35 | Hash exe (`#exe`) |
-| `TK_HASH_ASSERT` | 0x36 | Hash assert (`#assert`) |
-| `TK_HASH_IF` | 0x37 | Hash if (`#if`) |
-| `TK_HASH_IFDEF` | 0x38 | Hash ifdef (`#ifdef`) |
-| `TK_HASH_IFNDEF` | 0x39 | Hash ifndef (`#ifndef`) |
-| `TK_HASH_IFAOT` | 0x3A | Hash ifaot (`#ifaot`) |
-| `TK_HASH_IFJIT` | 0x3B | Hash ifjit (`#ifjit`) |
-| `TK_HASH_ELSE` | 0x3C | Hash else (`#else`) |
-| `TK_HASH_ENDIF` | 0x3D | Hash endif (`#endif`) |
-| `TK_HASH_HELP_INDEX` | 0x3E | Hash help_index (`#help_index`) |
-| `TK_HASH_HELP_FILE` | 0x3F | Hash help_file (`#help_file`) |
-| `TK_DBL_COLON` | 0x40 | Double colon (`::`) |
-| `TK_ELLIPSIS` | 0x41 | Ellipsis (`...`) |
-| `TK_STRING_LIT` | 0x42 | String literal |
-| `TK_CHAR_LIT` | 0x43 | Char literal |
-| `TK_NUM_LIT` | 0x44 | Number literal |
-| `TK_IDENT_LIT` | 0x45 | Identifier literal |
-| `TK_EOF_LIT` | 0x46 | EOF literal |
-
-## Keywords (KW_*)
-
-**Verified** (`Compiler/OpCodes.DD` lines ~140–187):
-
-| KW_* | Value | Meaning |
+| Code | Token | Meaning |
 |------|-------|---------|
-| `KW_INCLUDE` | 0 | `#include` |
-| `KW_DEFINE` | 1 | `#define` |
-| `KW_UNION` | 2 | `union` |
-| `KW_CATCH` | 3 | `catch` |
-| `KW_CLASS` | 4 | `class` |
-| `KW_TRY` | 5 | `try` |
-| `KW_IF` | 6 | `if` |
-| `KW_ELSE` | 7 | `else` |
-| `KW_FOR` | 8 | `for` |
-| `KW_WHILE` | 9 | `while` |
-| `KW_EXTERN` | 10 | `extern` |
-| `KW__EXTERN` | 11 | `_extern` |
-| `KW_RETURN` | 12 | `return` |
-| `KW_SIZEOF` | 13 | `sizeof` |
-| `KW__INTERN` | 14 | `_intern` |
-| `KW_DO` | 15 | `do` |
-| `KW_ASM` | 16 | `asm` |
-| `KW_GOTO` | 17 | `goto` |
-| `KW_EXE` | 18 | `#exe` |
-| `KW_BREAK` | 19 | `break` |
-| `KW_SWITCH` | 20 | `switch` |
-| `KW_START` | 21 | `start` |
-| `KW_END` | 22 | `end` |
-| `KW_CASE` | 23 | `case` |
-| `KW_DEFAULT` | 24 | `default` |
-| `KW_PUBLIC` | 25 | `public` |
-| `KW_OFFSET` | 26 | `offset` |
-| `KW_IMPORT` | 27 | `import` |
-| `KW__IMPORT` | 28 | `_import` |
-| `KW_IFDEF` | 29 | `#ifdef` |
-| `KW_IFNDEF` | 30 | `#ifndef` |
-| `KW_IFAOT` | 31 | `#ifaot` |
-| `KW_IFJIT` | 32 | `#ifjit` |
-| `KW_ENDIF` | 33 | `#endif` |
-| `KW_ASSERT` | 34 | `#assert` |
-| `KW_REG` | 35 | `reg` |
-| `KW_NOREG` | 36 | `noreg` |
-| `KW_LASTCLASS` | 37 | `lastclass` |
-| `KW_NO_WARN` | 38 | `no_warn` |
-| `KW_HELP_INDEX` | 39 | `#help_index` |
-| `KW_HELP_FILE` | 40 | `#help_file` |
-| `KW_STATIC` | 41 | `static` |
-| `KW_LOCK` | 42 | `lock` |
-| `KW_DEFINED` | 43 | `defined` |
-| `KW_INTERRUPT` | 44 | `interrupt` |
-| `KW_HASERRCODE` | 45 | `haserrcode` |
-| `KW_ARGPOP` | 46 | `argpop` |
-| `KW_NOARGPOP` | 47 | `noargpop` |
+| 0x000 | `TK_EOF` | End of file |
+| 0x001 | `TK_SUPERSCRIPT` | Doc-mode superscript; re-interpreted as `>` |
+| 0x002 | `TK_SUBSCRIPT` | Doc-mode subscript; re-interpreted as `<` |
+| 0x003 | `TK_NORMALSCRIPT` | Doc-mode normal; re-interpreted as `=` |
+| 0x100 | `TK_IDENT` | Identifier |
+| 0x101 | `TK_STR` | String literal |
+| 0x102 | `TK_I64` | Integer literal (64-bit) |
+| 0x103 | `TK_CHAR_CONST` | Character constant (up to 8 chars) |
+| 0x104 | `TK_F64` | Floating-point literal |
+| 0x105 | `TK_PLUS_PLUS` | `++` |
+| 0x106 | `TK_MINUS_MINUS` | `--` |
+| 0x107 | `TK_DEREFERENCE` | `->` |
+| 0x108 | `TK_DBL_COLON` | `::` |
+| 0x109 | `TK_SHL` | `<<` |
+| 0x10A | `TK_SHR` | `>>` |
+| 0x10B | `TK_EQU_EQU` | `==` |
+| 0x10C | `TK_NOT_EQU` | `!=` |
+| 0x10D | `TK_LESS_EQU` | `<=` |
+| 0x10E | `TK_GREATER_EQU` | `>=` |
+| 0x10F | `TK_AND_AND` | `&&` |
+| 0x110 | `TK_OR_OR` | `||` |
+| 0x111 | `TK_XOR_XOR` | `^^` |
+| 0x112 | `TK_SHL_EQU` | `<<=` |
+| 0x113 | `TK_SHR_EQU` | `>>=` |
+| 0x114 | `TK_MUL_EQU` | `*=` |
+| 0x115 | `TK_DIV_EQU` | `/=` |
+| 0x116 | `TK_AND_EQU` | `&=` |
+| 0x117 | `TK_OR_EQU` | `|=` |
+| 0x118 | `TK_XOR_EQU` | `^=` |
+| 0x119 | `TK_ADD_EQU` | `+=` |
+| 0x11A | `TK_SUB_EQU` | `-=` |
+| 0x11B | `TK_IF` | `#if` |
+| 0x11C | `TK_IFDEF` | `#ifdef` |
+| 0x11D | `TK_IFNDEF` | `#ifndef` |
+| 0x11E | `TK_IFAOT` | `#ifaot` |
+| 0x11F | `TK_IFJIT` | `#ifjit` |
+| 0x120 | `TK_ENDIF` | `#endif` |
+| 0x121 | `TK_ELSE` | `#else` |
+| 0x122 | `TK_MOD_EQU` | `%=` |
+| 0x123 | `TK_DOT_DOT` | `..` (case ranges) |
+| 0x124 | `TK_ELLIPSIS` | `...` (varargs) |
+| 0x125 | `TK_INS_BIN` | Doc-mode binary insert |
+| 0x126 | `TK_INS_BIN_SIZE` | Doc-mode binary insert size |
+| 0x127 | `TK_TKS_NUM` | End of token table (count terminator) |
 
-## Asm keywords (AKW_*)
+**Notes:**
+- `TK_SUPERSCRIPT`/`TK_SUBSCRIPT`/`TK_NORMALSCRIPT` are produced by the Doc-mode path
+  and re-interpreted as `>`, `<`, `=` respectively.
+- `TK_INS_BIN`/`TK_INS_BIN_SIZE` are Doc-mode binary inserts, not ordinary HolyC tokens.
+- `TK_TKS_NUM` is the count terminator, not a real token.
+- Single-character tokens (`'+'`, `'-'`, `'*'`, `'/'`, `'%'`, `'&'`, `'^'`, `'|'`,
+  `'<'`, `'>'`, `'='`, `'!'`, `'~'`, `'`'`, etc.) are passed directly as the character
+  itself (the `token` field holds the char value).
 
-**Verified** (`Compiler/OpCodes.DD` lines ~189–201):
+**Verified** (`Compiler/CompilerA.HH` lines ~239–312; `Compiler/OpCodes.DD` lines ~140–187):
+language keyword codes.
 
-| AKW_* | Value | Meaning |
-|-------|-------|---------|
-| `AKW_ALIGN` | 64 | `ALIGN` |
-| `AKW_ORG` | 65 | `ORG` |
-| `AKW_I0` | 66 | `I0` |
-| `AKW_I8` | 67 | `I8` |
-| `AKW_I16` | 68 | `I16` |
-| `AKW_I32` | 69 | `I32` |
-| `AKW_I64` | 70 | `I64` |
-| `AKW_U0` | 71 | `U0` |
-| `AKW_U8` | 72 | `U8` |
-| `AKW_U16` | 73 | `U16` |
-| `AKW_U32` | 74 | `U32` |
-| `AKW_U64` | 75 | `U64` |
-| `AKW_F64` | 76 | `F64` |
-| `AKW_U8P` | 77 | `U8*` |
-| `AKW_U16P` | 78 | `U16*` |
-| `AKW_U32P` | 79 | `U32*` |
-| `AKW_U64P` | 80 | `U64*` |
-| `AKW_I8P` | 81 | `I8*` |
-| `AKW_I16P` | 82 | `I16*` |
-| `AKW_I32P` | 83 | `I32*` |
-| `AKW_I64P` | 84 | `I64*` |
-| `AKW_F64P` | 85 | `F64*` |
-| `AKW_I0P` | 86 | `I0*` |
-| `AKW_U0P` | 87 | `U0*` |
-| `AKW_LIST` | 88 | `LIST` |
-| `AKW_NOLIST` | 89 | `NOLIST` |
-| `AKW_DU8` | 90 | `DU8` |
-| `AKW_DU16` | 91 | `DU16` |
-| `AKW_DU32` | 92 | `DU32` |
-| `AKW_DU64` | 93 | `DU64` |
-| `AKW_DUP` | 94 | `DUP` |
-| `AKW_IMPORT` | 95 | `IMPORT` |
-| `AKW_BINFILE` | 96 | `BINFILE` |
-| `AKW_USE16` | 97 | `USE16` |
-| `AKW_USE32` | 98 | `USE32` |
-| `AKW_USE64` | 99 | `USE64` |
+| Code | Keyword | Meaning |
+|------|---------|---------|
+| 0 | `KW_INCLUDE` | `#include` |
+| 1 | `KW_DEFINE` | `#define` |
+| 2 | `KW_UNION` | `union` |
+| 3 | `KW_CATCH` | `catch` |
+| 4 | `KW_CLASS` | `class` |
+| 5 | `KW_TRY` | `try` |
+| 6 | `KW_IF` | `if` |
+| 7 | `KW_ELSE` | `else` |
+| 8 | `KW_FOR` | `for` |
+| 9 | `KW_WHILE` | `while` |
+| 10 | `KW_EXTERN` | `extern` |
+| 11 | `KW__EXTERN` | `_extern` |
+| 12 | `KW_RETURN` | `return` |
+| 13 | `KW_SIZEOF` | `sizeof` |
+| 14 | `KW__INTERN` | `_intern` |
+| 15 | `KW_DO` | `do` |
+| 16 | `KW_ASM` | `asm` |
+| 17 | `KW_GOTO` | `goto` |
+| 18 | `KW_EXE` | `#exe` |
+| 19 | `KW_BREAK` | `break` |
+| 20 | `KW_SWITCH` | `switch` |
+| 21 | `KW_START` | `start` |
+| 22 | `KW_END` | `end` |
+| 23 | `KW_CASE` | `case` |
+| 24 | `KW_DFT` | `default` |
+| 25 | `KW_PUBLIC` | `public` |
+| 26 | `KW_OFFSET` | `offset` |
+| 27 | `KW_IMPORT` | `import` |
+| 28 | `KW__IMPORT` | `_import` |
+| 29 | `KW_IFDEF` | `#ifdef` |
+| 30 | `KW_IFNDEF` | `#ifndef` |
+| 31 | `KW_IFAOT` | `#ifaot` |
+| 32 | `KW_IFJIT` | `#ifjit` |
+| 33 | `KW_ENDIF` | `#endif` |
+| 34 | `KW_ASSERT` | `#assert` |
+| 35 | `KW_REG` | `reg` |
+| 36 | `KW_NOREG` | `noreg` |
+| 37 | `KW_LASTCLASS` | `lastclass` |
+| 38 | `KW_NO_WARN` | `no_warn` |
+| 39 | `KW_HELP_INDEX` | `#help_index` |
+| 40 | `KW_HELP_FILE` | `#help_file` |
+| 41 | `KW_STATIC` | `static` |
+| 42 | `KW_LOCK` | `lock` |
+| 43 | `KW_DEFINED` | `defined` |
+| 44 | `KW_INTERRUPT` | `interrupt` |
+| 45 | `KW_HASERRCODE` | `haserrcode` |
+| 46 | `KW_ARGPOP` | `argpop` |
+| 47 | `KW_NOARGPOP` | `noargpop` |
+| 89 | `KW_KWS_NUM` | End of keyword table |
+
+**Verified** (`Compiler/CompilerA.HH` lines ~288–312; `Compiler/OpCodes.DD` lines ~189–201):
+asm keyword codes.
+
+| Code | Keyword | Meaning |
+|------|---------|---------|
+| 64 | `AKW_ALIGN` | `ALIGN` |
+| 65 | `AKW_ORG` | `ORG` |
+| 66 | `AKW_I0` | `I0` |
+| 67 | `AKW_I8` | `I8` |
+| 68 | `AKW_I16` | `I16` |
+| 69 | `AKW_I32` | `I32` |
+| 70 | `AKW_I64` | `I64` |
+| 71 | `AKW_U0` | `U0` |
+| 72 | `AKW_U8` | `U8` |
+| 73 | `AKW_U16` | `U16` |
+| 74 | `AKW_U32` | `U32` |
+| 75 | `AKW_U64` | `U64` |
+| 76 | `AKW_F64` | `F64` |
+| 77 | `AKW_DU8` | `DU8` |
+| 78 | `AKW_DU16` | `DU16` |
+| 79 | `AKW_DU32` | `DU32` |
+| 80 | `AKW_DU64` | `DU64` |
+| 81 | `AKW_DUP` | `DUP` |
+| 82 | `AKW_USE16` | `USE16` |
+| 83 | `AKW_USE32` | `USE32` |
+| 84 | `AKW_USE64` | `USE64` |
+| 85 | `AKW_IMPORT` | `IMPORT` |
+| 86 | `AKW_LIST` | `LIST` |
+| 87 | `AKW_NOLIST` | `NOLIST` |
+| 88 | `AKW_BINFILE` | `BINFILE` |

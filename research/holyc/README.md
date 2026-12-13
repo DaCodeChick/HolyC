@@ -51,6 +51,10 @@ operating-system dependencies, and architecture-specific behavior.
 - [appendices/tokens-keywords.md](appendices/tokens-keywords.md) — full token and keyword lists
 - [appendices/asm-opcode-categories.md](appendices/asm-opcode-categories.md) — asm opcode families (summary)
 
+**Audit report.** See [AUDIT.md](AUDIT.md) for the independent audit of this corpus
+against the reference repository — corrections applied, additions made, and remaining
+uncertainties.
+
 **Provenance and fidelity.** All references cite `Compiler/`, `Kernel/`, `Adam/`, `Demo/`, `Doc/`, and `Kernel/KernelA.HH` of the reference tree. No claim is made beyond the inspected sources. Where the docs and the compiler disagree (e.g. float handling, the "no F32" note), the discrepancy is recorded, not smoothed over.
 
 **Discrepancies and open questions**
@@ -59,8 +63,8 @@ The following discrepancies between the documentation and the compiler were reco
 during research and are documented in the relevant section:
 
 1. **`sizeof`/`offset` levels** — `Doc/HolyC.DD` says both accept one level of member
-   vars; the source in `Compiler/PrsExp.HC` (`PrsSizeOf()` vs `PrsOffsetOf()`)
-   allows `offset()` to accept multiple levels.
+   vars; the source in `Compiler/PrsExp.HC` (`PrsSizeOf()` and `PrsOffsetOf()`)
+   allows multiple levels of member access via `while (Lex(cc)=='.')` loops.
 2. **F32** — `Doc/HolyC.DD` says "no F32 float"; `Compiler/CInit.HC` and
    `Kernel/KernelA.HH` list `F32`/`UF32` in the internal types table (as "Not
    implemented"/"Fictitious"). The doc is the intended semantics; the source is
@@ -70,7 +74,10 @@ during research and are documented in the relevant section:
    a separate preprocessor pass.
 4. **`lock{}`** — `Doc/HolyC.DD` says "a little shoddy"; the source applies `LOCK`
    prefixes to *relevant* instructions only.
-5. **`try`/`catch`** — the doc says the `interrupt` flag is set on the try/catch
-   function; this is not visible in the docs and is source-derived.
-6. **`#exe {}` block visibility** — the docs say the `#exe` block can be used in
-   `#ifjit` blocks; the source uses the `CmpJoin()` path.
+5. **`try`/`catch`** — `try`/`catch` forces all local vars to `noreg`
+   (`cc->flags|=CCF_NO_REG_OPT`); this is a TODO in the source and is not documented.
+   The `interrupt` flag is NOT automatically set on try/catch functions — it is set
+   by the `interrupt` keyword only.
+6. **`#exe {}` block hash-table reset** — the `#exe` block sees a hash table that is
+   reset to `Fs->hash_table` for locals, with `htc->next` pointing at the caller's
+   context. This is undocumented.

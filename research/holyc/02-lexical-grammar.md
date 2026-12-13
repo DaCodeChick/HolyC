@@ -23,9 +23,9 @@ The lexer is driven by 16-word (512-bit) character bitmaps. Verified
 | `char_bmp_alpha_numeric_no_at` | same but **without** `@` |
 | `char_bmp_dec_numeric` | `0-9` |
 | `char_bmp_hex_numeric` | `0-9`, `A-F` (upper-case after `ToUpper`) |
-| `char_bmp_white_space` | ` `, `\t`, `\r`, `\n`, `\v`, `\f`, `CH_SHIFT_SPACE` |
-| `char_bmp_non_eol_white_space` | like white_space but **not** `\n`/`\r`/`\v` |
-| `char_bmp_non_eol` | everything except newline-family |
+| `char_bmp_white_space` | ` ` (0x20), `\t` (0x09), `\n` (0x0a), `\r` (0x0d), `CH_SHIFT_SPACE` (0x1f) |
+| `char_bmp_non_eol_white_space` | ` ` (0x20), `\t` (0x09), `CH_SHIFT_SPACE` (0x1f) |
+| `char_bmp_non_eol` | everything except `\0` (0x00), `\n` (0x0a), `\r` (0x0d) |
 | `char_bmp_printable` | printable (for `#exe` echo) |
 
 **Verified** (`Compiler/Lex.HC` lines 510–515): `char_bmp_alpha_numeric` is selected
@@ -109,12 +109,13 @@ Token codes are defined in `Kernel/KernelA.HH` (lines ~2079–2122). **Verified*
 | Decimal | `123` | `i=i*10+ch-'0'` |
 | Hex | `0x1A` | `0x`/`0X` prefix; hex digits upper-cased |
 | Binary | `0b101` | `0b`/`0B` prefix; `0`/`1` only |
-| Float | `1.5`, `1.5e10`, `1.5e-10`, `1.5E+10` | `i*Pow10I64(j-k)`; `.` alone is not valid; `.` followed by digits is; `1.` is parsed as int `1` (the `.` falls through to `lex_is_int`) |
+| Float | `1.5`, `1.5e10`, `1.5e-10`, `1.5E+10` | `i*Pow10I64(j-k)`; `.` followed by digits is a float; `1.` is parsed as float `1.0`; `1..5` is parsed as integer `1` followed by the `..` case-range operator |
 
 **Verified** (`Compiler/Lex.HC` lines 533–604):
 - Integers may be `0x`-prefixed hex or `0b`-prefixed binary; otherwise decimal.
-- `.` alone after digits: `1.` is lexed as integer `1` (the `.` is not consumed as part
-  of the float path). `1.5` is a float. `1.5e10` is a float.
+- `1.5` is a float (`cc->cur_f64=15*Pow10I64(-1)=1.5`). `1.` is parsed as float `1.0`.
+- `1..5` is parsed as integer `1` followed by the `..` case-range operator (the second
+  `.` triggers `lex_is_int` with `CCF_LAST_WAS_DOT` set).
 - `TK_I64` is also emitted for `1..5` (the `..` case-range operator) — see §2.7.
 
 **Note (undocumented)**: numbers are accumulated in a 64-bit integer, so an overflow in
@@ -143,8 +144,9 @@ the wrap is silent).
   most-significant byte). Verified (`Compiler/Lex.HC` lines ~638–690):
   `'ABC'` → `0x434241` (first char in the high byte), matching the doc example in
   `Doc/HolyC.DD`.
-- `'` alone is legal; an empty char constant is **not** a token (it is treated as a
-  string-equivalent in some contexts — see §2.8).
+- An empty char constant `''` is a valid token with value 0 (the loop breaks
+  immediately on the closing `'`, leaving `k=0`). An empty string literal `""` is
+  special: it signals a variable fmt_str follows (see §2.6).
 
 **Verified** (`Doc/HolyC.DD`): "A single quote can encompass multiple characters.
 `'ABC'` is equ to `0x434241`. PutChars() takes multiple characters."

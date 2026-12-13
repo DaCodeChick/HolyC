@@ -73,11 +73,11 @@ CPU carry flag.
 member vars."
 
 **Source-derived** (`Compiler/PrsExp.HC` lines ~303–381):
-- `sizeof()` accepts one level of member vars (the `while (Lex(cc)=='.')` loop).
+- `sizeof()` accepts multiple levels of member vars (the `while (Lex(cc)=='.')` loop).
 - `offset()` accepts multiple levels (the `do { ... } while (Lex(cc)=='.')` loop).
 
-**Discrepancy**: the doc says both accept one level; the source allows `offset()` to
-accept multiple levels.
+**Discrepancy**: the doc says both accept one level; the source allows multiple levels
+for both `sizeof()` and `offset()`.
 
 ## 11.5 `no_warn`
 
@@ -169,7 +169,7 @@ interrupt U0 IntNop()
 ```
 
 **Verified** (`Kernel/KInts.HC` lines ~143–160): the `interrupt` flag changes the
-code generation to use `IRET` (0xCF) instead of `RET` (0xC3).
+code generation to use `IRET` (0xCF, preceded by REX.W prefix 0x48 → `IRETQ`) instead of `RET` (0xC3).
 
 ## 11.12 Undocumented behaviors
 
@@ -184,7 +184,6 @@ code generation to use `IRET` (0xCF) instead of `RET` (0xC3).
 - The `no_warn` statement suppresses the unused-var warning for the listed vars.
 - The `static` flag on a function is recognized as `FSF_STATIC` and is applied to the
   function's locals (static local vars).
-- The `interrupt` flag is also set on the try/catch function (the function is
-  interrupt-like).
 - The `try`/`catch` mechanism forces all local vars to `noreg` (`cc->flags|=CCF_NO_REG_OPT`).
-- The `interrupt` flag is also set on the try/catch function.
+- The `interrupt` flag is NOT automatically set on try/catch functions — it is set by
+  the `interrupt` keyword only.

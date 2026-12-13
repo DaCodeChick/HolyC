@@ -488,3 +488,47 @@ TimeIns;
 TimeIns;
 TimeIns;
 ```
+
+## 15.14 DateTime
+
+From `Demo/DateTime.HC`:
+```
+"\n\n%D %T\n\n\n",Now,Now;
+
+CDateStruct ds;
+Date2Struct(&ds,Now+local_time_offset);
+
+"Hour:%02d Minute:%02d Second:%02d\n\n\n",ds.hour,ds.min,ds.sec;
+
+"Day Name:%03tZ\n\n\n",ds.day_of_week,"ST_DAYS_OF_WEEK";
+
+"Month Name:%03tZ\n\n\n",ds.mon-1,"ST_MONTHS";
+```
+
+- `%D` — date format (e.g. "2020-02-24").
+- `%T` — time format (e.g. "14:30:45").
+- `Now` — current time (a `CDate`).
+- `local_time_offset` — timezone offset (in CDATE_FREQ units; `CDATE_FREQ=49710` Hz).
+- `CDateStruct` — a struct with `hour`, `min`, `sec`, `day_of_week`, `mon` fields.
+- `Date2Struct()` — converts a `CDate` to a `CDateStruct`.
+- `%03tZ` — table lookup format (`tZ` = lookup from a string table).
+
+## 15.15 Once
+
+From `Demo/OnceDemo.HC`:
+```
+U0 OnceDemo()
+{//Set code to execute next reboot.
+  Once("Beep;");
+  Once("Dir;"); //You can issue multiple and they get queued.
+  "Reboot ";
+  if (YorN)
+    BootRAM;
+}
+
+OnceDemo;
+```
+
+- `Once()` — queues a HolyC command to execute on next reboot.
+- `BootRAM` — reboots from RAM.
+- There is a variant `AOnce()` for the Adam task.
