@@ -171,7 +171,19 @@ keeps `holyc-asm` independently testable with byte-level goldens
 | License fit (AGPL-3.0-only compiler) | ✅ Apache-2.0+LLVM exc. | ✅ Apache-2.0+LLVM exc. | n/a |
 | Total v1 cost | low | medium (deps) | very high |
 
-## 6. Recommendation **[P]**
+## 6. Recommendation **[P → V: confirmed at M0, 2026-12-12]**
+
+**M0 verification outcome (`research/notes/backend-verification.md`):** all three LLVM
+fallback triggers below were tested and **none fired**. Cranelift **0.138.1** (newest
+stable at verification time; the former 0.135.x pin is superseded) compiles, links, and
+executes HolyC-shaped code on host aarch64 and cross-target x86-64 (via Rosetta 2), with
+21/21 feasibility probes passing. Four assumptions were sharpened and are recorded in
+the notes §6/§9 — most importantly: **AOT output must be PIC** (absolute text
+relocations are rejected by ld64), **by-value struct arguments must never be emitted**
+(unsupported on aarch64, stack-passed on x64 — scalarize/sret only, per D5), cross-ISA
+codegen requires the `all-native-arch` cargo feature, and the flag-model builtins (R13)
+are confirmed to have **no** public-Cranelift route, making fusion islands the only
+mechanism (D15).
 
 **Cranelift** as the v1 backend, with:
 
@@ -212,22 +224,22 @@ under any backend.
 - Custom would add: total control — at the cost of the project's success
   probability.
 
-## 8. Verify-at-M0 list (backend facts from model knowledge)
+## 8. Verify-at-M0 list — **executed 2026-12-12** (results in `research/notes/backend-verification.md`)
 
-| # | Fact to verify | Method |
-|---|----------------|--------|
-| V1 | Current Cranelift version, governance, release cadence; AArch64 backend maturity | crates.io / rust-lang repo docs |
-| V2 | `cranelift-object`: supported object formats (ELF/Mach-O/COFF), relocation coverage, maintenance status | repo docs + smoke test emitting a trivial object |
-| V3 | Cranelift `popcnt`-class opcode availability per ISA (instruction vs runtime-call lowering) | IR reference docs + smoke test |
-| V4 | Cranelift JIT symbol-resolution API shape for the host-resolver hook (§01 §6.2) | `cranelift-jit` docs |
-| V5 | License texts: Cranelift Apache-2.0 WITH LLVM-exception; compatibility note for AGPL-3.0-only distribution | LICENSE files + counsel (Q6) |
-| V6 | MSRV: Edition 2024 requires Rust ≥ 1.85; confirm Cranelift MSRV compatibility | crates.io metadata |
-| V7 | AArch64 CI runner availability for gating (Q7) | CI provider docs |
-| V8 | Cranelift frame-pointer preservation control (forced FP prologues — §01 §7.3/§8.1) | cranelift settings/docs + smoke test |
-| V9 | setjmp-style context-switch approach for the runtime exception model per target (cranelift-free; runtime is hand-written `no_std` Rust) | `core::arch` docs per target |
-| V10 | `$$`-in-expression position patch-points: feasible finalize-time patching in Cranelift (HC-EXP-07 is a conformance requirement, §01 §13.7) | cranelift docs + smoke test |
-| V11 | Keystone license/maturity (recorded for completeness; rejected on syntax/permissiveness/quirk grounds regardless — `05` Area 2) | upstream repo |
+| # | Fact | Status at M0 | Result (evidence class) |
+|---|------|--------------|-------------------------|
+| V1 | Version/governance/cadence | **resolved [D]** | newest stable 0.138.1 (2026-12-04), multiple stable releases/month; no stagnation |
+| V2 | Object formats/relocs | **resolved [V]** | Mach-O + ELF emitted; host + x86-64 (Rosetta) linked and executed; s390x BE ELF emitted; **PIC mandatory** for linkable output |
+| V3 | `popcnt` lowering | **resolved [V]** | IR op available; aarch64 → vector sequence, x86-64 baseline → SWAR sequence; semantic, not `bytes`, concern |
+| V4 | JIT symbol API | **resolved [V]** | static `symbol` table + `symbol_lookup_fn` fallback both work and compose |
+| V5 | Licenses | **resolved [S]** | all 66 transitive crates permissive (Apache-2.0-WITH-LLVM-exception / MIT / BSD / Zlib / Unlicense); AGPL compiler + Apache deps coherent; `holyc-runtime` must stay Cranelift-free; counsel check remains Q6 |
+| V6 | MSRV | **resolved [V]** | 0.138.1 declares `rust-version = 1.97.0` < our 1.100 baseline |
+| V7 | AArch64 CI runner | **open [U]** | not verifiable from this host; deferred to CI milestone (Q7 rule: recorded, not silent) |
+| V8 | Frame-pointer control | **resolved [V]** | `preserve_frame_pointers=true` yields FP prologues on both targets; must be a codegen invariant |
+| V9 | Context switch per target | **resolved [V]** (aarch64) | setjmp/longjmp resumes inside a Cranelift JIT frame with callee-saved regs intact; **must be whole-function asm** (Rust `asm!` frames corrupt captured SP); x86-64 flavor unprobed |
+| V10 | `$$` patch-points | **resolved [V]** | `write_function_addr` data cells resolve post-finalize and stay writable; no public flag/carry ops exist → fusion islands are the only route (confirms D15) |
+| V11 | Keystone | **unchanged** | rejected on syntax/permissiveness/quirk grounds (`05` Area 2); M0 did not revisit |
 
-Each verified fact gets recorded with date + source in
-`research/notes/backend-verification.md` (created at M0; the research corpus
-remains the semantic baseline and is not modified by verification notes).
+Each verified fact is recorded with date + method + evidence class in
+`research/notes/backend-verification.md` (the research corpus remains the semantic
+baseline and is not modified by verification notes).

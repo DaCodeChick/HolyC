@@ -1,11 +1,14 @@
 # Portable HolyC/ZealC Compiler in Rust — Architecture & Roadmap
 
-**Status:** for review. No implementation has begun. Nothing in these documents
-has been executed or benchmarked; backend and toolchain facts marked
-*verify-at-M0* derive from model knowledge and must be confirmed before the
-first milestone closes. A **critical verification pass** (`05`) re-checked the
-architecture against the corpora and reference trees line-by-line and revised
-`01`–`04` accordingly (including two corrections to the research corpus itself).
+**Status:** for review. No production compiler implementation has begun. The
+**M0 backend verification** (2026-12-12) has been executed: 21 feasibility
+probes on Cranelift **0.138.1** (host aarch64; x86-64 via Rosetta 2) all pass,
+the recommendation is **PROCEED** (no LLVM fallback trigger fired), and the
+backend invariants it fixed are recorded in `01` §13.8 with results in
+`../research/notes/backend-verification.md`. A **critical verification pass**
+(`05`) re-checked the architecture against the corpora and reference trees
+line-by-line and revised `01`–`04` accordingly (including two corrections to
+the research corpus itself).
 
 **Companion material.** All language facts cited here come from the research
 corpus, which is the authoritative semantic baseline:
@@ -23,6 +26,10 @@ corpus, which is the authoritative semantic baseline:
   from documented semantics only (see `01-architecture.md` §9).
 
 ## Documents
+
+> **M0 backend verification (2026-12-12):** executed; results, limitations and the
+> proceed recommendation are in `../research/notes/backend-verification.md`.
+> Backend invariants it fixed are in `01` §13.8; V-item statuses in `02` §8.
 
 | # | Document | Contents |
 |---|----------|----------|
@@ -50,7 +57,7 @@ corpus, which is the authoritative semantic baseline:
 | D12 | **Top-level statements auto-execute** (synthetic init block; JIT runs after compile, AOT at startup); no mandatory entry symbol — `--entry` optional | `Doc/Glossary.DD` (**Verified**); `05` Area 5 — retracts the original `--entry`-required design |
 | D13 | Deterministic value/conversion model: truncate-on-store, extend-on-load, 64-bit evaluation, signedness-driven shifts; `i4` reg-retention example advisory **[U]** | `Doc/HolyC.DD` via `holyc/11` §11.1; `05` Area 3 |
 | D14 | Both x86-64 and AArch64 first-class from M3 (first codegen); x86-only surface confined to the capability table | `05` Area 7 |
-| D15 | Flag-model builtins (`Carry`/`GetRFlags`/`GetRBP`/`SetRFlags`) via flag-adjacent fusion islands on x86-64; T-class elsewhere — cross-backend gap, not an LLVM fallback trigger | `KernelB.HH`:251–254, `OptPass789A.HC`:748–765; `05` Area 3 |
+| D15 | Flag-model builtins (`Carry`/`GetRFlags`/`GetRBP`/`SetRFlags`) via flag-adjacent fusion islands on x86-64; T-class elsewhere — cross-backend gap, not an LLVM fallback trigger. **M0-confirmed: fusion islands are the only route** (no public Cranelift carry/flag ops or arch instruction modules) | `KernelB.HH`:251–254, `OptPass789A.HC`:748–765; `05` Area 3; `../research/notes/backend-verification.md` §4.9 |
 
 ## Reading guide for reviewers
 

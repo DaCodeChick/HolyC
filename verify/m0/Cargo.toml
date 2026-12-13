@@ -1,0 +1,10 @@
+# M0 backend-feasibility verification workspace (throwaway; NOT the production
+# compiler workspace — see docs/04-roadmap.md M0 item 6 and
+# research/notes/backend-verification.md).
+[workspace]
+resolver = "3"
+members = ["probe"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100"

@@ -614,3 +614,37 @@ These interfaces/shapes are fixed now, implemented later:
    codegen must support position patch-points (V item in `02` §8; T-class
    constrained diagnostic only if verification fails). `$$` in classes
    (HC-TYP-18) is pure sema; `$$` in asm is island-local (§7.3 constraint).
+
+### 13.8 Backend invariants fixed by M0 verification (2026-12-12)
+
+`research/notes/backend-verification.md` [V] turns the following from assumptions into
+verified constraints on `holyc-codegen`/`holyc-runtime`. They are not preferences:
+
+8. **AOT output is PIC** — `is_pic=true` in the `cranelift-object` config. With
+   `is_pic=false`, calls to imported symbols emit absolute text relocations that ld64
+   rejects; PIC output links and runs (verified host aarch64 + x86-64/Rosetta). Also
+   `log2_min_function_alignment=4` (silences ld64 chained-fixups warnings).
+9. **Never emit `ArgumentPurpose::StructArgument`** — unsupported on aarch64 (finalize
+   panics), stack-passed on x86-64; neither matches platform C. Class values follow D5
+   exactly: scalarize ≤8 B, sret pointer >8 B. (Pinned by probe test.)
+10. **`preserve_frame_pointers=true` is a codegen invariant** — required by island
+    prologues, `GetRBP`/`GetRFlags`, and the runtime EH machinery; verified to produce
+    conventional FP prologues on both targets.
+11. **Cross-ISA codegen requires the `all-native-arch` cargo feature** (or explicit
+    `x86`/`arm64` features) on `cranelift-codegen`; default features compile host arch
+    only. The workspace manifest sets this for D14's dual-target requirement.
+12. **Flag-model builtins have no public-Cranelift route** — no carry/flag ops in the
+    public IR and no public arch instruction modules; fusion islands via `holyc-asm`
+    (D15) are the only mechanism. This upgrades D15 from "preferred design" to "forced
+    design".
+13. **The runtime EH context switch is whole-function assembly** (per-target `.s` /
+    `global_asm!`), never a Rust `asm!` block: a Rust asm body gets a compiler-created
+    stack frame, corrupting the SP captured for resume (observed: `sub sp, sp, #0x10`).
+    Verified end-to-end on aarch64: longjmp resumes inside a Cranelift JIT frame with
+    the native caller's callee-saved registers intact.
+14. **Backend target floor is Cranelift's, not ours** — Cranelift 0.138.1 supports
+    x86-64/aarch64/riscv64/s390x(BE) only; no 32-bit or wasm targets exist. The
+    target-independence requirement is satisfied at the MIR/sema/capability-table level;
+    a 32-bit or other ISA in the future is a backend-swap decision, which the crate
+    boundaries (§11) keep cheap. Keep frame/pointer representation and ABI facts out of
+    `holyc-mir` regardless.

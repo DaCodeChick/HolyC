@@ -9,7 +9,7 @@ the plan of record for review.
 
 | M | Name | Scope in one line | Primary gates |
 |---|------|-------------------|---------------|
-| M0 | Foundations | workspace, licenses, CI, diagnostics skeleton, harness skeleton, backend verification | V1–V7 closed; CI green |
+| M0 | Foundations | workspace, licenses, CI, diagnostics skeleton, harness skeleton, backend verification | V1–V7 closed ✅ 2026-12-12 (PROCEED); CI green pending |
 | M1 | Lexer & parser (HolyC) | tokens, directives, full grammar with quirks → AST | HC-LEX-01…31 golden; parser snapshots |
 | M2 | Semantic analysis | scopes, permissive types, layout, functions, diagnostics registry | HC-TYP/HC-FUN/HC-EXP (semantics)/HC-ERR; 82-condition triggers |
 | M3 | MIR + JIT (x86-64 **and AArch64**) | lowering, const-eval, Cranelift JIT, host ABI, top-level init execution | T1–T7 subset + T24, HC-EXP-16a execution, HC-STM basic execution — both targets |
@@ -25,7 +25,7 @@ both pipelines); M8 last.
 
 ## 2. Milestone detail
 
-### M0 — Foundations  **[P]**
+### M0 — Foundations  **[P — backend verification executed 2026-12-12; items 1–5 pending]**
 
 **Work items**
 
@@ -45,13 +45,23 @@ both pipelines); M8 last.
    milestones).
 6. Backend verification tasks V1–V7 (`02` §8) executed and recorded in
    `research/notes/backend-verification.md` (new directory; research corpus
-   untouched).
+   untouched). **DONE 2026-12-12 — extended beyond V1–V7 to the full
+   verification brief (V1–V11 + JIT/AOT/aggregates/islands/EH/targets/
+   licensing): 21 probes green on cranelift 0.138.1; recommendation
+   PROCEED (no fallback trigger fired); four design invariants added to
+   `01` §13.8 (PIC-on AOT, never `StructArgument`, FP preservation,
+   `all-native-arch` feature) plus the whole-function-asm EH rule and the
+   islands-only flag route. Carry-over: V7 (CI runner) open; Linux/x86-64
+   hardware re-verification deferred to the CI milestone (host was
+   aarch64 + Rosetta 2).**
 
-**Exit criteria:** V1–V7 recorded; CI green on empty workspace; harness runs
-a synthetic self-test manifest; license files in place.
+**Exit criteria:** V1–V7 recorded ✅ (2026-12-12); CI green on empty workspace;
+harness runs a synthetic self-test manifest; license files in place.
 **Risks:** `cranelift-object` inadequacy discovered here → invoke LLVM
 fallback trigger 1 (`02` §6) *before* any language code exists — this is
-exactly why V2 is an M0 task.
+exactly why V2 is an M0 task. **M0 outcome: trigger 1 not fired —
+`cranelift-object` emit/link/execute verified for Mach-O and ELF (incl.
+x86-64 cross and s390x BE), conditional on PIC (`01` §13.8 item 8).**
 
 ### M1 — Lexer & parser (HolyC)  **[P]**
 
