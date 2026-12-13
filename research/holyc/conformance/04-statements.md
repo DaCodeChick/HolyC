@@ -40,9 +40,11 @@ The statement parser (`PrsStmt`, `Compiler/PrsStmt.HC`) recognizes exactly:
 
 ## 2. `switch` / `case` / `dft` / `end`
 
-- **HC-STM-05.** Syntax: `switch (expr) { case C: stmts case lo..hi: ... dft: ... }
+- **HC-STM-05.** Syntax: `switch (expr) { case C: stmts case lo..hi: ... default: ... }
   end:`. The `end` keyword and its `:` are **mandatory** (:757 `"Missing 'end' at"`,
-  :761 `"Expecting ':' at"`).
+  :761 `"Expecting ':' at"`). The default-case keyword spelling is `default`
+  (`Compiler/OpCodes.DD` `KEYWORD default 24`); `dft` is only the C-macro
+  abbreviation (`KW_DFT`) and is not accepted source spelling.
 - **HC-STM-06.** Case labels: `case <const>:`, `case <const>..<const>:`, or a bare
   `case:` which continues from the previous case value plus one (first bare case
   starts at 0) — `Demo/NullCase.HC` documents exactly this: "If no number for the
@@ -55,11 +57,12 @@ The statement parser (`PrsStmt`, `Compiler/PrsStmt.HC`) recognizes exactly:
   are discouraged (`Doc/Quirks.DD`).
 - **HC-STM-09.** `lo` in `1..16` is clamped to `0` (`if (0<lo<=16) lo=0;`, :767–768)
   so small positive ranges share the default-target table region.
-- **HC-STM-10.** `dft:` is optional; if absent, a label for the default target is
-  emitted after the table (:769–770 `if (!dft_found) ICAdd(cc,IC_LABEL,lb_dft,0)`).
-  Multiple `dft:` labels are tolerated (each emits the same target).
-- **HC-STM-11.** Fall-through is allowed; a `dft:` after cases inserts a forward
-  jump so fall-through into `dft` does not occur (:721–724).
+- **HC-STM-10.** `default:` is optional; if absent, a label for the default
+  target is emitted after the table (:769–770 `if (!dft_found)
+  ICAdd(cc,IC_LABEL,lb_dft,0)`). Multiple `default:` labels are tolerated (each
+  emits the same target).
+- **HC-STM-11.** Fall-through is allowed; a `default:` after cases inserts a
+  forward jump so fall-through into `default` does not occur (:721–724).
 
 ## 3. `try` / `catch` / `throw`
 

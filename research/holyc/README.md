@@ -96,3 +96,13 @@ the same reference lives in [conformance/](conformance/README.md):
 `07-architecture.md` (HC-ARC / runtime & OS boundaries), and
 `08-test-cases.md` (22 minimal test cases with expected results and citations).
 All expected results are Source-derived (no implementation was executed).
+
+**Comparative follow-on.** A ZealC-vs-HolyC comparative research project built on
+this baseline lives in [../zealc/](../zealc/README.md) (ZealOS `15c29eb0` vs
+TempleOS `c26482b`): difference catalog (`ZC-DIFF-*`), inline-asm/opcode
+deltas (`ZC-ASM-*`), module/runtime deltas, a requirement-by-requirement mapping
+of the `HC-*` specs below to ZealC status, comparative test cases (`TZ-*`), and
+unresolved findings. Headline: the HolyC language core is semantically identical
+in ZealC (parsers/back ends are structural 0-diffs after rename normalization);
+all `HC-EXP-*`/`HC-STM-*`/`HC-FUN-*` requirements and test cases T1–T22 carry
+over unchanged, with the exceptions catalogued in `../zealc/05-conformance-impact.md`.

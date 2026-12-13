@@ -119,7 +119,7 @@ with cases with really big, sparse ranges."
 
 ### 5.7.7 Default case
 **Source-derived** (`Compiler/PrsStmt.HC` lines ~715–740):
-- `default:` (or `dft:`) is optional.
+- `default:` is optional. The keyword spelling is `default` (`Compiler/OpCodes.DD` `KEYWORD default 24`; the C macro is `KW_DFT`, but `dft` is **not** an accepted keyword spelling).
 - If no default case is found, the default label is emitted at the end.
 - Verified: `if (!dft_found) ICAdd(cc,IC_LABEL,lb_dft,0);`
 
