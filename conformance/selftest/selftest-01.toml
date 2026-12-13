@@ -1,0 +1,11 @@
+# SPDX-format manifests are not applicable to data files; these are
+# harness self-tests (infrastructure only — see conformance/README.md).
+id = "SELFTEST-01"
+dialect = "holyC"
+kind = "command"
+targets = ["any"]
+evidence = "verified"
+status = "active"
+command = ["/bin/echo", "hello"]
+expect_exit = 0
+expect_stdout = "hello\n"

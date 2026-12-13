@@ -1,0 +1,10 @@
+# Harness self-test: stderr is not conflated with stdout.
+id = "SELFTEST-03"
+dialect = "holyC"
+kind = "command"
+targets = ["any"]
+evidence = "verified"
+status = "active"
+command = ["/bin/sh", "-c", "echo out; echo err 1>&2"]
+expect_exit = 0
+expect_stdout = "out\n"

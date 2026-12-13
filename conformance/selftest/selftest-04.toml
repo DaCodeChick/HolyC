@@ -1,0 +1,8 @@
+# Harness self-test: deferred manifests are reported, never gated, and
+# need no command. (Stands in for the corpus kinds that arrive M1+.)
+id = "SELFTEST-04"
+dialect = "both"
+kind = "run"
+targets = ["x86_64", "aarch64"]
+evidence = "source-derived"
+status = "deferred"

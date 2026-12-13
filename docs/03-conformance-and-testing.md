@@ -59,7 +59,7 @@ the manifest with `status: deferred` so coverage is visible, not lost.
 | `unit` | lexer tokens, parser AST snapshots, sema symbol/layout tables | `--parse-only` / Rust unit tests | HC-LEX golden token streams; packed-layout offset tables (HC-TYP) |
 | `diag` | exact diagnostic conditions, messages (per-dialect templates), spans, exit codes, `no_warn` suppression | `--parse-only`, JSON diagnostics compared | all 82 conditions ≥1 trigger each (ZC-DIFF-08); T9 (unclosed `start:` group), T10 (range limit), HC-ERR-* |
 | `run` | program stdout/exit status | `--jit` and `--aot` (both must pass) | T1–T23; TZ subset |
-| `bytes` | exact emitted machine-code sequences | `holyc-asm` goldens; optional `--emit-bytes` | ZC-INS-*, U3 kludge encoding, U10 REX-without-clamp fixtures, flag-fusion islands (`add; setc al; and eax,1`) |
+| `bytes` | exact emitted machine-code sequences | `holy-asm` goldens; optional `--emit-bytes` | ZC-INS-*, U3 kludge encoding, U10 REX-without-clamp fixtures, flag-fusion islands (`add; setc al; and eax,1`) |
 | `advisory` | expectations resting on **[U]** items or known fidelity gaps — run and report, never fail the gate | any | `i4` reg-retention example (§01 §5.5), `Carry` non-adjacent uses, `$$`-in-asm island position |
 | `differential` | same source under both dialects; output identical except the documented ZC-DIFF deltas | both dialects | `PTR_STARS_NUM` (`****p` legal HolyC / error ZealC), `PopCount` presence, `#assert` file:line wording |
 | `layout` | `sizeof`/`offset`/member-offset goldens incl. multi-level access | unit | HC-TYP; `holyc/README` note 1 |
@@ -71,7 +71,12 @@ corpus's ⚠ marker in metadata.
 
 ## 4. Harness design **[P]**
 
-- **Manifest**: one TOML file per test (or a directory of small manifests):
+- **Manifest**: one TOML file per test (or a directory of small manifests)
+  — *M0 note*: the implemented skeleton parses a strict, documented subset
+  of this schema with a purpose-built reader (no TOML dependency; adopting
+  one is an open decision). Runner: `holyc-conformance` binary; compiler
+  modes refuse to run before their milestone instead of faking results
+  (`conformance/README.md`):
   `{ id, dialect: holyC|zealc|both, source, kind, targets: [x86_64|aarch64|any],
   evidence: source-derived|verified, unresolved-ref?, expected: {stdout?,
   exit?, diagnostics?[], bytes?}, status: active|deferred|advisory }`.

@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "holyc-codegen"
+description = "Cranelift lowering, target data layout, and the capability table"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+holyc-mir = { path = "../holyc-mir" }
+# Inline-asm assembler; optional so the x86-only surface stays behind the
+# documented feature gate (`docs/01-architecture.md` §11) until M7.
+holy-asm = { path = "../holy-asm", optional = true }
+# Pinned + M0-verified backend (research/notes/backend-verification.md).
+# `all-native-arch` is required for cross-ISA codegen (invariant 11 in
+# docs/01 §13.8); lowering itself lands with M3.
+cranelift-codegen = { workspace = true }
+cranelift-frontend = { workspace = true }
+cranelift-module = { workspace = true }
+cranelift-object = { workspace = true }
+target-lexicon = { workspace = true }
+thiserror = { workspace = true }
+
+[features]
+default = []
+# x86-64 inline-asm islands (M7). Off by default: the x86-only surface must
+# stay visible in the dependency graph, not in unconditional code.
+asm-x86 = ["dep:holy-asm"]
+
+# Workspace lints repeated (not inherited) because the deliberate M0 pin
+# declarations (backend + holyc-mir, consumed from M3 onward) require
+# downgrading cargo's unused-dependency lint until then.
+[lints.rust]
+missing_docs = "warn"
+
+[lints.cargo]
+unused_dependencies = "allow"

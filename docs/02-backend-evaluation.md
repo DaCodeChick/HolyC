@@ -97,7 +97,7 @@ and a test matrix that effectively re-creates a backend project. Estimated
 effort: multiple engineer-years before M3-equivalent output, with the
 highest correctness risk in the project (register allocation and ABI bugs).
 The only requirements that *force* custom work are byte-exact asm
-encodings — already isolated into `holyc-asm` (§4), which is an assembler,
+encodings — already isolated into `holy-asm` (§4), which is an assembler,
 not a code generator.
 
 **Verdict:** rejected for v1. Revisit only if a future requirement appears
@@ -126,7 +126,7 @@ Analysis of the three integration strategies:
    means driving MC directly (FFI-heavy) because HolyC asm text is not LLVM
    asm-string syntax.
 3. **Out-of-line islands + stubs** (chosen, **[P]**, refined by `05` Area 1):
-   each `asm{}` block is assembled by `holyc-asm` into a raw blob;
+   each `asm{}` block is assembled by `holy-asm` into a raw blob;
    codegen emits a call to an out-of-line stub that saves **all GP
    registers + `rflags`** (stronger than the documented contract — compliant
    code unaffected; contract violations protected instead of corrupting reg
@@ -151,7 +151,7 @@ Analysis of the three integration strategies:
      not unit.
 
 This strategy is backend-neutral (would work with LLVM or custom too) and
-keeps `holyc-asm` independently testable with byte-level goldens
+keeps `holy-asm` independently testable with byte-level goldens
 (`ZC-INS-*`, U3/U10 fixtures).
 
 ## 5. Comparison summary
@@ -187,7 +187,7 @@ mechanism (D15).
 
 **Cranelift** as the v1 backend, with:
 
-- `holyc-asm` (own assembler — *required*, not merely preferred: the asm
+- `holy-asm` (own assembler — *required*, not merely preferred: the asm
   language is non-standard, §3.1/R5) for R5 — backend-independent by the §4
   design;
 - library-level exception model (§01 §5.4) — backend-independent;
@@ -207,7 +207,7 @@ the switch is a decision, not a drift):
    (**[V]** current status at M0).
 
 **Custom codegen**: rejected for v1 (§3.3); the §4 island design and
-`holyc-asm` keep that door open without sunk cost — `holyc-asm` is reusable
+`holy-asm` keep that door open without sunk cost — `holy-asm` is reusable
 under any backend.
 
 ## 7. What each choice does *not* buy

@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "holyc"
+description = "CLI driver for the portable HolyC/ZealC compiler"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "holyc"
+path = "src/main.rs"
+
+[dependencies]
+holyc-frontend = { path = "../holyc-frontend" }
+holyc-mir = { path = "../holyc-mir" }
+holyc-codegen = { path = "../holyc-codegen" }
+# Pinned + M0-verified backend (research/notes/backend-verification.md).
+# The JIT session lands with M3; the dependency is declared now so the pin
+# and the boundary/license rules are enforced from M0.
+cranelift-jit = { workspace = true }
+thiserror = { workspace = true }
+
+# Lints: workspace defaults are repeated here (not inherited) because the
+# deliberate M0 pin declarations below require downgrading cargo's
+# unused-dependency lint until the pipeline consumes them (M1/M3).
+[lints.rust]
+missing_docs = "warn"
+
+[lints.cargo]
+unused_dependencies = "allow"

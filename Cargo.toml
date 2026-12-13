@@ -1,0 +1,44 @@
+# HolyC/ZealC portable compiler — Cargo workspace root.
+#
+# Crate boundaries and dependency rules are documented in
+# `docs/01-architecture.md` §11 and enforced by `crates/holyc/tests/workspace_boundaries.rs`.
+#
+# Licensing (D11): compiler-side crates are AGPL-3.0-only; `holyc-runtime`
+# (and any future standard library) is separately permissively licensed
+# (MIT OR Apache-2.0) and depends on nothing in this workspace.
+#
+# `verify/` holds the throwaway M0 backend-feasibility probes; they form
+# their own workspace and are intentionally excluded.
+
+[workspace]
+resolver = "3"
+members = [
+    "crates/holyc",
+    "crates/holyc-frontend",
+    "crates/holyc-mir",
+    "crates/holyc-codegen",
+    "crates/holy-asm",
+    "crates/holyc-runtime",
+]
+exclude = ["verify"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100"
+license = "AGPL-3.0-only"
+publish = false
+
+# Backend pin: cranelift 0.138.1 — verified at M0 (2026-12-12) by the probes
+# in `verify/m0/`; results and invariants in `research/notes/backend-verification.md`.
+# Any Cranelift upgrade must re-run that probe suite before merging.
+[workspace.dependencies]
+cranelift-codegen = { version = "0.138.1", features = ["all-native-arch"] }
+cranelift-frontend = "0.138.1"
+cranelift-module = "0.138.1"
+cranelift-object = "0.138.1"
+cranelift-jit = "0.138.1"
+target-lexicon = "0.13.6"
+thiserror = "2"
+
+[workspace.lints.rust]
+missing_docs = "warn"

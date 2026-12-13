@@ -1,0 +1,9 @@
+# Harness self-test: nonzero exit statuses propagate and gate correctly.
+id = "SELFTEST-02"
+dialect = "holyC"
+kind = "command"
+targets = ["any"]
+evidence = "verified"
+status = "active"
+command = ["/bin/sh", "-c", "exit 3"]
+expect_exit = 3

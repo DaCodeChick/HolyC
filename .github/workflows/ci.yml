@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# CI for the HolyC/ZealC compiler workspace (roadmap M0 item 3).
+#
+# Lanes:
+#   - fmt + clippy + test + doc on both x86-64 and AArch64 runners
+#     (the two first-class targets, D14);
+#   - cross-target `cargo check` for the opposite architecture on each
+#     runner (check-only: no linker required);
+#   - conformance harness self-test (infrastructure gate).
+#
+# NOTE (M0): this workflow has not yet been executed on GitHub-hosted
+# runners — availability of the ARM lane is the open V7/Q7 item; the
+# local-equivalent checks (fmt/clippy/test/doc + cross-target check) are
+# run and recorded in research/notes/m0-implementation.md.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -Dwarnings
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned toolchain (rust-toolchain.toml)
+        run: rustup show
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test (native lane)
+        run: cargo test --workspace
+
+      - name: Docs
+        run: cargo doc --workspace --no-deps
+
+      - name: Cross-target check (opposite architecture)
+        run: |
+          rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+          case "$(uname -m)" in
+            x86_64) cargo check --workspace --target aarch64-unknown-linux-gnu ;;
+            aarch64) cargo check --workspace --target x86_64-unknown-linux-gnu ;;
+          esac
+
+      - name: Conformance harness self-test
+        run: |
+          cargo run -p holyc --bin holyc-conformance -- \
+            conformance/selftest --report /tmp/conf-report.json
+          cat /tmp/conf-report.json

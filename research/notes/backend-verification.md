@@ -4,6 +4,11 @@
 **Question:** Can `cranelift-*` serve as the v1 backend for the HolyC/ZealC compiler as
 specified in `docs/01`–`docs/05`, and are the architecture's assumptions invalidated anywhere?
 
+> **Editorial note (2026-12-12, post-M0):** the crate planned as `holyc-asm` in this
+> document was renamed to **`holy-asm`** (Holy Assembler) by owner direction and is
+> specified as an independently usable assembler library. References to `holyc-asm`
+> below are historical and read as `holy-asm`.
+
 **Evidence classes**
 
 - **[V]** Experimentally verified on this host (test executed, result observed).

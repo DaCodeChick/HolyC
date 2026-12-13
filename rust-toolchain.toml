@@ -1,0 +1,6 @@
+# Pinned toolchain for reproducible builds (M0). The MSRV remains 1.100
+# (`rust-version` in the workspace manifest); this file pins the exact
+# toolchain used for M0 verification and CI.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]

@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "holyc-runtime"
+description = "Permissively licensed no_std runtime for compiled HolyC/ZealC programs"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+# Separately permissive license boundary (D11): compiled programs carry no
+# AGPL obligation from the compiler. This crate must never depend on
+# Cranelift or any AGPL workspace crate (enforced by
+# crates/holyc/tests/workspace_boundaries.rs).
+license = "MIT OR Apache-2.0"
+publish.workspace = true
+
+[dependencies]
+# Intentionally empty: no_std, no allocator, no libc, no filesystem.
+# Freestanding targets must be able to link this crate without a hosted
+# operating system.
+
+[lints]
+workspace = true

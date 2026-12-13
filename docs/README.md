@@ -1,11 +1,13 @@
 # Portable HolyC/ZealC Compiler in Rust — Architecture & Roadmap
 
-**Status:** for review. No production compiler implementation has begun. The
-**M0 backend verification** (2026-12-12) has been executed: 21 feasibility
-probes on Cranelift **0.138.1** (host aarch64; x86-64 via Rosetta 2) all pass,
-the recommendation is **PROCEED** (no LLVM fallback trigger fired), and the
-backend invariants it fixed are recorded in `01` §13.8 with results in
-`../research/notes/backend-verification.md`. A **critical verification pass**
+**Status:** M0 implemented (2026-12-12) — workspace, crate boundaries,
+licensing metadata, diagnostics infrastructure, conformance-harness skeleton,
+and CI are in place; no language-processing code exists yet (M1+). The
+**M0 backend verification** passed first: 21 feasibility probes on Cranelift
+**0.138.1** (host aarch64; x86-64 via Rosetta 2), recommendation **PROCEED**
+(no LLVM fallback trigger fired); invariants in `01` §13.8, results in
+`../research/notes/backend-verification.md`. The M0 implementation record is
+`../research/notes/m0-implementation.md`. A **critical verification pass**
 (`05`) re-checked the architecture against the corpora and reference trees
 line-by-line and revised `01`–`04` accordingly (including two corrections to
 the research corpus itself).
@@ -58,6 +60,7 @@ corpus, which is the authoritative semantic baseline:
 | D13 | Deterministic value/conversion model: truncate-on-store, extend-on-load, 64-bit evaluation, signedness-driven shifts; `i4` reg-retention example advisory **[U]** | `Doc/HolyC.DD` via `holyc/11` §11.1; `05` Area 3 |
 | D14 | Both x86-64 and AArch64 first-class from M3 (first codegen); x86-only surface confined to the capability table | `05` Area 7 |
 | D15 | Flag-model builtins (`Carry`/`GetRFlags`/`GetRBP`/`SetRFlags`) via flag-adjacent fusion islands on x86-64; T-class elsewhere — cross-backend gap, not an LLVM fallback trigger. **M0-confirmed: fusion islands are the only route** (no public Cranelift carry/flag ops or arch instruction modules) | `KernelB.HH`:251–254, `OptPass789A.HC`:748–765; `05` Area 3; `../research/notes/backend-verification.md` §4.9 |
+| D16 | `holy-asm` (**Holy Assembler**, renamed from planning-era `holyc-asm`) is an independently usable assembler library: zero workspace dependencies (test-enforced), ISA backends feature-gated, standalone CLI and further ISAs left open, island-vs-image API split fixed at M0 | Owner direction 2026-12-12; `01` §11/§13.3; M0 boundary test |
 
 ## Reading guide for reviewers
 

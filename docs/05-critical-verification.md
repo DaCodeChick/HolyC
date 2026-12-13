@@ -106,7 +106,7 @@ Alternatives evaluated and rejected:
 | `cranelift-assembler-x64` | Backend-internal encoding API, not an assembler: no text parsing, no directives, no permissiveness policy, no quirk control; surface not designed for external use (**[V]** at M7 if revisited) |
 
 **Fidelity rule added to `01` §7.3/§9:** *permissiveness is a requirement* —
-`holyc-asm` must not introduce validation errors the reference would not emit
+`holy-asm` must not introduce validation errors the reference would not emit
 ("will not report certain invalid forms"); conformance includes accept-tests
 for documented quirky forms (U3, U10) and permissive-form fixtures.
 
@@ -350,7 +350,7 @@ Panic host-hook shapes.
 |---|---|
 | `#exe {}` execution | lexer file/stream stack must be programmatically injectable (StreamPrint-shaped service writes into the compile stream); `#exe` parse path exists from M1 |
 | TOSB/ZXE module formats | symbol/extern model first-class from M2 (names, linkage classes, external refs) — the JIT resolver hook and AOT relocations consume it; module format is then a serializer over the same model |
-| `.BIN` image generation (ORG/BINFILE/patch table) | `holyc-asm` API separates *island codegen* from *image-mode output* (ORIGIN base, raw data sinks, patch records) from M7; encoder reused, placement policy differs |
+| `.BIN` image generation (ORG/BINFILE/patch table) | `holy-asm` API separates *island codegen* from *image-mode output* (ORIGIN base, raw data sinks, patch records) from M7; encoder reused, placement policy differs |
 | Kernel-API shims (run existing HolyC programs) | runtime host-hook ABI (symbol resolve, task-state accessors, log/panic) frozen early and versioned; runtime stays `no_std` |
 | Debug info | MIR nodes carry spans from M3 (cheap now, impossible to retrofit) |
 | Reflection extras (`ClassRep`/`DocForm` layer) | sema retains type names + member metadata (also required *now* by `lastclass` default args — not actually deferrable) |

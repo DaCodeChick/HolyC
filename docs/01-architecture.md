@@ -44,7 +44,7 @@ their *expectations* remain Source-derived (not experimentally verified —
 | F8 | No ternary, no `continue`; `do..while` requires trailing `;`; casts are postfix-only **[S]** `holyc/04`, `holyc/05`, `HC-STM-*`, `HC-EXP-*` | Parser grammar quirks; conformance tests enforce acceptance/rejection precisely |
 | F9 | `switch`: bare auto-numbered cases, `lo..hi` ranges with `0 < hi-lo+1 <= 0xFFFF` and `lo` clamp when `0 < lo <= 16`, duplicate-case error, `default` spelling only, `start:`/`end:` sub-switch groups with epilogue fall-through, no-`default` resumes after the switch **[S]** `holyc/05` §5.7 (post-audit), `HC-STM-05…11, 19`, T8–T10, T23, TZ-16 | Switch semantics are frontend/MIR responsibilities (diagnostics + jump artifacts); codegen emits a table or branch tree — the *observable* behavior (range errors, epilogue fall-through, post-switch resume) is what conformance pins |
 | F10 | `goto` with in-function labels; duplicate-label error; `try`/`catch`/`throw` (payload ≤ 8 bytes), `try` forces locals to memory, caller-capture depth `TASK_EXCEPT_CALLERS 8` in both trees **[S]** `holyc/05`, `holyc/09`, `HC-STM-12…15`, `ZC-DIFF-12` | Software exception frames (§5.4); label table in sema |
-| F11 | Inline asm is x86-specific: `OpCodes.DD`-driven assembler, `USE16/32/64`, `ALIGN`, `ORG`, `DU8/16/32/64`, `DUP()`, `@@` local labels, `RET1`, documented encoder quirks (U3 MOVHLPS/MOVLHPS `XMM128` kludge `OpCodes.DD`:315–316; U10 REX-from-register-number without clamping) **[S]** `holyc/10`, `zealc/03`, `ZC-INS-*`, `zealc/07` U3/U10 | Separate `holyc-asm` crate; in-function blocks become out-of-line islands (§7.3); AArch64 targets reject `asm{}` with a documented diagnostic (arch separation) |
+| F11 | Inline asm is x86-specific: `OpCodes.DD`-driven assembler, `USE16/32/64`, `ALIGN`, `ORG`, `DU8/16/32/64`, `DUP()`, `@@` local labels, `RET1`, documented encoder quirks (U3 MOVHLPS/MOVLHPS `XMM128` kludge `OpCodes.DD`:315–316; U10 REX-from-register-number without clamping) **[S]** `holyc/10`, `zealc/03`, `ZC-INS-*`, `zealc/07` U3/U10 | Separate `holy-asm` crate; in-function blocks become out-of-line islands (§7.3); AArch64 targets reject `asm{}` with a documented diagnostic (arch separation) |
 | F12 | ZealC adds builtin `PopCount` → `IC_POPCNT` `0xB9`, emitted `48 F3 48 0F B8 C0` by the reference compiler; no CPUID gating exists in either tree **[S]** `zealc/02` ZC-DIFF-06, `zealc/03`, U4 | Target capability table: `popcnt` instruction where available, software fallback otherwise; byte-exact reference emission is *not* a language requirement (§6.3) |
 | F13 | Dialect deltas: `PTR_STARS_NUM` 4→3 (parser-enforced, `PrsVar.HC`:306,327 ↔ `ParseVar.ZC`:341,365); extensions `HC.Z→ZC`, `DD.Z→DD`, `PRJ.Z→PRJ`, `MAP.Z→MAP`, `BIN.Z→ZXE`, `OpCodes.DD.Z→OpCodes.DD`; `OPTf_DECIMAL_ONLY` lexer option (default off, opt-in; `0xFF` lexes as `0` then identifier `FF` — `Lex.ZC`:617–661); `#define NONE 0` kernel header; `KW_DFT`→`KW_DEFAULT` macro-level (id 24 both); diagnostic wording deltas (`#assert`/paren warnings gain file:line); module signature `TOSB`→`ZXE` (deferred) **[S]** `zealc/02` ZC-DIFF-01/02/03/07/09/10, `zealc/04` ZC-MOD-* | Dialect spec vs compiler option split (§4); single frontend |
 | F14 | Core language is semantically identical between dialects (parsers/back ends 0-diff after rename normalization) **[S]** `zealc/01` §4, `zealc/02` ZC-DIFF-13, `zealc/05` | One frontend, one MIR, one codegen path; dialect affects lexer constants, builtins, extensions, and message templates only |
@@ -53,7 +53,7 @@ their *expectations* remain Source-derived (not experimentally verified —
 | F17 | 82 diagnostic conditions identical across dialects; wording deltas catalogued; `no_warn` suppresses warnings in scope; error/warning counts drive compiler exit status **[S]** `zealc/02` ZC-DIFF-08/09/10, `holyc/05` (`no_warn`), `holyc/11`, `HC-ERR-*` | Diagnostics registry with stable IDs + per-dialect templates (§7) |
 | F18 | `lock{}` applies `LOCK` prefixes to relevant instructions (x86-specific); `interrupt`/`haserrcode` function flags are x86 attribute-level **[S]** `holyc/05`, `holyc/README` note 4, `holyc/06` | Capability-gated codegen behavior; non-x86 targets: documented warning, semantics otherwise unchanged **[P]** |
 | F19 | **Top-level statements auto-execute**: "There is no main() routine. Instead, stmts outside functions are automatically executed upon loading" **[S]** `Doc/Glossary.DD` via `holyc/08` §8.5 (**Verified**); JIT executes via `CmpJoin` (`CMain.HC` ~35–150); demos use it (`Demo/Carry.HC`: `BigCnt;`) | Synthetic init block; no mandatory entry symbol (§8.2) |
-| F20 | The asm language is **non-standard by design**: "They're not standard. Some invalid insts are not flagged and some valid insts are not implemented"; `IMUL`/`IMUL2` arg-count split; `IEF_*` operand flags; type-prefixed operands (`I64 FS:DISP[RSI+RDI*8]`); 325 `OPCODE` entries in 1,297-line `OpCodes.DD` **[S]** `holyc/10` §10.1/§10.3, `Doc/Asm.DD` (**Verified**) | Custom table-driven assembler is *required* (`holyc-asm`); permissiveness (accepting invalid forms silently) is a fidelity requirement (§7.3) |
+| F20 | The asm language is **non-standard by design**: "They're not standard. Some invalid insts are not flagged and some valid insts are not implemented"; `IMUL`/`IMUL2` arg-count split; `IEF_*` operand flags; type-prefixed operands (`I64 FS:DISP[RSI+RDI*8]`); 325 `OPCODE` entries in 1,297-line `OpCodes.DD` **[S]** `holyc/10` §10.1/§10.3, `Doc/Asm.DD` (**Verified**) | Custom table-driven assembler is *required* (`holy-asm`); permissiveness (accepting invalid forms silently) is a fidelity requirement (§7.3) |
 | F21 | **Documented asm register contract**: preserve RBP, RSI, RDI, R10–R15 (reg vars); free to clobber RAX, RBX, RCX, RDX, R8, R9; `PUSH_C_REGS`/`POP_C_REGS` macros; masks `REGG_CLOBBERED 0x013F`, `REGG_LOCAL_VARS 0xCCC0`, `REGG_LOCAL_NON_PTR_VARS 0x3000` (`KernelA.HH`:1801–1805) **[S]** `Doc/GuideLines.DD` via `holyc/07` §7.5, §10.16 (**Verified**) | Island stub save policy (§7.3); `reg`/`noreg` are hints whose *binding* is asm-observable only (§7.3 constraints) |
 | F22 | **Exceptions are library-level**: `throw` is an ordinary HolyC function (`KExcept.HC`:85–110); the compiler only emits `SysTry(catch_start, untry_start)`/`SysUntry()` around try blocks (`PrsTryBlk()` :830–880); state lives in the task struct (`Fs->except_ch`, `except_callers[8]`, `catch_except`, handler queue — innermost-first via `QueIns` head-insert); `TestExcept` restores RBP/RSI/RDI/R10–R15/RFLAGS → `hndlr_catch`; `TakeExcept` restores RSP → `hndlr_untry`; unhandled → `Panic("Unhandled Exception")` **[S]** `holyc/09` (re-verified line-level) | Runtime implements KExcept semantics; compiler job is label placement + two calls (§5.4) |
 | F23 | User-defined variadics exist: `...` parameter marker with built-in `argc`/`argv[]` (I64s; `PrsVar.HC` `PrsDotDotDot()` :373–410) **[S]** `Doc/HolyC.DD` via `holyc/06` §6.4 (**Verified**); default args may be **non-trailing** with **empty slots** (`Test(I64 i=4,I64 j,I64 k=5)` called `Test(,3);`) and defaults are compile-time constant expressions compiled as code called via `Call()` (`PrsVar.HC`:625–645); paren-less calls (`Dir;`) for no-arg/default-only functions; return type may be a **class** (`holyc/06`:17) | Grammar + ABI rules (§8.1): hidden argc/argv vector, caller-side default materialization, class values ≤8 B scalar / >8 B platform convention |
@@ -92,7 +92,7 @@ their *expectations* remain Source-derived (not experimentally verified —
                                     ▼
  ┌─────────────────────────────── holyc-codegen ──────────────────────────────┐
  │ per-function lowering to Cranelift IR → Cranelift optimizer (as-is)        │
- │ target capability table; asm islands (F11) via holyc-asm stubs             │
+ │ target capability table; asm islands (F11) via holy-asm stubs             │
  └───────────────┬──────────────────────────────────────┬─────────────────────┘
                  ▼                                      ▼
         JIT: cranelift-jit                    AOT: cranelift-object
@@ -105,7 +105,7 @@ their *expectations* remain Source-derived (not experimentally verified —
 corpus conformance requirements. Reproducing the IC machine would import its
 accidents (e.g. the `%o` silently-discarded quirk is *documented behavior* and
 is preserved; the encoder quirks U3/U10 are preserved *only* inside
-`holyc-asm` where byte-level output is the observable artifact) without
+`holy-asm` where byte-level output is the observable artifact) without
 buying fidelity elsewhere. **[P]**
 
 **Directive/mode interaction.** `#ifaot`/`#ifjit` require the lexer to know
@@ -303,10 +303,10 @@ revisited) `#exe`/`StreamPrint` services. Not linked into compiled output.
 |------------|--------|---------|-------|
 | word size / endianness | 64 / LE | 64 / LE (assumed) | F16; layout engine assumes LP64-LE for both |
 | `popcnt` instruction | yes (capability-gated) | yes (NEON/`CNTPOPC`-class; *verify-at-M0*) | semantics identical; emission bytes need not match reference (F12) |
-| inline asm `asm{}` | yes (via `holyc-asm`) | **no** — documented diagnostic | F11 arch separation |
+| inline asm `asm{}` | yes (via `holy-asm`) | **no** — documented diagnostic | F11 arch separation |
 | `LOCK` prefixes (`lock{}`) | yes | mapped to acquire/release semantics or warned | F18, HC-STM-16 |
 | `interrupt`/`haserrcode` flags | attribute-level | rejected/warned with documented diagnostic | F18 |
-| `USE16/USE32` asm modes | within `holyc-asm` (data/16-32-bit codegen contexts per doc `10`) | n/a | doc `10` |
+| `USE16/USE32` asm modes | within `holy-asm` (data/16-32-bit codegen contexts per doc `10`) | n/a | doc `10` |
 
 The capability table is data, not `cfg` branches scattered through codegen;
 conformance tests are gated by it (`03-conformance-and-testing.md` §4).
@@ -341,7 +341,7 @@ HC-STM-19.
 
 ### 7.3 Inline asm (F11, F20, F21)
 
-`holyc-asm` is a self-contained x86-64 assembler driven by opcode tables
+`holy-asm` is a self-contained x86-64 assembler driven by opcode tables
 transcribed from `OpCodes.DD` (both trees; deltas per `ZC-INS-*`). **A custom
 assembler is required, not merely preferred** (verification pass, `05` Area
 2): the asm language is non-standard by design ("They're not standard … will
@@ -394,7 +394,7 @@ bounded: 325 `OPCODE` entries, table-driven exactly as the reference is
   — documented; stack must be left balanced (stub enforces); absolute-RSP
   assumptions constrained.
 - Global (non-function) asm blocks in `.BIN` image mode (`ORG`, `BINFILE`,
-  exports — doc `10`) are **deferred**; `holyc-asm`'s API separates island
+  exports — doc `10`) are **deferred**; `holy-asm`'s API separates island
   codegen from image-mode output now (§13) so the encoder is reusable.
 
 ### 7.4 `#exe {}` (deferred; design sketch)
@@ -407,6 +407,17 @@ No `HC-*` requirement exists for it, so deferral costs no conformance. The
 lexer's file/stream stack must be programmatically injectable from M1 (§13).
 
 ### 7.5 Register/flag builtins (F24)
+
+**Two carry layers (M0 decision, mirrored in `holyc-mir` crate docs).**
+An arithmetic carry-out is a pure function of operand values and *is*
+representable explicitly in MIR (e.g. a widening add whose high half is the
+carry-out) — target-independent, no processor flags involved. Physical flag
+state ("the condition codes as they exist after that specific instruction")
+is *not* portable and is never a first-class MIR value: flag-dependent
+constructs are opaque, fusion-eligible MIR regions lowered only by
+architecture-specific mechanisms. Rule of thumb: computable from operands
+alone → MIR; dependent on *how* the previous operation was implemented →
+backend-only.
 
 `Carry`, `GetRBP`, `GetRFlags`, `SetRFlags` are `_intern`-bound compiler
 builtins (F24). The reference IC machine models an implicit flag contract
@@ -534,7 +545,7 @@ goldens remain stable.
 ## 10. Licensing and provenance (D11)
 
 - **Compiler crates** (`holyc`, `holyc-frontend`, `holyc-mir`,
-  `holyc-codegen`, `holyc-asm`): **AGPL-3.0-only** (SPDX). The repo `LICENSE`
+  `holyc-codegen`, `holy-asm`): **AGPL-3.0-only** (SPDX). The repo `LICENSE`
   is the unmodified AGPL-3.0 text; per-crate SPDX headers and copyright
   notices are an M0 action item (Q6).
 - **`holyc-runtime`**: **MIT OR Apache-2.0**, `no_std`-capable. It links into
@@ -564,8 +575,13 @@ nothing in the workspace.
 | `holyc-frontend` | lexer+directives, parser, AST, sema, layout, diagnostics registry/rendering; `DialectSpec`, `CompilerOptions`, public `Diagnostic` type | AGPL-3.0-only | `holyc`, `holyc-mir` (types only) |
 | `holyc-mir` | MIR build/desugar, passes, const-eval | AGPL-3.0-only | `holyc-codegen` |
 | `holyc-codegen` | Cranelift lowering, target capability table, asm-island stubs | AGPL-3.0-only | `holyc` |
-| `holyc-asm` | x86-64 assembler: opcode tables (from `OpCodes.DD` semantics), encoder, two-pass fixups, byte-level goldens | AGPL-3.0-only | `holyc-codegen` (feature-gated `asm-x86`) |
+| `holy-asm` | **Holy Assembler** — an *independently usable* assembler library: x86-64 opcode tables (from `OpCodes.DD` semantics), encoder, two-pass fixups, byte-level goldens. Zero workspace dependencies (enforced by test); ISA backends are feature-gated so further instruction sets and a possible standalone CLI remain open | AGPL-3.0-only | `holyc-codegen` (feature-gated `asm-x86`) |
 | `holyc-runtime` | exception frames, PopCount fallback, `_start` shim, host-ABI glue; `no_std` | MIT OR Apache-2.0 | compiled programs (external) |
+
+`holy-asm` (renamed from the planning-era `holyc-asm`, M0 decision) is deliberately
+*not* a HolyC-compiler crate that happens to live in the workspace: it depends on
+nothing else here, models no compiler concepts, and could be extracted, reused, or
+given its own CLI without touching the compiler.
 
 Rejected alternatives: merging frontend stages into one crate (slower
 incremental builds, fuzzier test seams for the harness); a separate
@@ -597,7 +613,7 @@ These interfaces/shapes are fixed now, implemented later:
    (`static`/`public`/`extern`/`import`/`_extern`/`_import`/`_intern`),
    external references. The JIT resolver hook and AOT relocations consume it;
    a future TOSB/ZXE module format is then a serializer over the same model.
-3. **`holyc-asm` API separates island codegen from image-mode output** —
+3. **`holy-asm` API separates island codegen from image-mode output** —
    origin base, raw data sinks (`DU*`/`DUP()`/`BINFILE`), and patch records
    exist in the API from M7; `.BIN` image generation (`ORG`/exports/patch
    table) is a placement policy added later over the same encoder.
@@ -634,7 +650,7 @@ verified constraints on `holyc-codegen`/`holyc-runtime`. They are not preference
     `x86`/`arm64` features) on `cranelift-codegen`; default features compile host arch
     only. The workspace manifest sets this for D14's dual-target requirement.
 12. **Flag-model builtins have no public-Cranelift route** — no carry/flag ops in the
-    public IR and no public arch instruction modules; fusion islands via `holyc-asm`
+    public IR and no public arch instruction modules; fusion islands via `holy-asm`
     (D15) are the only mechanism. This upgrades D15 from "preferred design" to "forced
     design".
 13. **The runtime EH context switch is whole-function assembly** (per-target `.s` /

@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! `holyc-conformance` — conformance harness runner (M0 skeleton).
+//!
+//! Modes and schema: `crates/holyc/src/conf.rs` and
+//! `conformance/README.md`. Compiler-driven modes exist from M1; until
+//! then they exit with an explicit error rather than faking results.
+
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // Compiler-driven modes: recognized, honestly refused until M1+.
+    for mode in ["--parse-only", "--jit", "--aot", "--bytes"] {
+        if args.iter().any(|a| a == mode) {
+            eprintln!(
+                "holyc-conformance: mode {mode} requires the compiler pipeline (roadmap M1+); it is not faked at M0"
+            );
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let mut dir = None;
+    let mut report = None;
+    let mut filter = None;
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--report" => report = it.next(),
+            "--filter" => filter = it.next(),
+            "--dialect" | "--target" => {
+                // Accepted for schema completeness; filtering by these at M0
+                // would silently skip everything, so refuse instead.
+                eprintln!("holyc-conformance: {a} filtering arrives with the corpus kinds (M1+)");
+                return ExitCode::FAILURE;
+            }
+            "-h" | "--help" => {
+                println!("usage: holyc-conformance [OPTIONS] <manifest-dir>");
+                println!();
+                println!("options:");
+                println!("  --report <path>   write the JSON report artifact to <path>");
+                println!("  --filter <substr> only run manifests whose ID contains <substr>");
+                println!();
+                println!(
+                    "runs every *.toml manifest in <manifest-dir> (see conformance/README.md)"
+                );
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                if dir.is_none() && !other.starts_with('-') {
+                    dir = Some(other.to_string());
+                } else {
+                    eprintln!("holyc-conformance: unexpected argument {other:?}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    }
+
+    let Some(dir) = dir else {
+        eprintln!("holyc-conformance: a manifest directory is required");
+        return ExitCode::FAILURE;
+    };
+
+    let lines = holyc::conf::run_dir(std::path::Path::new(&dir), filter.as_deref());
+    let json = holyc::conf::report_json(&lines);
+
+    for l in &lines {
+        let tag = match &l.outcome {
+            holyc::conf::Outcome::Pass => "pass".to_string(),
+            holyc::conf::Outcome::Fail(fs) => format!("FAIL: {}", fs.join("; ")),
+            holyc::conf::Outcome::Skipped(w) => format!("skip ({w})"),
+        };
+        println!("[{tag}] {}", l.id);
+    }
+    if let Some(path) = report {
+        if let Err(e) = std::fs::write(&path, json + "\n") {
+            eprintln!("holyc-conformance: writing report: {e}");
+            return ExitCode::FAILURE;
+        }
+        println!("report: {path}");
+    } else {
+        println!("{json}");
+    }
+
+    let failed = lines
+        .iter()
+        .any(|l| matches!(l.outcome, holyc::conf::Outcome::Fail(_)));
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}

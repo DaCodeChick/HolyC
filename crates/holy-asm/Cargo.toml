@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "holy-asm"
+description = "Holy Assembler — an independent, table-driven assembler library (x86-64 first; more ISAs possible)"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Intentionally empty: holy-asm is an independently usable assembler
+# library and must never depend on HolyC compiler crates (enforced by
+# crates/holyc/tests/workspace_boundaries.rs).
+
+[features]
+default = []
+# x86-64 backend (the first and currently only planned ISA). ISA modules
+# are feature-gated so additional instruction sets can be added without
+# forcing compile cost or surface on unrelated consumers.
+asm-x86 = []
+
+[lints]
+workspace = true

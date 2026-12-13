@@ -16,7 +16,7 @@ the plan of record for review.
 | M4 | Control flow & exceptions | goto, library-level try/catch/throw (`SysTry`/`SysUntry` + runtime KExcept semantics), switch completeness, lock | T8–T23 execution; HC-STM-05…16, 19, 05a; TZ-16 |
 | M5 | AOT + cross-target parity | object emission, system linking, `#ifaot/#ifjit`, parity hardening | T-suite parity JIT vs AOT on both targets |
 | M6 | ZealC dialect | DialectSpec, PopCount, decimal-only, extensions, wording deltas | TZ-01…22; ZC-DIFF-01…16 coverage; differential suite |
-| M7 | Inline asm (x86-64) | `holyc-asm`, island integration, quirk fidelity | ZC-INS-01…09; U3/U10 byte goldens; doc-10 examples |
+| M7 | Inline asm (x86-64) | `holy-asm`, island integration, quirk fidelity | ZC-INS-01…09; U3/U10 byte goldens; doc-10 examples |
 | M8 | Hardening | cross-target polish, docs, (optional) `#exe` sketch review | full-suite green on both targets & dialects |
 
 Dependencies are strictly linear M0→M4; M5 splits into AOT (x86-64) and
@@ -25,24 +25,32 @@ both pipelines); M8 last.
 
 ## 2. Milestone detail
 
-### M0 — Foundations  **[P — backend verification executed 2026-12-12; items 1–5 pending]**
+### M0 — Foundations  **[P — implemented 2026-12-12; results in `research/notes/m0-implementation.md`]**
 
 **Work items**
 
 1. Cargo workspace; six crates per `01` §11 with dependency rules encoded
-   (workspace lints / `cargo-deny` allow-list).
+   (workspace lints / `cargo-deny` allow-list). ✅ (rules enforced by
+   `crates/holyc/tests/workspace_boundaries.rs`; `cargo-deny` not adopted — see notes §10.5)
 2. Licensing: SPDX headers — compiler crates `AGPL-3.0-only`,
    `holyc-runtime` `MIT OR Apache-2.0`; copyright notices; reconcile with the
    repo's unmodified AGPL-3.0 `LICENSE` (Q6). Dependency license audit
-   (Cranelift family only at this stage).
+   (Cranelift family only at this stage). ✅ SPDX in every source file +
+   license split test-enforced; dependency audit done at M0 verification
+   (all-permissive closure); copyright notices remain Q6/Q14.
 3. CI: fmt/clippy/test, conformance fast lane (`--parse-only`), deterministic
-   output policy; AArch64 runner provisioning (Q7).
+   output policy; AArch64 runner provisioning (Q7). ✅ workflow written
+   (both lanes + cross-checks + harness lane); local equivalents green;
+   first GitHub execution + Q7 pending.
 4. Diagnostics skeleton: `Diagnostic { id, severity, span, args }`, JSON
    rendering, dialect template table seed (82 conditions from ZC-DIFF-08 +
-   HC-ERR-*), `no_warn` scope placeholder.
+   HC-ERR-*), `no_warn` scope placeholder. ✅ implemented with a 41/82
+   catalog seed (the corpus-grouped subset); remaining 41 extracted at
+   M1/M2; `no_warn` is a parser statement — arrives with M1 grammar.
 5. Conformance harness skeleton: manifest schema (`03` §4), runner modes,
    report artifacts; **no tests migrated yet** (they arrive with their
-   milestones).
+   milestones). ✅ `holyc-conformance` runs the strict-subset manifests with
+   status gating + JSON reports; self-tests green.
 6. Backend verification tasks V1–V7 (`02` §8) executed and recorded in
    `research/notes/backend-verification.md` (new directory; research corpus
    untouched). **DONE 2026-12-12 — extended beyond V1–V7 to the full
@@ -55,8 +63,14 @@ both pipelines); M8 last.
    hardware re-verification deferred to the CI milestone (host was
    aarch64 + Rosetta 2).**
 
-**Exit criteria:** V1–V7 recorded ✅ (2026-12-12); CI green on empty workspace;
-harness runs a synthetic self-test manifest; license files in place.
+**Exit criteria:** V1–V7 recorded ✅ (2026-12-12); CI green on empty workspace —
+local equivalents ✅ (fmt/clippy/test/doc green; x86-64 lane via cross-target
+check, AArch64 natively; the GitHub workflow itself awaits its first push — V7/Q7);
+harness runs a synthetic self-test manifest ✅ (3 pass + 1 deferred skip, JSON
+report); license metadata in place ✅ (per-crate SPDX headers + license split,
+test-enforced; the repo `LICENSE` remains the pre-existing unmodified AGPL-3.0
+text — no new license text files created; per-crate license-file formalities
+remain Q6).
 **Risks:** `cranelift-object` inadequacy discovered here → invoke LLVM
 fallback trigger 1 (`02` §6) *before* any language code exists — this is
 exactly why V2 is an M0 task. **M0 outcome: trigger 1 not fired —
@@ -237,7 +251,7 @@ transcribe into tests verbatim).
 
 ### M7 — Inline asm, x86-64  **[P — refined by `05` Areas 1–2]**
 
-**Scope:** `holyc-asm` — a custom assembler is **required** (the asm language
+**Scope:** `holy-asm` — a custom assembler is **required** (the asm language
 is non-standard: "They're not standard … will not report certain invalid
 forms", `Doc/Asm.DD`; system assemblers/Keystone cannot consume it without a
 custom parser anyway and would invert permissiveness): opcode tables
@@ -280,14 +294,14 @@ commitment); performance sanity spot-checks only if a real workload appears.
 
 Every deferral carries a **design-now constraint** (`01` §13, `05` Area 9):
 lexer stream injectability, first-class symbol/extern model, island/image API
-split in `holyc-asm`, versioned runtime host-hook ABI, spans in MIR from M3,
+split in `holy-asm`, versioned runtime host-hook ABI, spans in MIR from M3,
 type-name metadata, and `$$`-in-expression patch-points (not deferrable —
 HC-EXP-07).
 
 | Feature | Why deferred | Where documented for later |
 |---------|--------------|---------------------------|
 | `#exe {}` compile-time execution | no HC-* requirement; tooling-oriented; JIT-reuse sketch exists | `01` §7.4; `holyc/08` |
-| Global asm `.BIN` data generation (`ORG`/`BINFILE`/exports) | tooling, not in-function language semantics; `holyc-asm` encoder reusable | `holyc/10`; M7 note |
+| Global asm `.BIN` data generation (`ORG`/`BINFILE`/exports) | tooling, not in-function language semantics; `holy-asm` encoder reusable | `holyc/10`; M7 note |
 | TOSB/ZXE module formats, loader, relocations | no v1 consumer; format fully documented | `zealc/04` ZC-MOD-01…03 |
 | `.PRJ`/`.MAP` project tooling | build-system concern; extensions already handled at lexer level | `zealc/04` ZC-MOD-02 |
 | Kernel-API compatibility shims (run existing HolyC programs on a host OS) | separate project + licensing analysis | `01` §6.2 |
@@ -327,7 +341,7 @@ From `../research/zealc/07-unresolved.md` and `holyc/AUDIT.md` §6:
 | Q2 | C ABI for externs vs faithful internal ABI for prebuilt-module interop | C ABI now (strengthened: `_extern`/`_import` are C bindings); module interop deferred (`01` §8). Confirm deferral |
 | Q3 | `#exe {}` in v1? | Defer to post-v1 decision (M8 review) |
 | Q4 | Global asm `.BIN` data generation | Defer (M7 note) |
-| Q5 | Byte-fidelity default in `holyc-asm` | Reproduce documented quirks (U3/U10) by default; no "cleanup" mode |
+| Q5 | Byte-fidelity default in `holy-asm` | Reproduce documented quirks (U3/U10) by default; no "cleanup" mode |
 | Q6 | Licensing formalities: SPDX `AGPL-3.0-only` per compiler crate + `MIT OR Apache-2.0` runtime; Cranelift compatibility confirmed by counsel | M0 action item |
 | Q7 | AArch64 CI runner availability | Both targets first-class from M3 (`05` Area 7); provision at M0; if unavailable, the AArch64 lane joins at the first milestone with a runner — recorded, not silent |
 | Q8 | Authorize W-GT (ground-truth runs of reference compilers in emulation) now or later? | Later; expectations stay Source-derived (provisional) meanwhile |
