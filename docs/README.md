@@ -1,0 +1,57 @@
+# Portable HolyC/ZealC Compiler in Rust — Architecture & Roadmap
+
+**Status:** for review. No implementation has begun. Nothing in these documents
+has been executed or benchmarked; backend and toolchain facts marked
+*verify-at-M0* derive from model knowledge and must be confirmed before the
+first milestone closes.
+
+**Companion material.** All language facts cited here come from the research
+corpus, which is the authoritative semantic baseline:
+
+- `../research/holyc/` — HolyC language research (15 numbered docs, conformance
+  spec `conformance/` with requirements `HC-LEX-*`, `HC-TYP-*`, `HC-EXP-*`,
+  `HC-STM-*`, `HC-FUN-*`, `HC-ERR-*`, `HC-ARC-*` and test cases T1–T23), plus
+  `AUDIT.md`.
+- `../research/zealc/` — ZealC-vs-HolyC comparative research
+  (`ZC-DIFF-*`, `ZC-INS-*`, `ZC-MOD-*`, `ZC-RT-*`, tests TZ-01…TZ-22,
+  `07-unresolved.md` U1–U10), plus `AUDIT.md`.
+- Reference trees `~/Documents/GitHub/TempleOS` @ `c26482b` and
+  `~/Documents/GitHub/ZealOS` @ `15c29eb` remain strictly read-only. No source
+  from either tree is incorporated into the compiler; the compiler is written
+  from documented semantics only (see `01-architecture.md` §9).
+
+## Documents
+
+| # | Document | Contents |
+|---|----------|----------|
+| 01 | [01-architecture.md](01-architecture.md) | Design drivers from the corpus, compiler stages, crate boundaries, IR design, dialect handling, runtime/OS/architecture layering, ABI & entry decisions, diagnostics, licensing & provenance |
+| 02 | [02-backend-evaluation.md](02-backend-evaluation.md) | Requirement extraction, Cranelift vs LLVM vs custom codegen evaluation, inline-asm integration analysis, recommendation and fallback triggers |
+| 03 | [03-conformance-and-testing.md](03-conformance-and-testing.md) | Test strategy, corpus-ID → milestone mapping, harness design, evidence-class handling, negative/differential testing, CI gates |
+| 04 | [04-roadmap.md](04-roadmap.md) | Milestones M0–M8 with conformance gates and exit criteria, deferred features, unresolved-research mapping, open questions for reviewers |
+
+## Key decisions at a glance
+
+| ID | Decision | Basis |
+|----|----------|-------|
+| D1 | One parameterized frontend (HolyC + ZealC dialects); dialect constants vs compiler options separated | `ZC-DIFF-13` core-language invariance; parsers/back ends are structural 0-diffs after rename normalization (`../research/zealc/01` §4) |
+| D2 | Stage pipeline: lexer-with-directives → parser → sema → MIR → Cranelift IR → Cranelift backend | Corpus `02`,`05`,`06`,`14`; IC machine treated as compiler-internal, not semantics (`08`,`14`) |
+| D3 | Custom typed MIR; no SSA framework, no custom optimizer; Cranelift's optimizer used as-is | Avoid unnecessary abstractions; language is integer/syscall-centric |
+| D4 | Exceptions as **software frames** compatible with the documented CExcept model, not native unwinding | `HC-STM-12…15`; `TempleOS/Compiler/CExcept.HC` state machine is compiler/runtime-cooperative, backend-portable |
+| D5 | Platform C ABI for all functions and externs; internal HolyC ABI (doc 07) recorded as non-observable implementation detail | Corpus `07`, `13` (portability analysis) |
+| D6 | Inline asm: built-in x86-64 assembler (`holyc-asm`), blocks emitted as out-of-line raw-code islands called through save/restore stubs; x86-64 targets only | Doc `10`; Cranelift has no asm injection; byte-faithful encodings incl. U3/U10 quirks |
+| D7 | JIT via Cranelift JIT; AOT via Cranelift object emission + system linker; HolyC-style relocatable module formats (TOSB/ZXE) deferred | `08`, `12`; module format fully documented (`../research/zealc/04`) for later |
+| D8 | `#exe {}` compile-time execution deferred (JIT-reuse design sketch only); `#assert`/`#if*`/`#include`/`#define` are in-scope lexer-level features | Corpus `02` §2.10; no `HC-*` requirement covers `#exe` execution |
+| D9 | Structured diagnostics with stable condition IDs mapped to the 82 documented conditions; per-dialect message templates; `no_warn` scoping | `ZC-DIFF-08/09/10`; `HC-ERR-*`; `05` (`no_warn`) |
+| D10 | Four-layer separation: permissive `no_std` language runtime / host-OS externs (embedder-provided) / compiler host services / target layer with capability table | Requirements; corpus `12`, `13`, `HC-ARC-*` |
+| D11 | License split: compiler crates **AGPL-3.0-only**; `holyc-runtime` **MIT OR Apache-2.0**; no TempleOS/ZealOS code incorporated; conformance tests are original minimal programs | Requirement; repo `LICENSE` is the unmodified AGPL-3.0 text |
+
+## Reading guide for reviewers
+
+- Semantic fidelity questions → `01-architecture.md` §2 (every design driver
+  carries a corpus citation and an evidence tag).
+- Backend choice → `02-backend-evaluation.md` §7 (recommendation) and §4
+  (inline-asm integration, the least-settled area).
+- "What does *tested* mean here" → `03-conformance-and-testing.md` §1: every
+  expected result in the corpus is **Source-derived**, not experimentally
+  verified; the harness records that status explicitly.
+- Decisions needing your input → `04-roadmap.md` §5 (Q1–Q8).
