@@ -6,8 +6,10 @@ Schema and runner implementation: `crates/holyc/src/conf.rs`.
 ## Manifest format (M0 subset)
 
 One file per test. TOML-*shaped*, parsed by a purpose-built strict reader —
-no TOML dependency at M0 (dependency-minimalism; full TOML adoption is an
-open decision for when harness dependencies are approved):
+no TOML dependency at M0 — assessed 2026-12-13 (Q13 resolved): keep the
+subset reader while the schema is flat; adopt a maintained TOML crate (with
+dependency approval) at the first trigger: nested/array-of-table manifest
+values, a second manifest consumer, or a parser bug:
 
 ```toml
 id          = "SELFTEST-01"        # required; corpus ID verbatim for real tests

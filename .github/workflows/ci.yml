@@ -38,6 +38,9 @@ jobs:
       - name: Install pinned toolchain (rust-toolchain.toml)
         run: rustup show
 
+      - name: Final-newline convention (AGENTS.md)
+        run: bash scripts/check-final-newline.sh
+
       - name: Format
         run: cargo fmt --all -- --check
 

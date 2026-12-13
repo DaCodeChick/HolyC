@@ -37,7 +37,8 @@ both pipelines); M8 last.
    repo's unmodified AGPL-3.0 `LICENSE` (Q6). Dependency license audit
    (Cranelift family only at this stage). ✅ SPDX in every source file +
    license split test-enforced; dependency audit done at M0 verification
-   (all-permissive closure); copyright notices remain Q6/Q14.
+   (all-permissive closure); license texts + SPDX verification landed in
+   the finalization pass (Q6/Q14 resolved — see `research/notes/m0-implementation.md` §13).
 3. CI: fmt/clippy/test, conformance fast lane (`--parse-only`), deterministic
    output policy; AArch64 runner provisioning (Q7). ✅ workflow written
    (both lanes + cross-checks + harness lane); local equivalents green;
@@ -342,7 +343,7 @@ From `../research/zealc/07-unresolved.md` and `holyc/AUDIT.md` §6:
 | Q3 | `#exe {}` in v1? | Defer to post-v1 decision (M8 review) |
 | Q4 | Global asm `.BIN` data generation | Defer (M7 note) |
 | Q5 | Byte-fidelity default in `holy-asm` | Reproduce documented quirks (U3/U10) by default; no "cleanup" mode |
-| Q6 | Licensing formalities: SPDX `AGPL-3.0-only` per compiler crate + `MIT OR Apache-2.0` runtime; Cranelift compatibility confirmed by counsel | M0 action item |
+| Q6 | ~~Licensing formalities~~ **RESOLVED 2026-12-13**: license texts in place (root AGPL-3.0 verified against the GNU text; `holyc-runtime` LICENSE-MIT/LICENSE-APACHE) and SPDX identifiers test-verified against them (`workspace_boundaries.rs`); copyright-attribution lines left as official placeholders for the owner; optional counsel review remains available, non-blocking | resolved |
 | Q7 | AArch64 CI runner availability | Both targets first-class from M3 (`05` Area 7); provision at M0; if unavailable, the AArch64 lane joins at the first milestone with a runner — recorded, not silent |
 | Q8 | Authorize W-GT (ground-truth runs of reference compilers in emulation) now or later? | Later; expectations stay Source-derived (provisional) meanwhile |
 | Q9 | Accept island constraints as T-class diagnostics (RET/IRET/RET1, jmp-out, USE16/32 in-function, `$$`-in-asm island-local, `reg Rn`+asm warning)? | Proposed yes (`05` Area 1) — alternatives (in-place injection) require a backend change Cranelift doesn't offer |

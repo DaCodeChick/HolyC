@@ -93,4 +93,3 @@ pub fn jitted1(
     let addr = module.get_finalized_function(func_id);
     (module, addr)
 }
-

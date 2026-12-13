@@ -1,0 +1,6 @@
+# Editor configuration (see AGENTS.md — final-newline rule).
+root = true
+
+[*]
+end_of_line = lf
+insert_final_newline = true

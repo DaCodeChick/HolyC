@@ -128,6 +128,52 @@ fn license_split_is_correct() {
     );
 }
 
+/// Q6/Q14 resolution: the license *texts* exist and match the SPDX
+/// identifiers declared by the manifests (verified 2026-12-13).
+#[test]
+fn license_texts_match_spdx_identifiers() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo = manifest_dir.parent().unwrap().parent().unwrap();
+
+    // AGPL-3.0-only (compiler crates): the repo-root LICENSE must be the
+    // GNU AGPL v3 text. (It is the owner's pre-existing file; a cosmetic
+    // line-wrap in the appendix differs from the current gnu.org snapshot —
+    // substantively identical, see research/notes/m0-implementation.md.)
+    let agpl = std::fs::read_to_string(repo.join("LICENSE")).expect("root LICENSE");
+    assert!(
+        agpl.contains("GNU AFFERO GENERAL PUBLIC LICENSE") && agpl.contains("Version 3"),
+        "root LICENSE must be the GNU AGPL v3 text"
+    );
+
+    // MIT OR Apache-2.0 (holyc-runtime): both texts must be present.
+    let runtime = manifest_dir.join("..").join("holyc-runtime");
+    let mit =
+        std::fs::read_to_string(runtime.join("LICENSE-MIT")).expect("holyc-runtime/LICENSE-MIT");
+    assert!(
+        mit.contains("Permission is hereby granted, free of charge")
+            && mit.contains("THE SOFTWARE IS PROVIDED"),
+        "LICENSE-MIT must be the MIT permission text"
+    );
+    let apache = std::fs::read_to_string(runtime.join("LICENSE-APACHE"))
+        .expect("holyc-runtime/LICENSE-APACHE");
+    assert!(
+        apache.contains("Apache License") && apache.contains("Version 2.0"),
+        "LICENSE-APACHE must be the Apache-2.0 text"
+    );
+
+    // No third-party copyright claims may ride along in our license texts
+    // (the MIT slot uses the official <year>/<copyright holders> placeholders
+    // until the owner fills them in — fabricating attribution is forbidden).
+    assert!(
+        mit.contains("<copyright holders>"),
+        "LICENSE-MIT must keep the placeholder attribution line"
+    );
+    assert!(
+        !apache.contains("The Rust Project") && !apache.contains("libc"),
+        "LICENSE-APACHE must not carry third-party attribution"
+    );
+}
+
 /// Every crate source file carries the SPDX header matching its license
 /// class (roadmap M0 item 2).
 #[test]

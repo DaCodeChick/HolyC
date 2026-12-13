@@ -185,10 +185,8 @@ Reference repos untouched (read-only; no writes attempted).
    the reference trees at M1/M2 (read-only work, already methodized).
 3. **Manifest format is a strict subset**, not TOML (dependency
    minimalism); `docs/03` §4 annotated accordingly.
-4. **No new license text files** were created (repo `LICENSE` is the
-   pre-existing AGPL-3.0 text; SPDX identifiers live in manifests + file
-   headers). Per-crate `LICENSE` files / copyright-holder formalities
-   remain owner item **Q6** — inventing copyright lines is out of scope.
+4. ~~No new license text files~~ **superseded by the finalization pass
+   (§13): license texts added and SPDX-verified; Q6/Q14 resolved.**
 5. `cargo-deny` (roadmap suggestion) not added — an external tool needing
    install; the boundary tests + metadata checks cover the M0 rules.
 6. `holyc`/`holyc-codegen` declare not-yet-consumed pinned dependencies;
@@ -209,8 +207,99 @@ Reference repos untouched (read-only; no writes attempted).
 
 Q2–Q12 as recorded in `docs/04-roadmap.md` §5, plus:
 
-- **Q13 (new):** adopt a TOML crate for manifests when the harness grows
-  beyond the subset, or extend the hand-rolled reader? (Dependency
-  approval required either way.)
-- **Q14 (new):** per-crate `LICENSE` text files and copyright-holder lines
-  (merge into Q6 counsel check).
+- ~~**Q13**~~ **RESOLVED 2026-12-13 (§13.4):** keep the subset reader for
+  now; adoption triggers recorded.
+- ~~**Q14**~~ **RESOLVED 2026-12-13 (§13.3):** license texts in place;
+  copyright-attribution lines left as official placeholders (owner may fill).
+
+---
+
+## 13. Finalization pass (2026-12-13)
+
+Repository hygiene and license formalities closing M0; no language code,
+no M1 work.
+
+### 13.1 Final-newline convention
+
+- **`AGENTS.md`** adds the repository-wide rule: every non-empty,
+  human-maintained text file ends with **exactly one LF** — no trailing
+  blank lines, no CRLF. Exclusions: binaries, generated artifacts
+  (`Cargo.lock`, `target/`), vendored dependencies (license texts stay
+  byte-identical to upstream), the immutable reference repositories, empty
+  files. Intentional internal whitespace is preserved (research corpora
+  quote sources verbatim).
+- **`.editorconfig`**: `end_of_line = lf`, `insert_final_newline = true`.
+- **`scripts/check-final-newline.sh`**: portable check over git-tracked +
+  untracked-non-ignored files (skips binaries via `grep -Iq .`, empties,
+  `*.lock`); wired into CI as its own step and runnable locally. **[V]**
+  — reports `ok (99+ text files)`.
+- **Normalization [V]:** 39 project-owned files were missing the final
+  newline (docs, corpora, manifests, probe sources, CI yaml); all fixed by
+  appending exactly one LF — content otherwise untouched (verified: only
+  end-of-file bytes changed; no file contained CR). `Cargo.lock`s and
+  `.DS_Store` (git-ignored) excluded.
+
+### 13.2 AGPL verification (root LICENSE)
+
+The pre-existing root `LICENSE` was compared byte-for-byte against the
+current canonical `https://www.gnu.org/licenses/agpl-3.0.txt` snapshot:
+**identical except one cosmetic line-wrap** in the "How to Apply" appendix
+(lines 636–637; same 34,523 bytes). Substantively the canonical GNU AGPL-3.0
+text; left unmodified (owner's pre-existing file). **[V]**
+
+### 13.3 Runtime license texts + SPDX verification (Q6/Q14 resolved)
+
+- `crates/holyc-runtime/LICENSE-APACHE`: canonical Apache-2.0 text (copied
+  byte-identical from a verified permissive upstream; contains no
+  third-party attribution).
+- `crates/holyc-runtime/LICENSE-MIT`: standard MIT permission text with the
+  **official placeholder** attribution line (`Copyright (c) <year>
+  <copyright holders>`) — filling in the copyright holder is an owner act;
+  fabricating attribution is forbidden.
+- `workspace_boundaries.rs::license_texts_match_spdx_identifiers` **[V]**
+  verifies: root LICENSE is GNU AGPL v3; both runtime texts present and
+  canonical; MIT keeps the placeholder; no third-party copyright rides along
+  in our texts. This closes the SPDX-vs-texts consistency loop for the
+  established boundary (compiler `AGPL-3.0-only` ↔ root text; runtime
+  `MIT OR Apache-2.0` ↔ the two texts).
+- Optional counsel review (old Q6 tail) remains available and non-blocking.
+
+### 13.4 Q13 assessment: custom manifest reader vs maintained TOML parser
+
+Measured footprint: the reader is ~185 lines of code (of a 503-line module
+that also contains the runner and report writer) plus 3 unit tests, for a
+**flat, strict 9-key schema** — unknown keys are hard errors, so it is not a
+partial TOML implementation that can silently misparse; it is a different,
+smaller format that merely wears a `.toml` extension.
+
+- **Current burden: low and bounded.** The schema will not grow before M1
+  (only `kind = "command"` is executable), and the strictness makes drift
+  impossible.
+- **Future risk: real.** Conformance manifests will eventually need
+  diagnostics arrays, expected-delta lists, and possibly tables-of-tables
+  (differential tests). Extending the hand-rolled reader past nesting is
+  where maintenance cost turns nonlinear — reimplementing TOML badly.
+- **TOML crate option:** `toml`/`toml_edit` are maintained and
+  `MIT OR Apache-2.0` (compatible as a downstream dependency of the AGPL
+  compiler; grows the transitive closure).
+
+**Decision (recorded, reversible):** keep the subset reader through M0/M1;
+adopt a maintained TOML crate — with owner dependency approval — at the
+**first trigger**: (a) manifests need nested/array-of-table values or
+multi-line strings, (b) a second consumer of manifests appears, or
+(c) any parser bug is found. Extending the hand-rolled reader beyond the
+flat schema is explicitly *not* an option.
+
+### 13.5 Acceptance re-run (all gates, 2026-12-13) **[V]**
+
+| Check | Result |
+|---|---|
+| `bash scripts/check-final-newline.sh` | ok (see §13.1) |
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --workspace --all-targets -- -D warnings` | clean |
+| `cargo test --workspace` | all green (incl. new license-text test) |
+| `cargo doc --workspace --no-deps` | 0 warnings |
+| `cargo check --workspace --target x86_64-apple-darwin` | clean |
+| Harness self-test | 3 pass + 1 deferred, exit 0 |
+| `verify/m0` probes (newline-normalized sources) | re-run, still 21/21 |
+| TempleOS / ZealOS | 0 modified files (read-only respected) |

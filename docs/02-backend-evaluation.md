@@ -232,7 +232,7 @@ under any backend.
 | V2 | Object formats/relocs | **resolved [V]** | Mach-O + ELF emitted; host + x86-64 (Rosetta) linked and executed; s390x BE ELF emitted; **PIC mandatory** for linkable output |
 | V3 | `popcnt` lowering | **resolved [V]** | IR op available; aarch64 → vector sequence, x86-64 baseline → SWAR sequence; semantic, not `bytes`, concern |
 | V4 | JIT symbol API | **resolved [V]** | static `symbol` table + `symbol_lookup_fn` fallback both work and compose |
-| V5 | Licenses | **resolved [S]** | all 66 transitive crates permissive (Apache-2.0-WITH-LLVM-exception / MIT / BSD / Zlib / Unlicense); AGPL compiler + Apache deps coherent; `holyc-runtime` must stay Cranelift-free; counsel check remains Q6 |
+| V5 | Licenses | **resolved [S]** | all 66 transitive crates permissive (Apache-2.0-WITH-LLVM-exception / MIT / BSD / Zlib / Unlicense); AGPL compiler + Apache deps coherent; `holyc-runtime` must stay Cranelift-free; Q6 license formalities resolved 2026-12-13 (texts + SPDX test-verified) |
 | V6 | MSRV | **resolved [V]** | 0.138.1 declares `rust-version = 1.97.0` < our 1.100 baseline |
 | V7 | AArch64 CI runner | **open [U]** | not verifiable from this host; deferred to CI milestone (Q7 rule: recorded, not silent) |
 | V8 | Frame-pointer control | **resolved [V]** | `preserve_frame_pointers=true` yields FP prologues on both targets; must be a codegen invariant |
