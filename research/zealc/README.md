@@ -1,10 +1,14 @@
 # ZealC vs HolyC — Comparative Research Index
 
-**Status:** complete research pass (no experimental verification — no compiler was
-executed; every expectation below is Source-derived or Inferred and tagged as such).
+**Status:** complete research pass **plus audit & closure pass** (2026-12-12) —
+no experimental verification (no compiler was executed; every expectation below
+is Source-derived or Inferred and tagged as such). The audit re-verified the
+cornerstone claims mechanically, corrected 12 items (incl. one fabricated
+citation), closed U1/U4/U5/U6/U8/U9 and partially closed U3/U7/U10 — see
+`AUDIT.md`.
 
-**Date of pass:** research session of 2025-12-12 (host clock), covering repository
-states current at that time.
+**Date of pass:** research session of 2026-12-12 (host clock), covering
+repository states current at that time.
 
 ## Authoritative reference repositories (read-only, unmodified)
 
@@ -14,8 +18,10 @@ states current at that time.
 | `~/Documents/GitHub/ZealOS` | `15c29eb0c8d1b121ca15d1eca483342b0a2fbffe` | `src/Doc/ChangeLog.DD` last entry v2.03, 03/22/23 | clean (`git status --short` = 0) |
 
 ZealOS HEAD is a merge commit dated 2026-12-08 (repository import clock); the last
-*ChangeLog* entry is 03/22/23 (v2.03). Compiler sources at HEAD may contain changes
-newer than the last ChangeLog entry — see `07-unresolved.md` U6.
+*ChangeLog* entry is 03/22/23 (v2.03). The audit pass verified (U6 resolved) that
+the only commit touching `src/Compiler/` after the ChangeLog horizon is
+`d0fbd492` (2023-11-12), a cp437 encoding fix of one `BackLib.ZC` line — no
+semantic compiler drift between the ChangeLog and HEAD.
 
 ## Relationship to the HolyC research
 
@@ -24,7 +30,7 @@ This directory **references, not duplicates**, the HolyC baseline:
 - HolyC corpus: `../holyc/` (15 docs + 3 appendices + `AUDIT.md`).
 - HolyC conformance specification: `../holyc/conformance/` (requirement IDs
   `HC-LEX-*`, `HC-TYP-*`, `HC-EXP-*`, `HC-STM-*`, `HC-FUN-*`, `HC-ERR-*`,
-  `HC-ARC-*`, `HC-STR-*`; test cases T1–T22).
+  `HC-ARC-*`, `HC-STR-*`; test cases T1–T23).
 
 Where a HolyC fact is unchanged in ZealC, this research states the negative result
 and points at the `HC-*` requirement instead of re-deriving it.
@@ -71,20 +77,25 @@ and points at the `HC-*` requirement instead of re-deriving it.
 | `01-lineage-and-renames.md` | Fork provenance (TempleOS→ZenithOS/CosmiC→ZealOS/ZealC), era attribution, complete rename maps, verified structural 0-diff (negative results), identical-table proofs |
 | `02-language-differences.md` | Genuine language/compiler-behavior differences (ZC-DIFF-01…16): pointer-star limit, lexer options, `PopCount`, diagnostics, `throw()` logging, plus the core-language invariance findings |
 | `03-inline-asm-opcodes.md` | Integrated-assembler changes (ZC-INS-*): XMM/SSE support, 3-operand encoding, `CInst` widening, mnemonic renames, `BINFILE`→`BINLOAD`, SSE encoding quirks, CPU/OS prerequisites |
-| `04-module-format-and-runtime.md` | AOT module format (`TOSB`→`ZXE`), file-extension/compression changes, kernel-API renames, `%o` format, `set_bits_table`/`BCount` removal (ZC-MOD-*, ZC-RT-*) |
+| `04-module-format-and-runtime.md` | AOT module format (`TOSB`→`ZXE`), file-extension/compression changes, kernel-API renames, `%o` format, `set_bits_table`/`BCnt` removal (ZC-MOD-*, ZC-RT-*) |
 | `05-conformance-impact.md` | Requirement-by-requirement mapping of `HC-*` conformance requirements to ZealC status (UNCHANGED / CHANGED / CONDITIONAL / ZealC-only / removed), new `ZC-*` requirements |
 | `06-test-cases.md` | Minimal comparative test cases TZ-01…TZ-22 with expected results for both languages, citations, evidence tags, ⚠ arch flags |
-| `07-unresolved.md` | Open questions U1…U10 with next verification steps |
+| `07-unresolved.md` | U1…U10 with post-audit status (RESOLVED / PARTIALLY RESOLVED / OPEN), resolving evidence, and next verification steps |
+| `AUDIT.md` | Audit & closure pass report: method, verification results, 12 corrections (A-1…A-12), 10 additions (N-1…N-10), remaining uncertainties, HolyC-corpus changes, retractions |
 
 ## Top conclusions (detail + citations in the files above)
 
 1. **The core language is semantically identical.** `ParseExp`, `ParseStatement`,
-   `ParseVar`, `ParseLib`, `ParseFunction`, all back ends (`BackA/B/C/FA/FB/Lib`),
-   `CMisc`, `CHash`, `AsmLib`, `AsmResolve`, `LexLib`, `OptLib`, `Templates`, and
-   `StreamExePrint` produce **zero** structural diff hunks after rename
-   normalization (Verified by diff; `01` §4). No short-circuit `&&`/`||`/`^^`, no
+   `ParseVar`, `ParseLib`, all back ends (`BackA/B/C/FA/FB/Lib`), `OptPass5`,
+   `OptPass6`, `CMisc`, `CHash`, `AsmLib`, `AsmResolve`, `LexLib`, `OptLib`,
+   `Templates`, `StreamExePrint`, and the kernel module loader `KLoad` produce
+   **zero** structural diff hunks after rename
+   normalization (Verified by diff; `01` §4). The compiler control block
+   `CCmpCtrl`↔`CCompCtrl` is field-for-field identical modulo renames (audit
+   pass). No short-circuit `&&`/`||`/`^^`, no
    ternary, no `continue`, packed classes, postfix typecasting, `do..while;`,
-   `switch … end:` etc. all carry over unchanged (`HC-EXP-*`, `HC-STM-*`,
+   switch/sub-switch `start:`/`end:` syntax etc. all carry over unchanged
+   (`HC-EXP-*`, `HC-STM-*`,
    `HC-FUN-*` remain in force for ZealC).
 2. **Token/keyword tables are identical.** 44 `TK_*` (names *and* values), 48
    `KEYWORD` entries, 25 `ASM_KEYWORD` entries (sole delta: `BINFILE`→`BINLOAD`,
@@ -99,9 +110,13 @@ and points at the `HC-*` requirement instead of re-deriving it.
    option (ZC-DIFF-03/04). `OPTf_*` values were also renumbered (internal ABI).
 5. **One new compiler intrinsic:** `PopCount(I64)` → `IC_POPCNT` (0xB9) → `POPCNT`
    instruction (`KernelB.HH`:18; `CompilerA.HH`:237; `OptPass789A.ZC`:943–947;
-   ChangeLog 02/19/20, Zenith 1.0 era), replacing `BCount()`/`set_bits_table`
-   (the latter removed from the ZealOS kernel). Trigger path via the standard
-   `_intern` mechanism (Inferred; `02` §6, U1).
+   ChangeLog 02/19/20, Zenith 1.0 era), replacing `BCnt()`/`set_bits_table`
+   (the ChangeLog's "BCount" misspells `BCnt`, `KernelC.HH`:9; both are removed
+   from the ZealOS kernel; `rev_bits_table` survives). Trigger path fully traced
+   (U1 resolved, Source-derived): `_intern` binding → template-gate exclusion
+   (`ParseExp.ZC`:476) → direct `ICAdd` emission (`ParseExp.ZC`:644–645).
+   No in-tree caller exists; no CPUID gating exists for SSE/POPCNT (U4
+   resolved).
 6. **The integrated assembler gained real XMM/SSE support** — opcode table
    325→572 entries, XMM8–XMM15 registers, 16-byte XMM operand sizing
    (`ParseAsmArg`), third-operand encoding, `size_arg_mask[16]`, documented
@@ -135,10 +150,14 @@ and points at the `HC-*` requirement instead of re-deriving it.
 
 ## Caveats
 
-- Both repositories are research snapshots; the ZealOS ChangeLog may lag its own
-  HEAD (U6), and the exact ZenithOS fork base revision is not determinable from
-  the available trees (U7).
+- Both repositories are research snapshots. The audit pass resolved U6 (no
+  semantic compiler commits after the ChangeLog horizon except a one-line
+  cp437 encoding fix) and pinned the ZealOS-era fork/rename events to git
+  commits (`2743cf6a`, `827f4d16`, `3a33e6ba`); the pre-2020-02-15 Zenith fork
+  base remains undeterminable (U7 residual). Open items and their residuals are
+  tabulated in `07-unresolved.md` and `AUDIT.md` §5.
 - The `ZealC.DD`:3 framing claim ("Little to no functionality is removed…") is
   quoted and evaluated against the evidence in `01` §6 — several small removals
-  do exist (mnemonics, `BINFILE`, `CH_SHIFT_SPACE` handling, `set_bits_table`).
+  do exist (mnemonics, `BINFILE`, `CH_SHIFT_SPACE` handling, `set_bits_table`,
+  `BCnt`).
 - Nothing here proposes implementation strategies; this is research only.

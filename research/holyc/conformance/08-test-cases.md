@@ -147,24 +147,33 @@ switch (i) {
   case: "One\n";   break;  // value 1 (prev+1)
   case 10: "Ten\n"; break; // value 10
   case: "Eleven\n"; break; // value 11
-} end:
+}
 ```
 Expected: `i=0`→"Zero", `i=1`→"One", `i=10`→"Ten", `i=11`→"Eleven".
+No `end:` is required for a bare-case switch (HC-STM-05; the reference file has
+none — an earlier revision of this test appended a stray `} end:`, corrected by
+the audit pass).
 Evidence: `Demo/NullCase.HC` header comment "If no number for the case, it uses
-one plus prev case number"; parser `Compiler/PrsStmt.HC` ~686–718.
+one plus prev case number"; parser `Compiler/PrsStmt.HC` ~663–718.
 
-## T9 — switch without `end:` is an error (HC-STM-05)
+## T9 — unclosed `start:` group is an error; bare switches need no `end:` (HC-STM-05/05a)
 
 ```
-switch (i) { case 1: break; }     // missing end:
+switch (i) { start: case 1: break; }   // start: group never closed by end:
 ```
 Expected: compile error `"Missing 'end' at "`.
-Evidence: `Compiler/PrsStmt.HC`:757.
+Evidence: `Compiler/PrsStmt.HC`:748–757 — at the closing `}` a sub-switch group
+is still open (`head` non-empty), so `PrsKeyWord(cc)!=KW_END` fires.
+**Audit-pass correction:** the earlier version of this test used
+`switch (i) { case 1: break; }` (bare cases, no `end:`) and expected the same
+error — that is **wrong**: with no `start:` group the `}` branch (:748–752)
+ends the switch legally, and `Demo/NullCase.HC` ships without `end:`.
+`end:` is mandatory only to close a `start:` group (HC-STM-05a).
 
 ## T10 — switch range limit (HC-STM-08)
 
 ```
-switch (i) { case 0..0x20000: break; } end:   // span > 0xFFFF
+switch (i) { case 0..0x20000: break; }   // span > 0xFFFF
 ```
 Expected: compile error `"switch range error at "`.
 Evidence: `Compiler/PrsStmt.HC`:771 `if (lo>hi || !(0<range<=0xFFFF))`.
@@ -308,3 +317,25 @@ Inferred from bitmap; the doc-mode path is source-supported.
 Expected: compiles; the whole span is one comment.
 Evidence: depth counter `j` in `Compiler/Lex.HC` ~1121–1143. C does not nest
 block comments — this is a HolyC divergence.
+
+## T23 — switch with no matching case and no `default:` (HC-STM-10)
+
+```
+I64 i = 5;
+switch (i) {
+  case 1: "one\n"; break;
+  case 2: "two\n"; break;
+}
+"after\n";
+```
+Expected: neither case matches; with no `default:` present, execution resumes
+immediately after the switch — `"after\n"` prints. No error, no hang, no
+fall-through into any case body.
+Evidence (Source-derived trace, audit pass / ZealC-audit U5): the jump table is
+pre-filled with the default label for every slot (`PrsStmt.HC`:773
+`MemSetI64(jmp_table,lb_dft,range)`); with no `default:` the label is emitted
+after the whole switch (:764–765); `ICSwitch` emits `CMP value,hi; JAE lb_dft`
+plus the computed table jump (`BackC.HC`:649–667), so unmatched in-range values
+(empty slots) and out-of-range values both land on the post-switch label.
+Bare-case form (no `end:` needed, HC-STM-05). Identical in ZealC
+(`PrsStmt`/`BackC` 0-diff). Not executed.

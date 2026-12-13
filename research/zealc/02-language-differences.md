@@ -95,7 +95,9 @@ Classification tags: **[LANGUAGE]** observable in HolyC/ZealC source semantics;
 - ZealC: `CH_SHIFT_SPACE` has **zero occurrences** in `ZealOS/src` (Verified by
   grep); `Lex.ZC`'s `lgc_done` has no conversion; the one HolyC consumer in
   `StrPrint.HC`:99 (`if (ch>=CH_SHIFT_SPACE && ch!=0x7F)` raw-escape printing)
-  became `if (ch >= CH_SPACE && ch != 0x7F)` (`StrPrint.ZC`:120).
+  became `if (ch >= CH_SPACE && ch != 0x7F)` (`StrPrint.ZC`:120). Refinement
+  (audit pass): the neighbouring `CH_SHIFT_ESC` (0x1C) **survives** in ZealOS
+  (`KernelA.HH`:4275) — only the 0x1F define and its rewrite were removed.
 - **Observable effects:**
   1. A raw 0x1F byte inside a string literal is preserved as 0x1F in ZealC,
      becomes 0x20 in HolyC.
@@ -230,11 +232,15 @@ Classification tags: **[LANGUAGE]** observable in HolyC/ZealC source semantics;
 ## ZC-DIFF-12 — `throw()` exception logging format  [OS/RUNTIME]
 
 - HolyC: `AdamLog("Except:%c:%p:%p:%p:%p:%p:%p\n", ch, Fs->except_callers[0..7])`
-  — `TempleOS/Kernel/KExcept.HC`:96–98. Format carries `%c` + **6** `%p`; 8 caller
+  — `TempleOS/Kernel/KExcept.HC`:96–99. Format carries `%c` + **6** `%p`; 8 caller
   pointers are passed (extras unconsumed).
 - ZealC: `SysLog("Except <0xA9> %c <0xA9> %p …>\n", ch, Fs->except_callers[0..7])`
-  — `ZealOS/src/Kernel/KExcept.ZC`:99–101. Separator is byte **0xA9** (verified
-  by hexdump of the format string), `%c` + **7** `%p`; same 8 arguments passed.
+  — `ZealOS/src/Kernel/KExcept.ZC`:99–101. Separator is byte **0xA9** padded
+  with spaces (`20 a9 20`, verified by hexdump of the format string), `%c` +
+  **6** `%p` (audit-pass correction: an earlier draft said 7); the same 8
+  arguments are passed, 2 unconsumed — the argument lists are identical.
+  `PutExcept` likewise prints **6** `%P` in both trees (Verified:
+  `grep -o "%P" | wc -l` = 6 each).
 - Exception *semantics* are unchanged: same `throw(I64 ch=0, Bool no_log=FALSE)`,
   same `except_ch`/`except_callers`/`except_rbp` state, same `TestExcept`/
   `TakeExcept` unwalk (`TASK_EXCEPT_CALLERS 8` both, `KernelA.HH`:3256 / :4077);
@@ -254,7 +260,7 @@ re-confirmed at ZealOS citations during this pass):
 | No ternary `?:` | **Unchanged** — `ParseExp` 0-diff |
 | No `continue` | **Unchanged** |
 | `do..while` requires `;` (HC-STM-03) | **Unchanged** |
-| `switch` needs `end:`; `default` keyword; `[`or`(`; range clamp; dup-case error (HC-STM-05…11) | **Unchanged** (`ParseStatement.ZC`:660–663, 877–891) |
+| `switch`/sub-switch syntax (`end:` mandatory only to close a `start:` group — HC-STM-05 audit-corrected; bare-case switches need none, `Demo/NullCase.HC`); `default` keyword; `[`or`(`; range clamp; dup-case error (HC-STM-05…11, 05a) | **Unchanged** (`ParseStatement.ZC`:660–663, 877–891) |
 | Packed classes; one base class max; `lastclass` (HC-TYP-08/09/16) | **Unchanged** — `ParseVar` 0-diff |
 | Postfix typecasting only; `"Use ZealOS postfix typecasting at "` (HC-TYP-22) | **Unchanged** mechanism; message reworded (ZC-DIFF-08) |
 | `argpop` callee-pops via `RET imm16`; `noargpop` (HC-FUN-06) | **Unchanged** — back ends 0-diff |

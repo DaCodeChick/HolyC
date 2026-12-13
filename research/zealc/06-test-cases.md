@@ -4,7 +4,7 @@ Minimal test cases contrasting HolyC (TempleOS `c26482b`) and ZealC (ZealOS
 `15c29eb`). **Nothing here was executed** — every expected result is
 **Source-derived** (cited) or **Inferred** (reasoning stated). ⚠ marks
 x86-64-hardware-dependent expectations (execution, not assembly). Companion to
-`../holyc/conformance/08-test-cases.md` (T1–T22), which carry over unchanged to
+`../holyc/conformance/08-test-cases.md` (T1–T23), which carry over unchanged to
 ZealC per `05-conformance-impact.md` §8.
 
 Format per case: purpose → minimal source/harness → expected result per
@@ -46,11 +46,14 @@ exposes it.)
   operand emits `POPCNT`-class code (`OptPass789A.ZC`:943–947). ⚠ *Executing* the
   emitted code requires POPCNT-capable hardware; the numeric expectation `4`
   assumes correct execution.
-- Trigger path (call → `IC_POPCNT`) is **Inferred** from the unchanged `_intern`
-  mechanism (`ParseStatement.ZC`:273–278) + the declaration binding
-  (U1 in `07-unresolved.md`).
-- Evidence: Source-derived (folding/emission sites); Inferred (end-to-end call
-  path, execution result).
+- Trigger path (call → `IC_POPCNT`) is **Source-derived end to end** (audit
+  pass, U1 resolved): `_intern` binding (`ParseStatement.ZC`:273–278) →
+  math-template gate `ParseExp.ZC`:476 excludes `IC_POPCNT` 0xB9 (appended
+  after `IC_ATAN` 0xB8; `CompilerA.HH`:237; table entry `CInit.ZC`:212) →
+  direct emission `ICAdd(cc, tmpf->exe_addr, …)` for `Ff_INTERNAL` symbols
+  (`ParseExp.ZC`:644–645).
+- Evidence: Source-derived (folding/emission sites; complete call-site trace);
+  execution result still unverified (⚠).
 
 ### TZ-03 — `OPTf_DECIMAL_ONLY` hex rejection (ZC-LEX-01)
 
@@ -179,10 +182,20 @@ asm {
 - ZealC: prints `True False` (`StrPrint.ZC`:442–446: `DefineSub(ToBool(arg),
   "ST_FALSE_TRUE")`).
 - HolyC: `%o` matches no case in the format switch (`StrPrint.HC`:323+, no
-  `default:` — Verified by grep). **The source defines no specific output**;
-  do not assert one. (Behavior would be whatever a case-less switch fall-through
-  produces — unspecified by the evidence.)
-- Evidence: Source-derived (ZealC); Unresolved-by-design (HolyC unspecified).
+  `default:` — Verified by grep). **Resolved behavior (audit pass, U5):** the
+  conversion is **silently discarded** — `switch (*fmt++)` consumes the `o`
+  (:323), no case matches, the jump-table slot / out-of-range path transfers
+  control to the default label emitted **after the whole switch**
+  (`PrsStmt.HC`:764–765; table pre-filled with it, :773; `ICSwitch` JAE/table,
+  `BackC.HC`:649–667 — both 0-diff, so the mechanism is ZealC-identical); the
+  format loop resumes at the literal path (`StrPrint.HC`:870–871). No output is
+  produced for the conversion, **no argument is consumed**, and no error/throw
+  occurs. Expected HolyC output: `" \n"` (the literal space between the two
+  conversions plus the newline). The flag-peek switch (`switch (*fmt)`, :272,
+  `default: goto sp_arg;` :317–318) does not consume the conversion character
+  first.
+- Evidence: Source-derived (ZealC); Source-derived trace (HolyC) — not
+  executed.
 
 ### TZ-10 — Module format and extensions (ZC-MOD-01/02)
 
@@ -273,19 +286,25 @@ do i++; while (i < 3)    // missing ;
 - Both: error at the missing `;` (statement parser identical).
 - Evidence: Source-derived.
 
-### TZ-16 — switch shape (HC-STM-05…11)
+### TZ-16 — switch shape (HC-STM-05…11, 05a)
 
 ```
 switch (x) {
   case 1: 'a';
   case: 'b';              // bare case = prev+1
   default: 'd';
-}                         // missing end:
+}                         // legal: bare switch needs no end:
 ```
 
-- Both: missing `end:` → `"Missing 'end' at "` (`PrsStmt.HC`:757 ↔
-  `ParseStatement.ZC` same message); bare `case:` auto-numbers
-  (`Demo/NullCase.HC` semantics, unchanged); `default` keyword id 24 both.
+- Both: a bare-case switch without `end:` **compiles** (audit-pass correction —
+  an earlier revision of this test expected `"Missing 'end' at "` here; that is
+  wrong: `Demo/NullCase.HC` ships without `end:`, and the parser's `}` branch
+  (`PrsStmt.HC`:748–752) ends a group-less switch legally). The error
+  `"Missing 'end' at "` (`PrsStmt.HC`:757 ↔ `ParseStatement.ZC` same message)
+  fires only when a `start:` sub-switch group is left open at the `}`:
+  `switch (x) { start: case 1: 'a'; }` → compile error in both trees.
+- Bare `case:` auto-numbers (`Demo/NullCase.HC` semantics, unchanged);
+  `default` keyword id 24 both.
 - Evidence: Source-derived.
 
 ### TZ-17 — Nested block comments (HC-LEX-06a)

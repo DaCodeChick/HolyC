@@ -38,13 +38,36 @@ The statement parser (`PrsStmt`, `Compiler/PrsStmt.HC`) recognizes exactly:
   be empty; `s1` is parsed as a statement, `s2` as an expression terminated by `;`
   (:546), `s3` as an optional statement before `)` (:557).
 
-## 2. `switch` / `case` / `dft` / `end`
+## 2. `switch` / `case` / `default` / `end`
 
-- **HC-STM-05.** Syntax: `switch (expr) { case C: stmts case lo..hi: ... default: ... }
-  end:`. The `end` keyword and its `:` are **mandatory** (:757 `"Missing 'end' at"`,
-  :761 `"Expecting ':' at"`). The default-case keyword spelling is `default`
+- **HC-STM-05.** Syntax: `switch (expr) { case C: stmts case lo..hi: ... default: ... }`
+  (the unbounded form `switch [expr]` is also accepted — :587–592
+  `"Expecting '(' or '[' at"`). A switch whose body contains **no `start:` group** is
+  terminated by `}` alone — `end:` is **not** required (`Demo/NullCase.HC` ships
+  without one; parser path :748–752: with no group open, the `}` branch consumes the
+  closing brace and ends the switch). The `end` keyword and its `:` are
+  mandatory **only to close a `start:` sub-switch group** before the switch's `}`
+  (:757 `"Missing 'end' at"`, :761 `"Expecting ':' at"`; see HC-STM-05a).
+  *(Audit-pass correction: an earlier revision of this requirement claimed `end:`
+  is unconditionally mandatory; `Demo/NullCase.HC` and the :748–752 parser path
+  disprove that.)* The default-case keyword spelling is `default`
   (`Compiler/OpCodes.DD` `KEYWORD default 24`); `dft` is only the C-macro
   abbreviation (`KW_DFT`) and is not accepted source spelling.
+- **HC-STM-05a (sub-switch groups).** A `start:` label opens a sub-switch group that
+  nests more cases under the same switch expression (`Doc/HolyC.DD`: "This is known
+  as a 'sub_switch' statement. `start`/`end` are used to group cases."); every group
+  must be closed by `end:` before the switch's `}` (:757 fires otherwise). Statements
+  between a group's `end:` and the next `start:`/`}` form the group's **epilogue**: a
+  `break` inside the group's cases jumps to the group break label emitted at the
+  `end:` position (`PrsStmt.HC`:747) and then **falls through the epilogue** before
+  reaching the switch-level exit — the mechanism by which `Demo/SubSwitch.HC` prints
+  `"Zero "` for bare cases but `"One ] "` for grouped ones (the grouped cases fall
+  through the `"] "` epilogue). A `break` in a bare case, or in an epilogue parsed
+  after the last group, targets the switch-level break label emitted at `}` (:747,
+  sentinel `head.last->lb_break`, created :596–597) and thence the default label
+  (HC-STM-10). Documented constraint (`Doc/HolyC.DD`, quoted in `../05-statements.md`
+  §5.7.4): do not goto/return/throw out of the `start:` front-porch area.
+  ZealC-identical (`PrsStmt`/`BackC` 0-diff; `../zealc/01` §4).
 - **HC-STM-06.** Case labels: `case <const>:`, `case <const>..<const>:`, or a bare
   `case:` which continues from the previous case value plus one (first bare case
   starts at 0) — `Demo/NullCase.HC` documents exactly this: "If no number for the
@@ -58,11 +81,20 @@ The statement parser (`PrsStmt`, `Compiler/PrsStmt.HC`) recognizes exactly:
 - **HC-STM-09.** `lo` in `1..16` is clamped to `0` (`if (0<lo<=16) lo=0;`, :767–768)
   so small positive ranges share the default-target table region.
 - **HC-STM-10.** `default:` is optional; if absent, a label for the default
-  target is emitted after the table (:769–770 `if (!dft_found)
-  ICAdd(cc,IC_LABEL,lb_dft,0)`). Multiple `default:` labels are tolerated (each
-  emits the same target).
+  target is emitted **after the whole switch** (:764–765 `if (!dft_found)
+  ICAdd(cc,IC_LABEL,lb_dft,0)` — after the parse loop and the closing `}`).
+  Multiple `default:` labels are tolerated (each emits the same target).
+  **Observable semantics (audit-pass refinement, ZealC-audit U5):** every
+  jump-table slot is pre-filled with the default label
+  (`MemSetI64(jmp_table,lb_dft,range)`, :773; duplicate-case detection runs
+  against the pre-fill, :777–784), and `ICSwitch` emits `CMP value,hi;
+  JAE lb_dft` plus a computed table jump (`BackC.HC`:649–667). A value that
+  matches no case — or lies outside `[lo,hi]` — therefore transfers control to
+  the label after the switch: **well-defined behavior, not undefined**. The
+  conversion/statement is skipped and execution resumes immediately after the
+  `switch` statement (see test T23).
 - **HC-STM-11.** Fall-through is allowed; a `default:` after cases inserts a
-  forward jump so fall-through into `default` does not occur (:721–724).
+  forward jump so fall-through into `default` does not occur (:720–723).
 
 ## 3. `try` / `catch` / `throw`
 

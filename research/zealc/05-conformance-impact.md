@@ -1,8 +1,8 @@
 # 05 — Conformance Impact: HC-* Requirements Mapped to ZealC
 
 Input: `../holyc/conformance/` (HC-LEX-01…31, HC-TYP-01…23, HC-EXP-01…19 incl.
-16a, HC-STM-01…21 incl. 19a, HC-FUN-01…21, HC-ERR-01…03, HC-ARC §1–§5 +
-HC-STR-01…04, test cases T1–T22). Output: per-requirement ZealC status plus new
+16a, HC-STM-01…21 incl. 19a/05a, HC-FUN-01…21, HC-ERR-01…03, HC-ARC §1–§5 +
+HC-STR-01…04, test cases T1–T23). Output: per-requirement ZealC status plus new
 ZealC-only requirement IDs (`ZC-*`).
 
 **Status vocabulary**
@@ -49,7 +49,8 @@ behavior all identical. No new expression forms; no ternary added.
 
 ## 4. Statements (`04-statements.md`) — **all UNCHANGED**, one qualification
 
-HC-STM-01…21 (incl. 19a) apply verbatim: `do..while;`, `switch … end:`,
+HC-STM-01…21 (incl. 19a, 05a) apply verbatim: `do..while;`, switch/sub-switch
+syntax (`end:` mandatory only for `start:` groups — HC-STM-05 audit-corrected),
 `default` keyword (id 24 both), `[`/`(` switch forms, range clamp `0<lo<=16`,
 dup-case error, try/catch both blocks, `lock{}`, goto, labeled statements.
 **Qualification for HC-STM-17 (asm blocks):** the block *syntax* is unchanged,
@@ -64,7 +65,12 @@ same value 0x002), recursion, call-without-parens for default-arg functions,
 `return`, `"Not in fun."` errors, `_extern`/`_import` underscore-label rule.
 **Addition:** `_intern`-bound kernel builtins gain `PopCount` in ZealC
 (ZC-INT-01) — the `_intern` mechanism itself is unchanged
-(`ParseStatement.ZC`:273–278 ↔ `PrsStmt.HC`:246–252).
+(`ParseStatement.ZC`:273–278 ↔ `PrsStmt.HC`:246–252). The audit pass traced the
+complete call-site path (U1 resolution): `ParseExp.ZC`:644–645 emits
+`ICAdd(cc, tmpf->exe_addr, …)` for `Ff_INTERNAL` symbols, and the math-template
+gate `ParseExp.ZC`:476 (`IC_SQR <= exe_addr <= IC_ATAN`) excludes `IC_POPCNT`
+(0xB9, appended after `IC_ATAN` 0xB8; table entry `CInit.ZC`:212) — so `PopCount(x)`
+compiles to a direct `IC_POPCNT`, not a call and not a template op.
 
 ## 6. Errors (`06-errors.md`)
 
@@ -80,7 +86,7 @@ same value 0x002), recursion, call-without-parens for default-arg functions,
 | Req | Status | Note |
 |---|---|---|
 | HC-ARC §1 (arch-independent facts) | UNCHANGED | all listed facts re-confirmed (`01` §4) |
-| HC-ARC §2 (x86-64 reference behavior) | CHANGED (table size) | opcode table 325→572 (ZC-INS-01); SSE instruction execution now enabled by ZealOS kernel boot (ZC-INS-08); calling convention, `interrupt`→IRET, `argpop`→`RET imm16`, register allocation, `noreg` try/catch — all unchanged (back ends 0-diff) |
+| HC-ARC §2 (x86-64 reference behavior) | CHANGED (table size) | opcode table 325→572 (ZC-INS-01); SSE instruction execution now enabled by ZealOS kernel boot (ZC-INS-08); **no CPUID feature gating exists — `FXSAVE` runs unconditionally and `PopCount` is ungated (U4 resolved)**; calling convention, `interrupt`→IRET, `argpop`→`RET imm16`, register allocation, `noreg` try/catch — all unchanged (back ends 0-diff) |
 | HC-ARC §3 (TempleOS kernel dependencies) | CHANGED (names/format) | kernel API renames (ZC-MOD-03); module format `TOSB`/`.BIN`→`ZXE`/`.ZXE` (ZC-MOD-01); `set_bits_table` removed (ZC-RT-01); logging `AdamLog`→`SysLog` (ZC-DIFF-12) |
 | HC-ARC §4 (OS/platform) | CHANGED (platform) | ZealOS replaces TempleOS as the ZealC reference OS; both x86-64 |
 | HC-STR-01 (`%Z`) | UNCHANGED | `StrPrint` diff = single `case 'o'` insertion (ZC-RT-02) |
@@ -89,13 +95,15 @@ same value 0x002), recursion, call-without-parens for default-arg functions,
 | HC-STR-04 (`aux_fmt_num` `%h?n`/`%h-3n`) | UNCHANGED | code identical; ZealOS `Print.DD` documents more modes that already existed |
 | (new) `%o` Bool | ZealC-ONLY | ZC-FMT-01 |
 
-## 8. HolyC test cases T1–T22 under ZealC
+## 8. HolyC test cases T1–T23 under ZealC
 
-**All 22 carry over unchanged** (Verified by inspection of each case against the
-deltas): none of T1–T22 exercises the star limit, `0x`/`0b` literals, `#assert`
+**All 23 carry over unchanged** (Verified by inspection of each case against the
+deltas): none of T1–T23 exercises the star limit, `0x`/`0b` literals, `#assert`
 warning text, prefix-typecast error text, asm mnemonics, or module format.
 T14 (postfix typecast) tests *valid* usage — unaffected by the message rewording.
-T20 (`%Z`) behavior identical. New coverage for ZealC-specific behavior is in
+T20 (`%Z`) behavior identical. T23 (switch with no matching case and no
+`default:`) exercises `PrsSwitch`/`ICSwitch`, which are 0-diff (`01` §4) —
+behavior identical in ZealC. New coverage for ZealC-specific behavior is in
 `06-test-cases.md` (TZ-*).
 
 ## 9. New ZealC-only conformance requirements (ZC-*)
@@ -116,9 +124,13 @@ Ref column of each requirement names its finding.
   raises `"Too many *'s at "` (`KernelA.HH`:949; `ParseVar.ZC`:341,365;
   ZC-DIFF-01).
 - **ZC-INT-01.** With ZealOS kernel headers, `PopCount(I64)` is available as an
-  `_intern` builtin counting set bits; compiles to `POPCNT`-class encoding via
-  `IC_POPCNT` (`KernelB.HH`:18; `CompilerA.HH`:237; `OptPass789A.ZC`:943–947;
-  ZC-DIFF-06). ⚠ execution requires POPCNT-capable CPU.
+  `_intern` builtin counting set bits; a source call compiles to a direct
+  `IC_POPCNT` (0xB9) — not a call, not a math-template op (gate
+  `ParseExp.ZC`:476 excludes it; emission `ParseExp.ZC`:644–645) — and
+  `OptPass789A.ZC`:943–947 emits `POPCNT`-class bytes
+  (`KernelB.HH`:18; `CompilerA.HH`:237; `CInit.ZC`:212; ZC-DIFF-06, U1).
+  ⚠ execution requires POPCNT-capable CPU; no in-tree kernel code calls it, so
+  kernel boot does not (U4/N-6).
 - **ZC-ASM-01.** 16-bit push/pop mnemonics are `PUSHA`/`POPA`/`PUSHF`/`POPF`
   (16-bit forms) and `PUSHAD`/`POPAD`/`PUSHFD`/`POPDF` (32-bit);
   `PUSHAW`/`POPAW`/`PUSHFW`/`POPFW` are not recognized (`OpCodes.DD`:239–242,
@@ -139,8 +151,10 @@ Ref column of each requirement names its finding.
   DolDoc includes to `.DD`; project/map outputs to `.PRJ`/`.MAP` (no `.Z`
   suffixes) (`Lex.ZC`:845,1291; `CMain.ZC`:505,508; ZC-MOD-02).
 - **ZC-FMT-01.** `"%o"` prints `True`/`False` via `ST_FALSE_TRUE`
-  (`StrPrint.ZC`:442–446; `KDefine.ZC`:117–119; ZC-RT-02). HolyC defines no
-  behavior for `%o` (no matching case, no default in the format switch).
+  (`StrPrint.ZC`:442–446; `KDefine.ZC`:117–119; ZC-RT-02). In HolyC the same
+  source **silently discards** the conversion: `%o` matches no case, control
+  goes to the post-switch default label, no output/argument/error results
+  (U5 trace; `"%o %o\n",1,0` prints `" \n"`).
 - **ZC-DIAG-01.** Diagnostic *conditions* are the HolyC 82-message set; *text*
   uses expanded abbreviations and "ZealOS" where HolyC says "TempleOS"
   (ZC-DIFF-08). Warnings for `#assert` failure and unnecessary parentheses
@@ -152,8 +166,8 @@ Ref column of each requirement names its finding.
 |---|---|---|
 | `PUSHAW`/`POPAW`/`PUSHFW`/`POPFW` mnemonics | renamed (not merely removed) | ZC-INS-01 |
 | `BINFILE` asm keyword | renamed → `BINLOAD` | ZC-INS-06 |
-| `CH_SHIFT_SPACE` define + 0x1F→space lexer rewrite | removed | ZC-DIFF-05 |
-| `set_bits_table` kernel global (and `BCount()` per ChangeLog) | removed; `PopCount()` replaces | ZC-RT-01 |
+| `CH_SHIFT_SPACE` define + 0x1F→space lexer rewrite | removed (`CH_SHIFT_ESC` 0x1C survives) | ZC-DIFF-05 |
+| `set_bits_table` kernel global and `BCnt()` (ChangeLog's "BCount" is a misspelling) | removed; `PopCount()` replaces (`rev_bits_table` survives) | ZC-RT-01, U9 |
 | `.Z` compressed file suffixes | removed concept | ZC-MOD-02 |
 | `ICClassPut` hang-on-corruption | replaced by report-and-continue (a fix, not a loss) | ZC-DIFF-11 |
 | 4-star pointer declarations | now an error | ZC-DIFF-01 |

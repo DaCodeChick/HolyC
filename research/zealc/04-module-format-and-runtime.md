@@ -18,7 +18,9 @@ tags per `02`.
 - Loader checks: `bfh->bin_signature != BIN_SIGNATURE_VAL`
   (`TempleOS/Kernel/KLoad.HC`:196) → `zxe->signature != ZXE_SIGNATURE_VAL`
   (`ZealOS/src/Kernel/KLoad.ZC`:224). Same position in `Load()`, same
-  `module_align` precheck.
+  `module_align` precheck. The loader files are a verified **0-diff pair**
+  (`KLoad.HC` ↔ `KLoad.ZC`, audit pass) — loader semantics are unchanged;
+  only the signature constant and macro names differ.
 - **Observable:** HolyC-compiled `.BIN` modules are rejected by the ZealOS loader
   (signature mismatch) and vice versa. Patch-table and `IET_ABS_ADDR` mechanics
   referenced by both class comments are unchanged in structure.
@@ -46,7 +48,12 @@ Compiler-resolved default extensions (Verified by line-cited grep, both trees):
   (ConversionScript map; `01` §3).
 - Provenance: compression removal is ChangeLog-documented in the Zenith era
   (:507 "Removed compression from kernel. Compress.CC, CArcCtrl, …") and the
-  `.BIN→.ZXE`/extension wave is ZealOS era (:92–99, 01/28/22).
+  `.BIN→.ZXE`/extension wave is ZealOS era (:92–99, 01/28/22). Corroboration
+  (audit pass): the `.Z`-handling helpers `IsDotZ()`/`ToggleZorNotZ()` were
+  **removed** in ZealOS (ChangeLog.DD:510; they exist in TempleOS at
+  `KernelC.HH`:308), and the compression flag defines (`DCF_COMPRESSED`,
+  `DCSF_*`, `RS_ATTR_COMPRESSED`) are gone from `KernelA.HH` — the `.Z` concept
+  is removed at both compiler and kernel level.
 - **Observable:** an extension-less `#include "Foo"` resolves to `Foo.ZC` in
   ZealC and `Foo.HC.Z` in HolyC. Source trees are not interchangeable without
   renaming. The `.Z` compressed variants no longer exist as a concept in ZealOS.
@@ -61,7 +68,7 @@ examples relevant to compiler-adjacent code:
 
 | HolyC | ZealC | Notes |
 |---|---|---|
-| `AdamLog` / `AdamErr` | `SysLog` / `SysErr` | logging task rename (Adam→…→Sys); `KExcept.HC`:96 ↔ `KExcept.ZC`:99 |
+| `AdamLog` / `AdamErr` | `SysLog` / `SysErr` | logging rename; intermediate Zenith-era step `ZenithLog`→`SysLog` documented at ChangeLog.DD:351 (fork-era rename list); `KExcept.HC`:96 ↔ `KExcept.ZC`:99 |
 | `GetRBP` / `SetRBP` | `RBPGet` / `RBPSet` | `KExcept` usage |
 | `QueRem` / `QueIns` / `QueInit` / `QueDel` | `QueueRemove` / `QueueInsert` / `QueueInit` / `QueueDel` | ConversionScript |
 | `InvlPg` | `InvalidatePage` | `_intern` fn; `KernelB.HH`:284 ↔ :238 |
@@ -81,21 +88,27 @@ treats them as ordinary identifiers. Per `ZealC.DD`:3, this is exactly the
 "incompatibilities … due to Kernel, System, or user methods changing in name"
 category, and the claim is borne out.
 
-## ZC-RT-01 — `set_bits_table` / `BCount()` removed; `PopCount()` replaces them  [OS/RUNTIME]
+## ZC-RT-01 — `set_bits_table` / `BCnt()` removed; `PopCount()` replaces them  [OS/RUNTIME]
 
-- HolyC kernel: `set_bits_table` exists (`TempleOS/Kernel/KernelC.HH`:10 extern;
-  `Kernel/KEnd.HC`:29,33 definition/init). `BCount` is **absent from the
-  TempleOS repo** (Verified by whole-tree grep) — it belonged to an older/other
-  lineage; the ChangeLog entry treating `PopCount()` as its replacement
-  (`ChangeLog.DD`:573) predates this repo snapshot's kernel state or refers to
-  code not in the snapshot.
-- ZealOS kernel: `set_bits_table` is **removed**; only `rev_bits_table` survives
-  (`ZealOS/src/Kernel/KernelC.HH`:13; `KMain.ZC`:31–36 init).
+- HolyC kernel: `BCnt()` and `set_bits_table` both exist (`TempleOS/Kernel/KernelC.HH`:9–10
+  — `public extern I64 BCnt(I64 d);` under `#help_index "Bit"`, with
+  `rev_bits_table,*set_bits_table`; defined `KGlbls.HC`:12–13, initialized
+  `KEnd.HC`:28–33, used e.g. `Display.HC`:78). **Audit-pass correction
+  (U9):** the ChangeLog.DD:573 entry's "BCount" is a misspelling of `BCnt`;
+  an earlier draft of this file claimed `BCount` was absent from the TempleOS
+  repo and belonged to "an older/other lineage" — the absence grep had searched
+  for the misspelling. The function is present and is what `PopCount` replaces.
+- ZealOS kernel: `BCnt()` and `set_bits_table` are **removed**; only
+  `rev_bits_table` survives (`ZealOS/src/Kernel/KernelC.HH`:13;
+  `KGlobals.ZC`:13; `KMain.ZC`:31–36 init — bit-reversal table only, no
+  set-bit-count table).
 - Replacement: `PopCount(I64)` intrinsic (ZC-DIFF-06) — compiler-side IC +
   kernel-header declaration.
 - **Observable:** user code reading `set_bits_table` compiles under HolyC, fails
   under ZealC (undefined symbol); `PopCount(...)` is the reverse.
-- Evidence: Source-derived; `BCount` absence Verified by grep.
+- Evidence: Source-derived; removals Verified by header comparison (U9 resolved:
+  the ChangeLog's "BCount" misspells `BCnt`, which exists in TempleOS at
+  `KernelC.HH`:9).
 
 ## ZC-RT-02 — New `%o` Bool format code; `%b` unchanged; aux-number modes unchanged  [OS/RUNTIME]
 
@@ -106,11 +119,19 @@ category, and the claim is borne out.
   `Home/Net/Utilities/JSON/JSON.ZC`:82). **No TempleOS counterpart** (Verified:
   no `case 'o'` in the `StrPrint.HC` format switch; `ST_FALSE_TRUE` absent from
   TempleOS).
-- **Unknown-format-character behavior is structurally identical:** neither tree's
-  format switch (`StrPrint.HC`:323 `switch (*fmt++)` / `StrPrint.ZC`:389
-  `switch (*format++)`) has a `default:` label (Verified by grep), so an
-  unimplemented code like `%o` under HolyC matches no case — the source defines
-  no specific output; do not assert one.
+- **Unknown-format-character behavior is structurally identical and now fully
+  traced (audit pass, U5 resolved):** neither tree's format switch
+  (`StrPrint.HC`:323 `switch (*fmt++)` / `StrPrint.ZC`:389
+  `switch (*format++)`) has a `default:` label (Verified by grep). In HolyC an
+  unimplemented code like `%o` matches no case, and the compiled `switch`
+  transfers control to the label emitted **after the whole switch** (jump table
+  pre-filled with the default target, `PrsStmt.HC`:773; label emitted at
+  :764–765 when no `default:`; `ICSwitch` JAE/table, `BackC.HC`:649–667 —
+  `PrsStmt`/`BackC` are 0-diff, so this holds for ZealC too). Observable
+  result: the conversion character is consumed but **silently discarded** — no
+  output for it, no argument consumed, no error/throw; the format loop
+  continues (literal path `StrPrint.HC`:870–871). `"%o %o\n", 1, 0;` prints
+  `" \n"` in HolyC (Source-derived trace; not executed). See TZ-09.
 - **`%b` (binary) exists in both:** `StrPrint.HC`:841 ↔ `StrPrint.ZC`:1052. The
   ZealOS `Print.DD` doc additions describing `%b` document pre-existing HolyC
   behavior, not a ZealC change.
@@ -125,8 +146,10 @@ category, and the claim is borne out.
 
 ## ZC-RT-03 — `throw()`/`catch` runtime unchanged; logging format changed  [OS/RUNTIME]
 
-See ZC-DIFF-12 for the logging delta (`AdamLog` ':'-separated, 6 callers →
-`SysLog` 0xA9-separated, 7 callers). Exception *semantics* (state machine,
+See ZC-DIFF-12 for the logging delta (`AdamLog` ':'-separated → `SysLog`
+` <0xA9> `-separated; **both** formats carry `%c` + 6 `%p` over the same 8
+passed caller pointers, 2 unconsumed — audit-pass correction of an earlier
+"6 → 7 callers" claim). Exception *semantics* (state machine,
 `except_callers` ring of 8, `TestExcept`/`TakeExcept`, `no_log` flag) are
 unchanged; `KExcept` core logic is otherwise identical after renames. Language-level
 try/catch parsing is unchanged (`ParseStatement` 0-diff). The `Doc/` runtime

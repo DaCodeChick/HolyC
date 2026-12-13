@@ -100,11 +100,30 @@ ZealOS-only plumbing, all in the assembler path:
   incorrectly reports U128; (b) `MOVHLPS`/`MOVLHPS` 2nd operand is *defined* as
   `XMM128` to hack ModrM order (operands "should be XMM XMM"); (c) `MOVSD` name
   clash → the SSE variant is named **`MOVSD_SSE`** (ZealOS `OpCodes.DD`:280;
-  string-move `MOVSD 0xA5,32` remains at :1204, TOS :880). Whether (a)/(b) were
-  later fixed at HEAD is **Unresolved U3** (ChangeLog lags HEAD).
+  string-move `MOVSD 0xA5,32` remains at :1204, TOS :880).
+  **Audit-pass status (U3):** (b) and (c) **still stand at HEAD** —
+  `OPCODE MOVLHPS 0x0F 0x16,/R XMM XMM128; // 2nd arg kludge` and
+  `OPCODE MOVHLPS 0x0F 0x12,/R XMM XMM128; // 2nd arg kludge`
+  (`OpCodes.DD`:315–316; Verified by grep — the kludge was never fixed, only
+  annotated inline). (a) remains **Unresolved** (needs execution); U6's closure
+  (no semantic compiler commits after the ChangeLog horizon) makes a silent
+  post-2023 fix impossible, but a pre-03/22/23 fix without an entry cannot be
+  ruled out.
 - TODO noted at integration: "add U128 and XMM register allocation support, find
   way to ensure 16-byte aligned stack to use aligned SSE instructions"
   (ChangeLog.DD:187) — i.e., no XMM register allocator existed as of that entry.
+- **XMM8–15 encoding mechanism (audit pass, U10 partially resolved):** REX bits
+  are derived from register *numbers* with no hard 0–7 clamp —
+  `if (tmpa1->reg1 & 15 > 7) cur.REX |= 1;` (REX.R) on the reg-field path
+  (`Asm.ZC`:618–620) and rm/SIB paths (:651–654; REX.X `|= 2` for the SIB
+  index :672–675); `REX |= 8` (REX.B) for `ARGT_R64/RM64/M64` (:631);
+  `has_REX` forced for register ids ≥ 20 (:621–622 region); the XMM-class mask
+  `cmp.size_arg_mask[16] = 0xF8000000000000` (bits 51–55 = `ARGT_XMM`…
+  `ARGT_XMM0`) at `AsmInit.ZC`:77 is consumed at `Asm.ZC`:268. Acceptance is
+  therefore opcode-table-driven: any opcode defining an `XMM` operand accepts
+  XMM0–XMM15, except the documented 0x66/F2/F3 restriction above. The
+  per-opcode matrix and field-level REX correctness in the rm/memory paths
+  (`Asm.ZC`:640–680) remain unverified (execution or exhaustive trace).
 - Evidence: Source-derived (all sites read); limitation behavior Inferred from
   the guard condition.
 
@@ -146,7 +165,10 @@ ZealOS-only plumbing, all in the assembler path:
 - **ZealOS kernel enables SSE state at boot** (`src/Kernel/KStart64.ZC`:4–15):
   `MOV_RAX_CR4; BTS RAX, CR4f_OSFXSR; MOV_CR4_RAX` ("Set required bits for SSE
   instruction execution"), `MOV_EAX_CR0; BTR RAX, CR0f_EM; BTR RAX, CR0f_MP;
-  BTS RAX, CR0f_NE` (:13), `FNINIT` (:15). Provenance: ChangeLog.DD:565
+  BTS RAX, CR0f_NE` (:13), `FNINIT` (:15). The named bit defines are
+  ZealOS-only additions (`KernelA.HH`: CR0f_PE 0 … CR0f_PG 31 in the
+  "Processor" section; `CR4f_OSFXSR 9 //FXSAVE/FXRSTOR support enabled` :360;
+  `CR4F_OSFXSR (1 << CR4f_OSFXSR)` :364). Provenance: ChangeLog.DD:565
   (02/19/20, Zenith 1.0): "Enabled the execution of SSE instructions. No actual
   SSE implementation in assembler yet, however."
 - **TempleOS kernel does not** (`Kernel/KStart64.HC`:43–46): `MOV_EAX_CR4;
@@ -156,9 +178,21 @@ ZealOS-only plumbing, all in the assembler path:
   host-architecture-independent compiler behavior), *executing* them requires
   (a) a CPU with FXSAVE/XRSTOR (SSE) and, for `POPCNT`, SSE4.2-class support,
   and (b) an OS that has set `CR4.OSFXSR` etc. ZealOS's boot code does the
-  latter; TempleOS's does not. Whether the CPUID feature bits are checked
-  anywhere before executing SSE/POPCNT was not found (Inferred: no runtime
-  dispatch found in either tree).
+  latter; TempleOS's does not.
+- **No CPUID feature gating exists (audit pass, U4 resolved — Source-derived):**
+  a CPUID wrapper exists (`CPUId`, `KernelB.HH`:215; asm `_CPUID::`
+  `KUtils.ZC`:409–425), but its only kernel callers are `KMain.ZC`:6
+  (leaf 1 → `sys_cache_line_width` — geometry, not a gate) and
+  `MultiProc.ZC`:235–236 (X2APIC check only, `CPUID_1_ECX_X2APIC`
+  `KernelA.HH`:642). The `ST_CPUID_1_EDX/ECX_FLAGS` define lists
+  (`KDefine.ZC`:505, 540) are diagnostic name tables. `FXSAVE` executes
+  unconditionally at boot (`KStart64.ZC`:17) and on every context switch
+  (`Sched.ZC`:92); `IC_POPCNT` emission is unconditional in the compiler, and
+  **no in-tree code calls `PopCount`** (Verified: whole-`src` grep finds only
+  the declaration `KernelB.HH`:18 and the folder `OptPass012.ZC`). ⚠ Inferred:
+  ZealOS needs FXSAVE-capable hardware to boot (any x86-64-era CPU qualifies);
+  `PopCount` faults with #UD on the first call if the CPU lacks POPCNT — the
+  kernel itself never calls it, so boot does not require POPCNT hardware.
 - All `HC-ARC-*` architecture requirements (`../holyc/conformance/07-architecture.md`)
   otherwise carry over: the compiler targets x86-64 in both trees; `USE64`/`USE32`
   asm directives, `I32`/`U8*` pointer forms, etc. unchanged.

@@ -232,3 +232,43 @@ contradicted by the source.
 
 `git status --short` in `~/Documents/GitHub/TempleOS/` was verified empty before and
 after the audit. No files under `~/Documents/GitHub/TempleOS/` were modified.
+
+## 6. ZealC-audit-pass refinements (2026-12-12)
+
+The ZealC comparative audit (`../zealc/AUDIT.md`, U5 closure) traced HolyC
+`switch` compilation end to end and exposed a **wrong requirement and two wrong
+test expectations** in this corpus, now corrected:
+
+1. **HC-STM-05 corrected** (`conformance/04-statements.md`): `end:` is **not**
+   unconditionally mandatory. A switch with no `start:` sub-switch group is
+   terminated by `}` alone (`PrsStmt.HC`:748–752 — with `head` empty the `}`
+   branch consumes the closing brace and ends the switch). Counter-proof:
+   `Demo/NullCase.HC` ships without `end:`. `end:` is mandatory **only** to
+   close a `start:` group before the switch's `}` (:753–757 `"Missing 'end' at"`,
+   :761 `"Expecting ':' at"`). The research doc `05-statements.md` §5.7.1/§5.7.4
+   was already correctly scoped ("sub-switch") and needed no change.
+2. **HC-STM-05a added**: sub-switch group semantics — `start:`/`end:` grouping,
+   the group **epilogue** (statements between a group's `end:` and the next
+   `start:`/`}`), and the fall-through rule: a `break` inside a group's cases
+   targets the group break label emitted at the `end:` position (:747) and then
+   falls through the epilogue; bare-case/epilogue breaks target the switch-level
+   sentinel label emitted at `}`. Reference: `Demo/SubSwitch.HC` (prints `"Zero "`
+   for bare cases but `"One ] "` for grouped ones); `Doc/HolyC.DD` constraint
+   against goto/return/throw out of the `start:` front porch.
+3. **T8 fixed**: stray `} end:` removed (the reference file has none).
+   **T9 rewritten**: the error trigger is an *unclosed `start:` group*
+   (`switch (i) { start: case 1: break; }`), not a bare switch — the old T9
+   snippet `switch (i) { case 1: break; }` is legal HolyC. **T10 fixed**: stray
+   `end:` removed (the range error fires at :770–771 regardless).
+4. **T23 added**: switch with no matching case and no `default:` → execution
+   resumes immediately after the switch (well-defined; jump-table slots
+   pre-filled with the default label, `PrsStmt.HC`:773; label emitted after the
+   whole switch, :764–765; `ICSwitch` `CMP/JAE` + table jump, `BackC.HC`:649–667).
+5. **Citation fixes**: HC-STM-10 `:769–770` → `:764–765` (plus observable
+   semantics); HC-STM-11 `:721–724` → `:720–723`; HC-STM-05 unbounded-form
+   citation `:587–592`. `05-statements.md` §5.7.7 expanded with the full
+   no-default trace (`PrsSwitch` :578–789).
+6. Test-suite range is now **T1–T23** (README and `../zealc/05` updated).
+
+Evidence class of all of the above: Source-derived (parser/backend traced
+line-by-line; two shipping demo files as existence proofs); not executed.

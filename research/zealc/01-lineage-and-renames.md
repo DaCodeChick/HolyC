@@ -19,9 +19,32 @@ history (from 4.07, 06/02/16 at the file tail) through the present:
 **Common ancestor.** The TempleOS repo snapshot is *V5.03 Nightly* (repo commit
 `c26482bb`, content per `Doc/ChgLog.DD` horizon 03/21/17). ZenithOS development
 began after TempleOS 5.03 and before 02/19/20. The exact fork base revision is not
-determinable from the available trees (no ZenithOS repo) — **Unresolved U7**.
-Everything in this research is therefore a *two-generation* delta:
-TempleOS 5.03 → ZenithOS/CosmiC → ZealOS/ZealC.
+determinable from the available trees (no ZenithOS repo) — **U7, partially
+resolved** (see git provenance below). Everything in this research is therefore a
+*two-generation* delta: TempleOS 5.03 → ZenithOS/CosmiC → ZealOS/ZealC.
+
+**Git-level provenance (audit pass, Verified by `git log`/`git show`,
+read-only).** The ZealOS repository's git history contains the fork-era and
+rename-era commits at commit level:
+
+- `2743cf6a` (Thu Jul 1 19:53:42 2021 -0400) "Fork ZenithOS --> ZealOS." —
+  matches ChangeLog.DD:340 (07/01/21 19:04:09).
+- `827f4d16` (Sat Dec 11 04:58:01 2021 -0500) "Rename CosmiC to ZealC. Rename
+  `IC_HOLYC_TYPECAST` to `IC_POSTFIX_TYPECAST`. Add some compiler
+documentation." and `3a33e6ba` (Sat Dec 11 06:21:22 2021) "Rename CosmiC to
+ZealC. Rename all .CC files to .ZC extension." — match ChangeLog.DD:126–128.
+- History begins `f10de825` (2020-02-15) "First commit. Unzipped all files." —
+  the Zenith 1.0 era (release 02/19/20, ChangeLog.DD:575). Pre-1.0 Zenith
+  history is **not** in git, so the TempleOS→ZenithOS base remains unrecoverable
+  (U7 residual). The ZenithLog→SysLog rename (ChangeLog.DD:351) sits in the
+  same fork-era rename list.
+- TempleOS repo: 49 commits, oldest `f86e696` "LTCD_060719.ISO" (2006) — an
+  ISO-import history; HEAD `c26482b` (2020-02-24).
+- Only one commit touches `src/Compiler/` after the last ChangeLog entry
+  (03/22/23): `d0fbd492` (2023-11-12) "Fix git cp437 encoding errors" —
+  compiler-side, one line of `BackLib.ZC` (a `π` character constant in a
+  log2 helper). No semantic compiler change exists between the ChangeLog
+  horizon and HEAD (U6 resolved; `07-unresolved.md`).
 
 **Language naming history:** HolyC (TempleOS) → CosmiC (ZenithOS) → ZealC (ZealOS);
 file extensions `.HC` → `.CC` → `.ZC`; compiler names `Cmp`/`Compiler` unchanged in
@@ -77,10 +100,9 @@ semantic change:
 | TempleOS | ZealOS | Lines (TOS→Zeal) | Note |
 |---|---|---|---|
 | `Compiler/PrsExp.HC` | `src/Compiler/ParseExp.ZC` | 1178→1358 | expressions, sizeof/offset, typecasts |
-| `Compiler/PrsStmt.HC` | `src/Compiler/ParseStatement.ZC` | 1222→1409 | statements, switch, try/catch, `_intern`/`_extern` |
+| `Compiler/PrsStmt.HC` | `src/Compiler/ParseStatement.ZC` | 1222→1409 | statements, switch, try/catch, `_intern`/`_extern`, **and function definitions** (`PrsFunJoin`/`PrsFun` :62/:140 ↔ `ParseFunJoin`/`ParseFun` :70/:159 — there is no separate `PrsFun.HC`/`ParseFunction.ZC` file; an earlier draft of this table cited one in error, retracted in `AUDIT.md` A-1) |
 | `Compiler/PrsVar.HC` | `src/Compiler/ParseVar.ZC` | 721→820 | declarations, classes, arrays |
 | `Compiler/PrsLib.HC` | `src/Compiler/ParseLib.ZC` | — | library/include handling |
-| `Compiler/PrsFun.HC` | `src/Compiler/ParseFunction.ZC` | — | function definitions |
 | `Compiler/BackLib.HC` | `src/Compiler/BackLib.ZC` | — | IC helpers (`ICU16/24/32/64` identical, :35–56) |
 | `Compiler/BackA.HC`, `BackB.HC`, `BackC.HC` | `src/Compiler/BackA.ZC`, `BackB.ZC`, `BackC.ZC` | — | code emission; **no-short-circuit booleans unchanged** (`BackB.HC`:30–100 ↔ `BackB.ZC` same region) |
 | `Compiler/BackFA.HC`, `BackFB.HC` | `src/Compiler/BackFA.ZC`, `BackFB.ZC` | 607→761, 631→815 | back ends |
@@ -89,6 +111,8 @@ semantic change:
 | `Compiler/AsmLib.HC`, `AsmResolve.HC` | `src/Compiler/AsmLib.ZC`, `AsmResolve.ZC` | — | asm support libs |
 | `Compiler/LexLib.HC`, `OptLib.HC` | `src/Compiler/LexLib.ZC`, `OptLib.ZC` | — | |
 | `Compiler/CExts.HC` | `src/Compiler/CExterns.ZC` | — | |
+| `Compiler/OptPass5.HC`, `OptPass6.HC` | `src/Compiler/OptPass5.ZC`, `OptPass6.ZC` | — | added to the 0-diff set by the audit pass (previously never diffed) |
+| `Kernel/KLoad.HC` | `src/Kernel/KLoad.ZC` | — | **module loader**: 0 structural diff (audit pass); only the signature constant/check text differs via renamed macros (ZC-MOD-01) |
 | `Compiler/CompilerB.HH` | `src/Compiler/CompilerB.HH` | — | |
 | `Compiler/Templates.HC` | `src/Compiler/Templates.ZC` | 512→512 | byte-identical after whitespace strip |
 | `CMain.HC` `StreamExePrint` | `CMain.ZC` `StreamExePrint` | — | `#exe` compile-time printing path |
@@ -109,6 +133,16 @@ ZealOS line numbers this pass):
 - `_intern`/`_extern`/`_import` machinery unchanged (`ParseStatement.ZC`:273–278,
   1201–1207 ↔ `PrsStmt.HC`:246–252, 1055).
 - try/catch parsing unchanged (forces `CCF_NO_REG_OPT`; does not set `interrupt`).
+- The compiler control block `CCmpCtrl`↔`CCompCtrl` (`KernelA.HH`:2179 ↔ :2351)
+  is field-for-field identical modulo the known renames (`lock_cnt`→
+  `lock_count`, `CAbsCntsI64`→`CAbsCountsI64`, `CMemberLst`→`CMemberList`,
+  `error_cnt`/`warning_cnt`→`error_count`/`warning_count`, `CPrsStk`→
+  `CParseStack`, `pmt_line`→`prompt_line`); no field added, removed,
+  re-ordered, or re-typed (Verified by token-level struct diff; audit pass).
+- `switch` no-default semantics identical in both trees (PrsStmt 0-diff): the
+  unmatched-value target is the label emitted after the whole switch
+  (`ParseStatement.ZC` = `PrsStmt.HC`:764–765, jump-table pre-fill :773; see
+  `../holyc/conformance/04-statements.md` HC-STM-10 and `07` U5).
 
 ## 5. Verified identical tables (set/value comparisons)
 

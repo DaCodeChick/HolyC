@@ -118,10 +118,13 @@ with cases with really big, sparse ranges."
 - `lo` is clamped to 0 if `0 < lo <= 16` (verified in `PrsSwitch()` line ~767).
 
 ### 5.7.7 Default case
-**Source-derived** (`Compiler/PrsStmt.HC` lines ~715–740):
+**Source-derived** (`Compiler/PrsStmt.HC`, `PrsSwitch` :578–789; refined by the
+ZealC-audit pass, cross-ref `../zealc/07-unresolved.md` U5):
 - `default:` is optional. The keyword spelling is `default` (`Compiler/OpCodes.DD` `KEYWORD default 24`; the C macro is `KW_DFT`, but `dft` is **not** an accepted keyword spelling).
-- If no default case is found, the default label is emitted at the end.
-- Verified: `if (!dft_found) ICAdd(cc,IC_LABEL,lb_dft,0);`
+- If no default case is found, the default label `lb_dft` is emitted **after the whole switch body** — :764–765 `if (!dft_found) ICAdd(cc,IC_LABEL,lb_dft,0);`, executed after the parse loop consumed the closing `}` (:748–752).
+- The jump table is pre-filled with the default label for every value in `[lo,hi]` (:773 `MemSetI64(jmp_table,lb_dft,range);`); matched cases overwrite their slots, and a second case for an already-filled slot raises `"Duplicate case at "` (:777–784).
+- **Observable behavior when nothing matches:** `ICSwitch` (`BackC.HC`:602–758) emits, for the bounded form, `CMP value,hi; JAE lb_dft` (rel8 `0x73` or rel32 `0F 83`, :649–667) and a computed jump through the table — so an unmatched in-range value (empty slot) or an out-of-range value transfers control to `lb_dft`, i.e. execution resumes immediately after the `switch` statement. This is well-defined, not undefined: e.g. an unmatched `StrPrint` conversion character is silently discarded with no argument consumed (`Kernel/StrPrint.HC`:323 switch has no `default:`; literal path :870–871).
+- Multiple `default:` labels are tolerated (each emits `IC_LABEL lb_dft`, :725); a `default:` after cases inserts a fall-through guard jump (:720–723, HC-STM-11).
 
 ## 5.8 `goto`
 
