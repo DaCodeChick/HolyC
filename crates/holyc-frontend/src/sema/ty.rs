@@ -252,7 +252,13 @@ pub struct MemberInfo {
     /// Member type (includes the declarator's stars).
     pub ty: TypeId,
     /// Byte offset within the class (can be negative under `$$=`).
-    pub offset: i64,
+    ///
+    /// Crate-internal: a member offset is a concrete fact only when the
+    /// owning class's layout is published. Reading it straight off the
+    /// record would expose a provisional number of a deferred layout as
+    /// if it were resolved — consumers go through
+    /// [`ClassInfo::member_offset`], which propagates the layout state.
+    pub(crate) offset: i64,
     /// Total element count for array members (`None`: scalar,
     /// unspecified, or deferred).
     pub dim: Option<i64>,
@@ -326,6 +332,30 @@ impl ClassInfo {
             None
         }
     }
+
+    /// The published byte offset of a member — `Some` only when the
+    /// class's layout is published (the same gating as
+    /// [`ClassInfo::published_size`]). A deferred layout's provisional
+    /// offsets are never readable as concrete values.
+    #[must_use]
+    pub fn member_offset(&self, name: &str) -> Option<i64> {
+        if !self.is_publishable() {
+            return None;
+        }
+        self.member(name).map(|m| m.offset)
+    }
+
+    /// The published byte offset of the member at position `idx` in
+    /// declaration order — the index-addressed twin of
+    /// [`ClassInfo::member_offset`] with identical gating (layout
+    /// consumers walk members by index).
+    #[must_use]
+    pub fn member_offset_idx(&self, idx: usize) -> Option<i64> {
+        if !self.is_publishable() {
+            return None;
+        }
+        self.members.get(idx).map(|m| m.offset)
+    }
 }
 
 /// The interned type store: types and classes live here.
@@ -357,6 +387,21 @@ impl TypeStore {
         let id = DeferredId(self.deferred_dims);
         self.deferred_dims += 1;
         id
+    }
+
+    /// Publishes a resolved dimension on a deferred array type, in
+    /// place: the element count becomes concrete and the deferred
+    /// identity clears, so [`TypeStore::size_of`] and the size-state
+    /// queries start reporting the resolved size. The type identity is
+    /// unchanged (consumers holding the [`TypeId`] see the resolution).
+    pub(crate) fn set_array_dim(&mut self, id: TypeId, dim: i64) {
+        if let TypeDef::Array {
+            dim: d, deferred, ..
+        } = &mut self.types[id.0 as usize]
+        {
+            *d = Some(dim);
+            *deferred = None;
+        }
     }
 
     /// Interns a type definition, returning the existing id for duplicates.

@@ -138,6 +138,10 @@ pub struct FunParam<'a> {
 pub struct GlobalInfo<'a> {
     /// Variable name.
     pub name: Box<str>,
+    /// The declared symbol's identity — the exact binding a constant-
+    /// position identifier reference resolves to (a shadowing local
+    /// carries a different identity and never folds through this).
+    pub sym: SymId,
     /// Declared type (stars and one array dimension folded in).
     pub ty: TypeId,
     /// Binding form.

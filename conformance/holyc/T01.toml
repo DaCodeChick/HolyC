@@ -1,0 +1,11 @@
+# T1 — minimal executable test (M3 exec lane): full JIT pipeline, captured output.
+id = "T1"
+dialect = "holyC"
+kind = "exec"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/t01-power.hc"
+entry = "T1"
+expect_exit = 0
+expect_stdout = "r=512\n"

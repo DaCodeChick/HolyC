@@ -187,6 +187,26 @@ deltas stubbed but untested (M6).
 
 ### M3 — MIR + JIT (x86-64 and AArch64)  **[P — revised by `05` Area 7]**
 
+> **DONE 2026-12-14** (uncommitted, pending owner review). Landed:
+> MIR core + verify/render; three-way const-eval; full AST→MIR lowering
+> (truncate/extend word model, non-short-circuit logicals, sret/variadic
+> ABI materialization, `$$` patch points, top-level init F19);
+> Cranelift 0.138.1 lowering on **both targets** (frame pointers on,
+> per-function verifier with named failures); `cranelift-jit` session
+> with embedder host services (`Print`/`PutChars`/`pow`, output
+> captured); `holyc --jit [--entry fn]` CLI lane; `kind = "exec"`
+> conformance lane. **Gates:** T1/T2/T3/T4/T6 + T24 (top-level
+> execution, gap G1) pass on aarch64 **and** x86-64 (Rosetta); the full
+> workspace suite is green on both; HC-EXP-16a execution fixture
+> (T3). **Recorded deviations/gaps:** T5 (scalar sub-integer union
+> view) and T7 (range `case` syntax) deferred — frontend gaps, not
+> codegen; JIT builds without `is_pic` (cranelift-jit 0.138 asserts
+> PIC only on x86-64; the AOT lane at M5 keeps the `01` §13.8
+> invariant); flag builtins remain controlled failures (M7);
+> runtime arithmetic faults (e.g. integer division by zero) surface as
+> process-level hardware traps, not controlled diagnostics. Details in
+> `research/notes/m3-implementation.md`.
+
 **Scope:** MIR construction (typed CFG **with spans**, explicit conversions
 per `01` §5.5, no-short-circuit lowering with the HC-EXP-16a guard comment,
 switch primitive, goto/label edges, top-level init block, variadic hidden

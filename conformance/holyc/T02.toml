@@ -1,0 +1,11 @@
+# T2 — minimal executable test (M3 exec lane): full JIT pipeline, captured output.
+id = "T2"
+dialect = "holyC"
+kind = "exec"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/t02-shift.hc"
+entry = "T2"
+expect_exit = 0
+expect_stdout = "r=7\n"

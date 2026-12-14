@@ -1,0 +1,3101 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! AST + semantic-analysis → MIR lowering.
+//!
+//! # One semantic analyzer
+//!
+//! The lowering consumes the analysis's resolved tables — expression
+//! identities, value categories, conversions, call targets, member
+//! identities, deferred obligations — and **never** re-resolves names,
+//! re-derives types, or re-walks declarations (architecture §11: the
+//! frontend is the sole resolver). Every decision traces to a recorded
+//! semantic fact or a documented language rule.
+//!
+//! # Value model in lowering
+//!
+//! Evaluation is 64-bit: every expression evaluates to a word (integer,
+//! `f64`, or pointer). Narrow storage exists only in storage position:
+//! [`InstrKind::Load`] extends per the declared type's signedness and
+//! [`InstrKind::Store`] truncates to the declared width — the
+//! deterministic truncate-on-store / extend-on-load model
+//! (architecture §5.5). Every implicit conversion is an explicit
+//! [`InstrKind::Conv`]; nothing converts implicitly downstream.
+//!
+//! # Evaluation order (HC-EXP-16a)
+//!
+//! Operands evaluate **left to right, always both**. The language's
+//! `&&`, `||`, and `^^` are **non-short-circuit**: both operand
+//! evaluations are emitted unconditionally before the combination —
+//! there is no branch shortcut anywhere in this file.
+//!
+//! # ABI materialization (architecture §8.1, M0 decisions)
+//!
+//! - Class values ≤ 8 bytes pass and return as a scalar word (the
+//!   bit-pattern); > 8 bytes return via a hidden leading sret pointer
+//!   and pass as a pointer to the caller's copy. The wire shape is
+//!   materialized *in the IR*: codegen sees only scalars and pointers
+//!   (M0: `ArgumentPurpose::StructArgument` is never used — an
+//!   aarch64 finalize panic made that rule load-bearing).
+//! - Variadic calls (including the built-in `Print`/`PutChars` host
+//!   services) pass a hidden trailing `(argc, argv)` pair; `argv` is a
+//!   caller-frame word array holding **all** arguments in order
+//!   (recorded M3 convention; the corpus only observes the
+//!   zero-named-parameter shape where the conventions coincide).
+//! - Default arguments (including non-trailing positions and empty
+//!   slots) are materialized **by the caller** from the analysis's
+//!   recorded defaults; `lastclass` materializes the previous
+//!   argument's class name as a string (HC-TYP-16: "the prev fun arg's
+//!   class as a string").
+//!
+//! # Documented runtime rules (recorded decisions)
+//!
+//! - Integer power with a run-time exponent lowers to a wrapping
+//!   repeated-multiplication loop; a negative exponent yields the empty
+//!   product `1` (the analyzer refuses to fold negative exponents —
+//!   this is the run-time lane's permissive rule).
+//! - Float power lowers to a call to the host's C `pow` (recorded host
+//!   service; the driver supplies it to the JIT resolver, AOT links
+//!   libm).
+//! - String literals are NUL-terminated in the data section (C string
+//!   semantics for `%s`-shaped host services).
+//!
+//! # Deliberate non-support (diagnosed, never faked)
+//!
+//! `try`/`catch` (M4), `asm` (M7), switch `start:`/`end:` sub-switches
+//! and bare `case:` auto-numbering (M4), `lock` (M4), `interrupt`
+//! functions, and asm bodies each emit [`DiagId::FeatureNotImplemented`]
+//! — the build fails with a recorded identity; no construct is silently
+//! dropped or approximated.
+
+use std::collections::HashMap;
+
+use holyc_frontend::diag::{Arg, DiagId, Diagnostic, FileId, Position, Span};
+use holyc_frontend::parser::ast::{
+    self, AssignOp, BinOp, Block, Expr, ExprLit, Param, PostOp, Stmt, SwitchItem, UnOp,
+};
+use holyc_frontend::sema::{
+    Analysis, CallTarget as SemCallTarget, Const as SemConst, ExprSemId, Intrinsic, Linkage,
+    ResolvedIdent, SymId, TypeDef, TypeId,
+};
+
+use crate::build::{FnBuilder, register_function};
+use crate::const_eval::{self, Outcome};
+use crate::ir::{
+    BlockId, CallTarget, CmpKind, CmpOp, Const, ConvOp, ExternRef, FlagOp, FloatBinOp, FuncId,
+    Global, GlobalInit, InstrKind, IntBinOp, Module, Param as MirParam, PtrBinOp, StorageSlot,
+    Term, Value,
+};
+use crate::ty::{MirType, TyId, from_semantic};
+
+/// The documented variadic argument-vector bound (the language's
+/// `argv` dimension — `research/holyc/06-functions-scoping-linkage.md`).
+pub const VARIADIC_ARGV_DIM: i64 = 127;
+
+/// The synthetic top-level initialization function's name (the driver
+/// executes it after successful compilation; HolyC has no `main()`).
+pub const INIT_FUNC_NAME: &str = "__holyc_init";
+
+/// The host float-power service name (recorded host service; the
+/// driver supplies `pow` to the JIT resolver, AOT links libm).
+const HOST_POW: &str = "pow";
+
+/// The span of synthetic (non-source) artifacts: a nominal location —
+/// synthetic nodes carry no source position, and the span never anchors
+/// a user diagnostic.
+fn synthetic_span() -> Span {
+    Span::point(FileId(0), Position { line: 1, col: 1 })
+}
+
+/// The i64 word type identity (interned once per module context).
+fn ty_i64(ctx: &mut crate::ty::TypeCtx) -> crate::ty::TyId {
+    ctx.intern(MirType::Int {
+        bits: 64,
+        signed: true,
+    })
+}
+
+/// Copies of the semantic facts the lowering needs per expression
+/// (the analysis is borrowed mutably for queries; the copies keep the
+/// borrows simple and the lowering readable).
+#[derive(Clone)]
+struct Sem {
+    ty: TypeId,
+    konst: Option<SemConst>,
+    call: Option<holyc_frontend::sema::CallSem>,
+    member: Option<holyc_frontend::sema::MemberSem>,
+    ident: Option<ResolvedIdent>,
+}
+
+/// The lowering context: the analysis, the const-eval results, and the
+/// module under construction.
+pub struct Cx<'a, 'm> {
+    analysis: &'m mut Analysis<'a>,
+    results: &'m const_eval::Results,
+    module: Module,
+    sink: &'m mut dyn FnMut(Diagnostic),
+    /// Semantic type → MIR type cache.
+    mir_tys: HashMap<TypeId, TyId>,
+    /// String literal content → global index (dedup).
+    strings: HashMap<Vec<u8>, usize>,
+    /// Class name → string-literal global index (`lastclass` defaults).
+    class_strs: HashMap<Box<str>, usize>,
+    /// Global symbol → module global index.
+    global_sym: HashMap<SymId, usize>,
+    /// Function name → reserved identity (call-target resolution).
+    func_ids: HashMap<Box<str>, FuncId>,
+    /// Static-local name counter (unique mangled names).
+    static_ctr: usize,
+}
+
+impl<'a, 'm> Cx<'a, 'm> {
+    /// Emits a diagnostic.
+    fn diag(&mut self, id: DiagId, span: Span, args: Vec<Arg>) {
+        (self.sink)(Diagnostic::new(id, Some(span), args));
+    }
+
+    /// The semantic store.
+    fn store(&self) -> &holyc_frontend::sema::TypeStore {
+        self.analysis.type_store()
+    }
+
+    /// The semantic resolution of one expression (by the analysis's
+    /// identity table — the same address→identity convention the
+    /// semantic table itself uses).
+    fn sem(&mut self, e: &Expr) -> Option<Sem> {
+        let id: ExprSemId = self.analysis.expr_identity(e)?;
+        let s = self.analysis.expr_sem(id)?;
+        Some(Sem {
+            ty: s.ty,
+            konst: s.konst,
+            call: s.call.clone(),
+            member: s.member,
+            ident: s.ident,
+        })
+    }
+
+    /// The MIR type of a semantic type (cached; class-layout
+    /// registration happens inside [`from_semantic`]).
+    ///
+    /// A deferred/erroneous type substitutes the `i64` placeholder so
+    /// lowering continues over already-diagnosed input; the placeholder
+    /// never reaches a *successful* build (the diagnostic failed it).
+    fn mir_ty(&mut self, ty: TypeId) -> TyId {
+        if let Some(&m) = self.mir_tys.get(&ty) {
+            return m;
+        }
+        // Field-level borrows: the store comes from the analysis
+        // field; the mutation targets the module field.
+        let store = self.analysis.type_store();
+        let r = from_semantic(&mut self.module.types, store, ty);
+        let m = match r {
+            Ok(m) => m,
+            Err(_) => self.module.types.intern(MirType::Int {
+                bits: 64,
+                signed: true,
+            }),
+        };
+        self.mir_tys.insert(ty, m);
+        m
+    }
+
+    /// The MIR type of a semantic type, diagnosing a deferred/erroneous
+    /// type at `span` once per semantic type.
+    fn mir_ty_or_diag(&mut self, ty: TypeId, span: Span) -> TyId {
+        let store = self.analysis.type_store();
+        if from_semantic(&mut self.module.types, store, ty).is_err()
+            && !self.mir_tys.contains_key(&ty)
+        {
+            self.diag(
+                DiagId::UnresolvedConstant,
+                span,
+                vec![Arg::Text(format!("layout of {}", store.render(ty)))],
+            );
+        }
+        self.mir_ty(ty)
+    }
+
+    /// The pointer MIR type of a semantic pointee type.
+    fn mir_ptr(&mut self, pointee: TyId) -> TyId {
+        self.module.types.intern(MirType::Ptr(pointee))
+    }
+
+    /// The pointer MIR type of a MIR pointee type (storage addresses).
+    fn mir_ptr_mir(&mut self, pointee: crate::ty::TyId) -> crate::ty::TyId {
+        self.module.types.intern(MirType::Ptr(pointee))
+    }
+
+    /// The semantic element size (pointer-arithmetic scaling; unknown
+    /// shapes scale as one byte — the byte-pointer convention).
+    fn elem_size_semantic(&self, ty: TypeId) -> i64 {
+        self.store().size_of(ty).unwrap_or(1)
+    }
+
+    /// The semantic size of a type (published fact or `None`).
+    fn sem_size(&self, ty: TypeId) -> Option<i64> {
+        self.store().size_of(ty)
+    }
+
+    /// Whether a semantic type is a class/union above the scalar
+    /// threshold (hidden-pointer / sret wire shape).
+    fn is_big_class(&self, ty: TypeId) -> bool {
+        matches!(self.store().get(ty), TypeDef::Class(_))
+            && self.sem_size(ty).is_some_and(|s| s > 8)
+    }
+
+    /// Whether a semantic type is an array.
+    fn is_array(&self, ty: TypeId) -> bool {
+        matches!(self.store().get(ty), TypeDef::Array { .. })
+    }
+
+    /// Whether a semantic type is float.
+    fn is_float(&self, ty: TypeId) -> bool {
+        matches!(self.store().get(ty), TypeDef::Builtin(i)
+            if holyc_frontend::sema::BUILTIN_TYPES[*i as usize].signedness
+                == holyc_frontend::sema::Signedness::Float)
+    }
+
+    /// The pointee type of a pointer/funptr type (or the type itself
+    /// for non-pointers).
+    fn pointee(&self, ty: TypeId) -> TypeId {
+        match self.store().get(ty) {
+            TypeDef::Ptr(p) => *p,
+            _ => ty,
+        }
+    }
+
+    /// The signedness of a semantic type for evaluation (pointers and
+    /// unknowns follow the documented `RT_PTR == RT_I64` rule: signed).
+    fn is_signed(&self, ty: TypeId) -> bool {
+        match self.store().get(ty) {
+            TypeDef::Builtin(i) => {
+                holyc_frontend::sema::BUILTIN_TYPES[*i as usize].signedness
+                    == holyc_frontend::sema::Signedness::Signed
+            }
+            TypeDef::Ptr(_) | TypeDef::FunPtr { .. } => true,
+            _ => true,
+        }
+    }
+
+    /// The 64-bit word MIR type carrying a semantic type's values
+    /// (signedness-driven integer word, `f64`, or the pointer's own
+    /// type at use sites).
+    fn word_ty(&mut self, ty: TypeId) -> TyId {
+        if self.is_float(ty) {
+            self.module.types.intern(MirType::F64)
+        } else {
+            let signed = self.is_signed(ty);
+            self.module.types.intern(MirType::Int { bits: 64, signed })
+        }
+    }
+
+    /// The wire MIR type of a parameter/argument position: arrays
+    /// decay to element pointers; everything else maps directly.
+    fn wire_ty(&mut self, ty: TypeId, span: Span) -> TyId {
+        if self.is_array(ty) {
+            let elem = match self.store().get(ty) {
+                TypeDef::Array { elem, .. } => *elem,
+                _ => ty,
+            };
+            let e = self.mir_ty_or_diag(elem, span);
+            return self.mir_ptr(e);
+        }
+        self.mir_ty_or_diag(ty, span)
+    }
+
+    /// Interns a string literal's bytes as a data global (deduplicated;
+    /// NUL-terminated for C string semantics — recorded convention).
+    fn intern_string(&mut self, bytes: &[u8]) -> usize {
+        if let Some(&i) = self.strings.get(bytes) {
+            return i;
+        }
+        let mut buf = bytes.to_vec();
+        buf.push(0); // C string termination (recorded convention).
+        let name = format!(".Lstr{}", self.strings.len());
+        let u8t = self.module.types.intern(MirType::Int {
+            bits: 8,
+            signed: false,
+        });
+        let ty = self.mir_ptr(u8t);
+        let idx = self.module.globals.len();
+        self.module.globals.push(Global {
+            name: name.into(),
+            ty,
+            init: GlobalInit::Bytes(buf),
+            export: false,
+            span: synthetic_span(),
+        });
+        self.strings.insert(bytes.to_vec(), idx);
+        idx
+    }
+
+    /// The class-name string global for `lastclass` defaults (HC-TYP-16).
+    fn class_name_string(&mut self, name: &str) -> usize {
+        if let Some(&i) = self.class_strs.get(name) {
+            return i;
+        }
+        let idx = self.intern_string(name.as_bytes());
+        self.class_strs.insert(name.into(), idx);
+        idx
+    }
+
+    /// Evaluates one expression to a compile-time constant, consulting
+    /// the obligation results first and the engine second.
+    fn const_of(&mut self, e: &Expr) -> Option<Const> {
+        if let Some(o) = self.results.expr(e) {
+            return o.value();
+        }
+        match const_eval::eval(self.analysis, e) {
+            Outcome::Evaluated(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Reports an unresolvable constant position (the three-way
+    /// distinction: an unresolved or erroneous constant is diagnosed,
+    /// never fabricated as zero).
+    fn unresolved_constant(&mut self, span: Span) {
+        self.diag(
+            DiagId::UnresolvedConstant,
+            span,
+            vec![Arg::Text("constant expression".to_string())],
+        );
+    }
+}
+
+/// Lowers one analysis into a MIR module.
+///
+/// Diagnostics for lowering-rejected constructs are pushed through
+/// `sink` (the driver forwards them into the lexer's collector, keeping
+/// one emission-ordered diagnostic stream). The module is always
+/// returned; a failing build is decided by diagnostics, not by this
+/// function's return shape.
+pub fn lower(
+    analysis: &mut Analysis<'_>,
+    results: &const_eval::Results,
+    sink: &mut dyn FnMut(Diagnostic),
+) -> Module {
+    let mut cx = Cx {
+        analysis,
+        results,
+        module: Module::new(),
+        sink,
+        mir_tys: HashMap::new(),
+        strings: HashMap::new(),
+        class_strs: HashMap::new(),
+        global_sym: HashMap::new(),
+        func_ids: HashMap::new(),
+        static_ctr: 0,
+    };
+    lower_module(&mut cx);
+    cx.module
+}
+
+/// The module-level pass: function identities, globals, externs,
+/// bodies, and the synthetic init function.
+fn lower_module(cx: &mut Cx<'_, '_>) {
+    // 1. Reserve function identities for every body (calls reference
+    //    identities assigned before any body lowers).
+    for f in cx.analysis.functions() {
+        if f.has_body {
+            let id = FuncId(cx.module.functions.len() as u32);
+            cx.func_ids.insert(f.name.clone(), id);
+            cx.module.functions.push(MirFunction {
+                name: f.name.clone(),
+                span: f.span,
+                export: false,
+                params: Vec::new(),
+                ret: crate::ty::TyId(u32::MAX),
+                locals: Vec::new(),
+                vregs: Vec::new(),
+                blocks: Vec::new(),
+                entry: BlockId(0),
+            });
+        }
+    }
+
+    // 2. Global data section.
+    lower_globals(cx);
+
+    // 3. Extern table (the JIT resolver / AOT relocation input).
+    for e in cx.analysis.externs() {
+        cx.module.externs.push(ExternRef {
+            name: e.name.clone(),
+            written: e.name.clone(),
+            span: e.span,
+        });
+    }
+
+    // 4. Function bodies (identities collected before any body lowers —
+    //    call targets resolve against reserved identities).
+    let bodies: Vec<(usize, FuncId)> = cx
+        .analysis
+        .functions()
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.has_body)
+        .map(|(i, f)| (i, cx.func_ids[&*f.name]))
+        .collect();
+    for (i, id) in bodies {
+        let func = lower_function(cx, i, id);
+        cx.module.functions[id.index() as usize] = func;
+    }
+
+    // 5. The synthetic top-level init function (F19).
+    if !cx.analysis.init().stmts.is_empty() {
+        let func = lower_init(cx);
+        let id = register_function(
+            &mut cx.module.functions,
+            &mut cx.module.functions_by_name,
+            func,
+        );
+        cx.module.init = Some(id);
+    }
+
+    // Name tables (rebuilt after every insertion).
+    for (i, f) in cx.module.functions.iter().enumerate() {
+        cx.module
+            .functions_by_name
+            .insert(f.name.clone(), FuncId(i as u32));
+    }
+    for (i, g) in cx.module.globals.iter().enumerate() {
+        cx.module.globals_by_name.insert(g.name.clone(), i);
+    }
+}
+
+use crate::ir::MirFunction;
+
+/// A global declaration's facts, copied ahead of the module mutation
+/// (the analysis borrow and the module construction never overlap).
+struct GlobalFacts<'a> {
+    /// Declared type.
+    ty: TypeId,
+    /// Binding form.
+    linkage: Linkage,
+    /// Declared symbol identity.
+    sym: SymId,
+    /// Name.
+    name: Box<str>,
+    /// Initializer expression (if any).
+    init: Option<&'a ast::Expr>,
+    /// Analysis-folded initializer constant (if any).
+    init_const: Option<SemConst>,
+    /// Declaration span.
+    span: Span,
+}
+
+/// The globals pass: one data object per global declaration.
+fn lower_globals(cx: &mut Cx<'_, '_>) {
+    // Facts copied per declaration up front: the module mutation and
+    // the analysis borrow never overlap.
+    let gfacts: Vec<GlobalFacts<'_>> = cx
+        .analysis
+        .globals()
+        .iter()
+        .map(|g| GlobalFacts {
+            ty: g.ty,
+            linkage: g.linkage,
+            sym: g.sym,
+            name: g.name.clone(),
+            init: g.init,
+            init_const: g.init_const,
+            span: g.span,
+        })
+        .collect();
+    for (gi, gf) in gfacts.into_iter().enumerate() {
+        let GlobalFacts {
+            ty: gt,
+            linkage: glk,
+            sym: gsym,
+            name: gname,
+            init: ginit,
+            init_const: gconst,
+            span: gspan,
+        } = gf;
+        let ty = cx.mir_ty_or_diag(gt, gspan);
+        let export = !matches!(glk, Linkage::Static);
+        // Unique name: redefinitions (diagnosed upstream) must not
+        // collide in the data section; source names never start with
+        // '.' (the string-literal namespace).
+        let mut name = gname.to_string();
+        if cx.module.globals_by_name.contains_key(&*name) {
+            name = format!("{name}$g{gi}");
+        }
+        let init = global_init(cx, ginit, gconst, gspan);
+        cx.module.globals.push(Global {
+            name: name.into(),
+            ty,
+            init,
+            export,
+            span: gspan,
+        });
+        let idx = cx.module.globals.len() - 1;
+        cx.global_sym.insert(gsym, idx);
+    }
+}
+
+/// One global's initializer image.
+fn global_init(
+    cx: &mut Cx<'_, '_>,
+    init: Option<&Expr>,
+    init_const: Option<SemConst>,
+    span: Span,
+) -> GlobalInit {
+    // Folded at analysis time.
+    if let Some(c) = init_const {
+        return match c {
+            SemConst::Int(i) => GlobalInit::Int(i),
+            SemConst::Float(f) => GlobalInit::Float(f),
+        };
+    }
+    let Some(init) = init else {
+        return GlobalInit::Zero;
+    };
+    // String literal initializer.
+    if let Expr::Lit(ExprLit::Str(s)) = init {
+        return GlobalInit::Bytes(s.as_bytes().to_vec());
+    }
+    // Item-list initializer: scalar arrays (nested aggregates are not
+    // part of the M3 constant lane).
+    if let Expr::InitList { items, .. } = init {
+        let mut words = Vec::with_capacity(items.len());
+        for item in items {
+            match cx.const_of(item) {
+                Some(c @ (Const::Int(_) | Const::Float(_))) => words.push(c),
+                _ => {
+                    cx.unresolved_constant(span);
+                    return GlobalInit::Zero;
+                }
+            }
+        }
+        return GlobalInit::Words(words);
+    }
+    // The const-eval engine's obligation result (or a fresh
+    // evaluation).
+    match cx.const_of(init) {
+        Some(Const::Int(i)) => GlobalInit::Int(i),
+        Some(Const::Float(f)) => GlobalInit::Float(f),
+        None => {
+            // Non-constant global initializer: controlled diagnostic +
+            // zero initialization (recorded limitation — the reference
+            // runs initializers in its own execution lane; the constant
+            // was never fabricated as a value).
+            cx.unresolved_constant(span);
+            GlobalInit::Zero
+        }
+    }
+}
+
+/// The wire parameter form of a semantic type's *value* domain:
+/// pointers for array/big-class shapes, the mapped type otherwise.
+fn param_value_shape(cx: &Cx<'_, '_>, ty: TypeId) -> bool {
+    cx.is_array(ty) || cx.is_big_class(ty)
+}
+
+/// Per-function lowering state.
+struct FL<'m> {
+    /// The builder.
+    b: FnBuilder,
+    /// Parameter symbol → (wire parameter index, value shape is
+    /// pointer?).
+    param_slots: HashMap<SymId, (u32, bool)>,
+    /// Local symbol → local slot index.
+    local_slots: HashMap<SymId, u32>,
+    /// Static-local symbol → module global index.
+    static_globals: HashMap<SymId, usize>,
+    /// Break targets (loops and switches).
+    breaks: Vec<BlockId>,
+    /// Resolved labels → reserved blocks.
+    labels: HashMap<Box<str>, BlockId>,
+    /// Label blocks activated by their `label:` statement.
+    label_active: Vec<BlockId>,
+    /// Hidden variadic argv buffer local index (created on first use).
+    argv_local: Option<u32>,
+    /// The sret pointer parameter index (functions returning a > 8-byte
+    /// class).
+    sret_param: Option<u32>,
+    /// Declaration-statement alignment queue: the non-parameter local
+    /// symbols in declaration order. Each named `VarDecl` statement in
+    /// the body pops the next symbol (the analysis's local-declaration
+    /// table and the statement walk visit declarations in the same
+    /// order; unnamed declarations produce no symbol on either side).
+    decl_fifo: std::collections::VecDeque<SymId>,
+    _marker: std::marker::PhantomData<&'m ()>,
+}
+
+/// Lowers one function body into its MIR function.
+fn lower_function(cx: &mut Cx<'_, '_>, fun: usize, id: FuncId) -> MirFunction {
+    let (name, span, ret_sem, variadic, linkage, body, flags) = {
+        let f = &cx.analysis.functions()[fun];
+        (
+            f.name.clone(),
+            f.span,
+            f.ret,
+            f.variadic,
+            f.linkage,
+            f.body,
+            f.flags,
+        )
+    };
+    let body = body.expect("has_body implies a body");
+
+    // Unsupported function forms: diagnosed, never faked.
+    if flags.interrupt {
+        cx.diag(
+            DiagId::FeatureNotImplemented,
+            span,
+            vec![Arg::Text("interrupt functions".to_string())],
+        );
+    }
+    if flags.asm {
+        cx.diag(
+            DiagId::FeatureNotImplemented,
+            span,
+            vec![Arg::Text("asm function bodies".to_string())],
+        );
+    }
+
+    // Wire parameters: hidden sret (leading), declared parameters,
+    // hidden variadic vector (trailing).
+    let ret_big = cx.is_big_class(ret_sem);
+    let mut params: Vec<MirParam> = Vec::new();
+    let mut sret_param = None;
+    if ret_big {
+        let pointee = cx.mir_ty_or_diag(ret_sem, span);
+        let ptr = cx.mir_ptr(pointee);
+        sret_param = Some(params.len() as u32);
+        params.push(MirParam {
+            name: "$sret".into(),
+            ty: ptr,
+        });
+    }
+    let fparams = cx.analysis.functions()[fun].params.clone();
+    for p in fparams.iter() {
+        let ty = cx.wire_ty(p.ty, synthetic_span());
+        params.push(MirParam {
+            name: p.name.clone().unwrap_or_default(),
+            ty,
+        });
+    }
+    let param_count = params.len();
+    if variadic {
+        let i64t = ty_i64(&mut cx.module.types);
+        let i64ptr = cx.mir_ptr(i64t);
+        params.push(MirParam {
+            name: "argc".into(),
+            ty: i64t,
+        });
+        params.push(MirParam {
+            name: "argv".into(),
+            ty: i64ptr,
+        });
+    }
+
+    let export = !matches!(linkage, Linkage::Static);
+    let decl_fifo: std::collections::VecDeque<SymId> = cx
+        .analysis
+        .local_decls(fun)
+        .filter(|d| !d.is_param)
+        .map(|d| d.sym)
+        .collect();
+    let mut fl = FL {
+        b: FnBuilder::new(name.clone(), span, export, params),
+        param_slots: HashMap::new(),
+        local_slots: HashMap::new(),
+        static_globals: HashMap::new(),
+        breaks: Vec::new(),
+        labels: HashMap::new(),
+        label_active: Vec::new(),
+        argv_local: None,
+        sret_param,
+        decl_fifo,
+        _marker: std::marker::PhantomData,
+    };
+    // Return type: void for sret functions (the buffer is the result).
+    let ret_mir = if ret_big {
+        cx.module.types.intern(MirType::Void)
+    } else {
+        cx.mir_ty_or_diag(ret_sem, span)
+    };
+    fl.b.set_ret(ret_mir);
+
+    // Parameter symbols → wire positions. Named parameters occupy
+    // their declared positions in order (empty default slots carry no
+    // symbol and are unreachable from source); the surplus symbols are
+    // the synthesized variadic pair (`argc`, `argv`).
+    // Parameter symbols in declaration order (copied eagerly: the
+    // mutable lowering below never overlaps this analysis borrow).
+    let di: Vec<SymId> = cx
+        .analysis
+        .local_decls(fun)
+        .filter(|d| d.is_param)
+        .map(|d| d.sym)
+        .collect();
+    let mut di_cur = 0usize;
+    let mut wire_pos = if ret_big { 1 } else { 0 };
+    for p in fparams.iter() {
+        // Empty default slots have no symbol (unreachable from source).
+        if p.name.is_none() {
+            continue;
+        }
+        let Some(&sym) = di.get(di_cur) else { break };
+        di_cur += 1;
+        let shape = param_value_shape(cx, p.ty);
+        fl.param_slots.insert(sym, (wire_pos as u32, shape));
+        wire_pos += 1;
+    }
+    if variadic {
+        let argc_pos = (param_count - 2) as u32;
+        let argv_pos = (param_count - 1) as u32;
+        if let Some(&sym) = di.get(di_cur) {
+            di_cur += 1;
+            fl.param_slots.insert(sym, (argc_pos, false));
+        }
+        if let Some(&sym) = di.get(di_cur) {
+            fl.param_slots.insert(sym, (argv_pos, true));
+        }
+    }
+
+    // Non-parameter locals → local storage slots. Static locals get
+    // data-section globals (created at their declaration statement —
+    // the initializer lives in the AST there, not in the analysis's
+    // local-declaration table).
+    // Non-parameter locals → local storage slots (facts copied up
+    // front: the mutable lowering never overlaps the analysis borrow).
+    // Static locals get data-section globals (created at their
+    // declaration statement — the initializer lives in the AST there,
+    // not in the analysis's local-declaration table).
+    let lfacts: Vec<(SymId, Box<str>, TypeId, Span)> = cx
+        .analysis
+        .local_decls(fun)
+        .filter(|d| !d.is_param)
+        .filter_map(|d| match cx.analysis.symbol(d.sym) {
+            Some(holyc_frontend::sema::Symbol::Var(v)) if !v.static_ => {
+                Some((d.sym, d.name.clone(), v.ty, v.span))
+            }
+            _ => None,
+        })
+        .collect();
+    for (sym, lname, ty_sem, decl_span) in lfacts {
+        let ty = cx.mir_ty_or_diag(ty_sem, decl_span);
+        let idx = fl.b.func().locals.len() as u32;
+        fl.b.add_local(lname, ty, decl_span);
+        fl.local_slots.insert(sym, idx);
+    }
+
+    // Label blocks (pre-created so `goto` can target any label; an
+    // unactivated label block gets a deterministic epilogue).
+    for lname in collect_labels(body) {
+        let bid = fl.b.reserve_block();
+        fl.labels.insert(lname, bid);
+    }
+
+    // Body.
+    fl.lower_block(cx, body);
+
+    // Fall-off-the-end (HC-FUN-21: no diagnostic — the value of a
+    // value-returning function that falls off is undefined).
+    if !fl.b.is_sealed(fl.b.cur_block()) {
+        fl.b.terminate(Term::Return { val: None });
+    }
+    // Unactivated label blocks: deterministic epilogue return.
+    let reserved: Vec<BlockId> = fl.labels.values().copied().collect();
+    for bid in reserved {
+        if !fl.label_active.contains(&bid) {
+            fl.b.activate(bid);
+            fl.b.terminate(Term::Return { val: None });
+        }
+    }
+
+    let mut func = fl.b.finish();
+    func.name = name;
+    let _ = id;
+    func
+}
+
+/// Collects the function body's label names (declaration order,
+/// deduplicated; depth is bounded by the parser's structural-depth
+/// limit).
+fn collect_labels(body: &Block) -> Vec<Box<str>> {
+    fn walk_stmt(s: &Stmt, out: &mut Vec<Box<str>>) {
+        match s {
+            Stmt::Label { label, .. } => {
+                if !out.iter().any(|n| n == &label.name) {
+                    out.push(label.name.clone());
+                }
+            }
+            Stmt::Block(b) => walk_block(b, out),
+            Stmt::If { then, els, .. } => {
+                walk_stmt(then, out);
+                if let Some(e) = els {
+                    walk_stmt(e, out);
+                }
+            }
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Lock { body, .. } => {
+                walk_stmt(body, out);
+            }
+            Stmt::For {
+                init, body, update, ..
+            } => {
+                if let Some(i) = init {
+                    walk_stmt(i, out);
+                }
+                if let Some(u) = update {
+                    walk_stmt(u, out);
+                }
+                walk_stmt(body, out);
+            }
+            Stmt::Try { body, catch, .. } => {
+                walk_stmt(body, out);
+                walk_stmt(catch, out);
+            }
+            Stmt::Switch(sw) => {
+                for item in &sw.items {
+                    let stmts = match item {
+                        SwitchItem::Code { stmts, .. }
+                        | SwitchItem::Case { stmts, .. }
+                        | SwitchItem::NullCase { stmts, .. }
+                        | SwitchItem::Default { stmts, .. }
+                        | SwitchItem::Start { stmts, .. } => stmts,
+                        SwitchItem::End { .. } => continue,
+                    };
+                    for s in stmts {
+                        walk_stmt(s, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn walk_block(b: &Block, out: &mut Vec<Box<str>>) {
+        for s in &b.stmts {
+            walk_stmt(s, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk_block(body, &mut out);
+    out
+}
+
+/// Lowers the synthetic top-level init function (F19).
+fn lower_init(cx: &mut Cx<'_, '_>) -> MirFunction {
+    let stmts = cx.analysis.init().stmts.clone();
+    let mut b = FnBuilder::new(INIT_FUNC_NAME.into(), synthetic_span(), true, Vec::new());
+    b.set_ret(cx.module.types.intern(MirType::Void));
+    let mut fl = FL {
+        b,
+        param_slots: HashMap::new(),
+        local_slots: HashMap::new(),
+        static_globals: HashMap::new(),
+        breaks: Vec::new(),
+        labels: HashMap::new(),
+        label_active: Vec::new(),
+        argv_local: None,
+        sret_param: None,
+        decl_fifo: std::collections::VecDeque::new(),
+        _marker: std::marker::PhantomData,
+    };
+    // Top-level local declarations: the global scope's declarations are
+    // globals (already in the data section); declarations inside
+    // top-level control-flow statements (a `for`-init declaration, a
+    // nested block) are the init function's locals. Facts are copied
+    // up front, in analysis order — the same order the statement walk
+    // consumes them.
+    let lfacts: Vec<(SymId, Box<str>, TypeId, Span)> = cx
+        .analysis
+        .init_local_decls()
+        .filter_map(|d| match cx.analysis.symbol(d.sym) {
+            Some(holyc_frontend::sema::Symbol::Var(v)) if !v.static_ => {
+                Some((d.sym, d.name.clone(), v.ty, v.span))
+            }
+            _ => None,
+        })
+        .collect();
+    for (sym, lname, ty_sem, decl_span) in lfacts {
+        let ty = cx.mir_ty_or_diag(ty_sem, decl_span);
+        let idx = fl.b.func().locals.len() as u32;
+        fl.b.add_local(lname, ty, decl_span);
+        fl.local_slots.insert(sym, idx);
+    }
+    let decl_fifo: std::collections::VecDeque<SymId> = cx
+        .analysis
+        .init_local_decls()
+        // Every declaration pops the FIFO (including static locals,
+        // which `declare` routes to the data-section lane).
+        .map(|d| d.sym)
+        .collect();
+    fl.decl_fifo = decl_fifo;
+    for s in stmts {
+        if !fl.b.is_sealed(fl.b.cur_block()) {
+            fl.lower_stmt(cx, s);
+        }
+    }
+    if !fl.b.is_sealed(fl.b.cur_block()) {
+        fl.b.terminate(Term::Return { val: None });
+    }
+    fl.b.finish()
+}
+// ---------------------------------------------------------------------------
+// Statement lowering
+// ---------------------------------------------------------------------------
+
+impl<'m> FL<'m> {
+    /// Closes the current block to `target` if it is still open.
+    fn close_to(&mut self, target: BlockId) {
+        if !self.b.is_sealed(self.b.cur_block()) {
+            self.b.terminate(Term::Jump(target));
+        }
+    }
+
+    /// Lowers a statement block.
+    fn lower_block(&mut self, cx: &mut Cx<'_, '_>, b: &Block) {
+        for s in &b.stmts {
+            if self.b.is_sealed(self.b.cur_block()) {
+                // Dead code after an unconditional transfer: storage
+                // declarations still take effect (the deterministic
+                // storage model), executable statements do not run.
+                if let Stmt::VarDecl(p) = s {
+                    self.declare(cx, p);
+                }
+                continue;
+            }
+            self.lower_stmt(cx, s);
+        }
+    }
+
+    /// Lowers one statement.
+    fn lower_stmt(&mut self, cx: &mut Cx<'_, '_>, s: &Stmt) {
+        match s {
+            Stmt::Block(b) => self.lower_block(cx, b),
+            Stmt::VarDecl(p) => self.declare(cx, p),
+            Stmt::Expr { expr, .. } => {
+                self.eval(cx, expr);
+            }
+            Stmt::If {
+                cond, then, els, ..
+            } => {
+                let exit = self.b.new_block();
+                let then_b = self.b.new_block();
+                let cv = self.eval_truthy(cx, cond);
+                match els {
+                    Some(els) => {
+                        let else_b = self.b.new_block();
+                        self.b.terminate(Term::Branch {
+                            cond: cv,
+                            then: then_b,
+                            els: else_b,
+                        });
+                        self.b.activate(then_b);
+                        self.lower_stmt(cx, then);
+                        self.close_to(exit);
+                        self.b.activate(else_b);
+                        self.lower_stmt(cx, els);
+                        self.close_to(exit);
+                    }
+                    None => {
+                        self.b.terminate(Term::Branch {
+                            cond: cv,
+                            then: then_b,
+                            els: exit,
+                        });
+                        self.b.activate(then_b);
+                        self.lower_stmt(cx, then);
+                        self.close_to(exit);
+                    }
+                }
+                self.b.activate(exit);
+            }
+            Stmt::While { cond, body, .. } => {
+                let header = self.b.new_block();
+                let body_b = self.b.new_block();
+                let exit = self.b.new_block();
+                self.close_to(header);
+                self.b.activate(header);
+                let cv = self.eval_truthy(cx, cond);
+                self.b.terminate(Term::Branch {
+                    cond: cv,
+                    then: body_b,
+                    els: exit,
+                });
+                self.b.activate(body_b);
+                self.breaks.push(exit);
+                self.lower_stmt(cx, body);
+                self.breaks.pop();
+                if !self.b.is_sealed(self.b.cur_block()) {
+                    self.b.terminate(Term::Jump(header));
+                }
+                self.b.activate(exit);
+            }
+            Stmt::DoWhile { body, cond, .. } => {
+                let body_b = self.b.new_block();
+                let cond_b = self.b.new_block();
+                let exit = self.b.new_block();
+                self.close_to(body_b);
+                self.b.activate(body_b);
+                self.breaks.push(exit);
+                self.lower_stmt(cx, body);
+                self.breaks.pop();
+                if !self.b.is_sealed(self.b.cur_block()) {
+                    self.b.terminate(Term::Jump(cond_b));
+                }
+                self.b.activate(cond_b);
+                let cv = self.eval_truthy(cx, cond);
+                self.b.terminate(Term::Branch {
+                    cond: cv,
+                    then: body_b,
+                    els: exit,
+                });
+                self.b.activate(exit);
+            }
+            Stmt::For {
+                init,
+                cond,
+                update,
+                body,
+                ..
+            } => {
+                if let Some(i) = init {
+                    self.lower_stmt(cx, i);
+                }
+                if self.b.is_sealed(self.b.cur_block()) {
+                    return;
+                }
+                let body_b = self.b.new_block();
+                let exit = self.b.new_block();
+                match cond {
+                    // `for (init; cond; update)`: the header re-tests
+                    // the condition after every update.
+                    Some(c) => {
+                        let header = self.b.new_block();
+                        self.close_to(header);
+                        self.b.activate(header);
+                        let cv = self.eval_truthy(cx, c);
+                        self.b.terminate(Term::Branch {
+                            cond: cv,
+                            then: body_b,
+                            els: exit,
+                        });
+                        self.b.activate(body_b);
+                        self.breaks.push(exit);
+                        self.lower_stmt(cx, body);
+                        self.breaks.pop();
+                        if !self.b.is_sealed(self.b.cur_block()) {
+                            if let Some(u) = update {
+                                self.lower_stmt(cx, u);
+                            }
+                            if !self.b.is_sealed(self.b.cur_block()) {
+                                self.b.terminate(Term::Jump(header));
+                            }
+                        }
+                    }
+                    // `for (;;)`: unconditional body loop.
+                    None => {
+                        self.close_to(body_b);
+                        self.b.activate(body_b);
+                        self.breaks.push(exit);
+                        self.lower_stmt(cx, body);
+                        self.breaks.pop();
+                        if !self.b.is_sealed(self.b.cur_block()) {
+                            if let Some(u) = update {
+                                self.lower_stmt(cx, u);
+                            }
+                            if !self.b.is_sealed(self.b.cur_block()) {
+                                self.b.terminate(Term::Jump(body_b));
+                            }
+                        }
+                    }
+                }
+                self.b.activate(exit);
+            }
+            Stmt::Switch(sw) => self.lower_switch(cx, sw),
+            Stmt::Break { .. } => {
+                if let Some(t) = self.breaks.last().copied() {
+                    self.b.terminate(Term::Jump(t));
+                }
+                // No target: sema diagnosed `BreakNotAllowed`.
+            }
+            Stmt::Goto { label, .. } => {
+                if let Some(t) = self.labels.get(&label.name).copied() {
+                    self.b.terminate(Term::Jump(t));
+                }
+                // No target: sema diagnosed `UndefinedLabel`.
+            }
+            Stmt::Label { label, .. } => {
+                if self.b.is_sealed(self.b.cur_block()) {
+                    return;
+                }
+                if let Some(&t) = self.labels.get(&label.name) {
+                    self.b.terminate(Term::Jump(t));
+                    self.b.activate(t);
+                    if !self.label_active.contains(&t) {
+                        self.label_active.push(t);
+                    }
+                }
+            }
+            Stmt::Return { value, .. } => {
+                let term = match (value, self.sret_param) {
+                    (Some(v), Some(_)) => {
+                        // sret function: copy into the caller's buffer.
+                        self.lower_return_sret(cx, v);
+                        Term::Return { val: None }
+                    }
+                    (Some(v), None) => {
+                        let val = self.eval(cx, v);
+                        Term::Return { val: Some(val) }
+                    }
+                    (None, _) => Term::Return { val: None },
+                };
+                self.b.terminate(term);
+            }
+            Stmt::Lock { span, .. } => {
+                // `lock` is capability-gated (M4, HC-STM-16).
+                cx.diag(
+                    DiagId::FeatureNotImplemented,
+                    *span,
+                    vec![Arg::Text("lock".to_string())],
+                );
+            }
+            Stmt::Try { span, .. } => {
+                // Library-level exceptions land with M4.
+                cx.diag(
+                    DiagId::FeatureNotImplemented,
+                    *span,
+                    vec![Arg::Text("try/catch".to_string())],
+                );
+            }
+            Stmt::Asm(a) => {
+                // Inline asm lands with M7.
+                cx.diag(
+                    DiagId::FeatureNotImplemented,
+                    a.span,
+                    vec![Arg::Text("asm".to_string())],
+                );
+            }
+            Stmt::NoWarn { .. } => {}
+            // Unit-level forms never appear in a body.
+            Stmt::FunDecl(_) | Stmt::ClassDecl(_) | Stmt::Extern(_) => {}
+        }
+    }
+
+    /// A `switch`: case intervals, positional fall-through chaining,
+    /// `break` to the exit, and the documented no-match semantics
+    /// (resume after the switch when nothing matches and there is no
+    /// `default`).
+    fn lower_switch(&mut self, cx: &mut Cx<'_, '_>, sw: &ast::Switch) {
+        let val = self.eval(cx, &sw.value);
+        let exit = self.b.new_block();
+
+        // Classify items and evaluate labels up front (the constant
+        // lane: analysis-folded labels, obligation results, or the
+        // engine).
+        enum Lab {
+            /// Unlabeled code (or a degraded label): no match target.
+            Code,
+            /// A case interval (inclusive).
+            Case(i64, i64),
+            /// The `default:` target.
+            Default,
+        }
+        let mut labs = Vec::new();
+        for item in &sw.items {
+            match item {
+                SwitchItem::Code { .. } => labs.push(Lab::Code),
+                SwitchItem::Case { lo, hi, span, .. } => {
+                    let a = self.case_label(cx, lo, *span);
+                    let b = match hi {
+                        Some(h) => self.case_label(cx, h, *span),
+                        None => a,
+                    };
+                    match (a, b) {
+                        (Some(a), Some(b)) => {
+                            // Reversed bounds normalize (HC-STM-07).
+                            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                            labs.push(Lab::Case(lo, hi));
+                        }
+                        // An unresolvable label degrades the item to
+                        // unlabeled code (diagnosed) — never a
+                        // fabricated label.
+                        _ => labs.push(Lab::Code),
+                    }
+                }
+                SwitchItem::NullCase { .. } => {
+                    // Bare `case:` auto-numbering is M4 switch
+                    // completeness work.
+                    cx.diag(
+                        DiagId::FeatureNotImplemented,
+                        sw.span,
+                        vec![Arg::Text("bare case labels".to_string())],
+                    );
+                    labs.push(Lab::Code);
+                }
+                SwitchItem::Default { .. } => labs.push(Lab::Default),
+                SwitchItem::Start { .. } => {
+                    // `start:`/`end:` sub-switches are M4.
+                    cx.diag(
+                        DiagId::FeatureNotImplemented,
+                        sw.span,
+                        vec![Arg::Text("switch start:/end:".to_string())],
+                    );
+                    labs.push(Lab::Code);
+                }
+                SwitchItem::End { .. } => labs.push(Lab::Code),
+            }
+        }
+
+        // One block per item (the fall-through chain).
+        let mut blocks = Vec::with_capacity(labs.len());
+        let mut cases = Vec::new();
+        let mut default = None;
+        for lab in &labs {
+            let bid = self.b.reserve_block();
+            blocks.push(bid);
+            match lab {
+                Lab::Case(lo, hi) => cases.push((*lo, *hi, bid)),
+                Lab::Default => default = Some(bid),
+                Lab::Code => {}
+            }
+        }
+        self.b.terminate(Term::Switch {
+            val,
+            cases,
+            default,
+        });
+
+        // Lower each item's statements; fall through to the next block
+        // (or the exit after the last).
+        self.breaks.push(exit);
+        for (i, item) in sw.items.iter().enumerate() {
+            let bid = blocks[i];
+            self.b.activate(bid);
+            let stmts: &[Stmt] = match item {
+                SwitchItem::Code { stmts, .. }
+                | SwitchItem::Case { stmts, .. }
+                | SwitchItem::NullCase { stmts, .. }
+                | SwitchItem::Default { stmts, .. }
+                | SwitchItem::Start { stmts, .. } => stmts,
+                SwitchItem::End { .. } => &[],
+            };
+            let body = ast::Block {
+                stmts: stmts.to_vec(),
+                span: sw.span,
+            };
+            self.lower_block(cx, &body);
+            if !self.b.is_sealed(self.b.cur_block()) {
+                let next = blocks.get(i + 1).copied().unwrap_or(exit);
+                self.b.terminate(Term::Jump(next));
+            }
+        }
+        self.breaks.pop();
+        self.b.activate(exit);
+    }
+
+    /// One case-label constant (folded / obligation / engine; diagnosed
+    /// when unresolvable).
+    fn case_label(&mut self, cx: &mut Cx<'_, '_>, e: &Expr, span: Span) -> Option<i64> {
+        match cx.const_of(e) {
+            Some(Const::Int(i)) => Some(i),
+            Some(Const::Float(f)) => Some(f as i64),
+            None => {
+                cx.unresolved_constant(span);
+                None
+            }
+        }
+    }
+
+    /// A variable declaration statement: the storage was pre-allocated
+    /// by the function prologue scan (non-static locals); static locals
+    /// get their data-section global here (the initializer expression
+    /// lives in the declaration AST).
+    fn declare(&mut self, cx: &mut Cx<'_, '_>, p: &Param) {
+        // Unnamed declarations produce no symbol (the analysis skipped
+        // them too); storage, if any, was pre-allocated positionally.
+        if p.name.is_none() {
+            return;
+        }
+        let Some(sym) = self.decl_fifo.pop_front() else {
+            // Misalignment is an internal invariant violation; sema and
+            // the walk visit the same declarations in the same order.
+            debug_assert!(false, "declaration/symbol misalignment");
+            return;
+        };
+        let is_static = matches!(
+            cx.analysis.symbol(sym),
+            Some(holyc_frontend::sema::Symbol::Var(v)) if v.static_
+        );
+        if !is_static {
+            // Initializer: store into the pre-allocated slot.
+            let slot = self.local_slots.get(&sym).copied();
+            let (Some(idx), Some(init)) = (slot, &p.init) else {
+                return;
+            };
+            let ty_sem = match cx.analysis.symbol(sym) {
+                Some(holyc_frontend::sema::Symbol::Var(v)) => v.ty,
+                _ => return,
+            };
+            if cx.is_big_class(ty_sem) {
+                // Big-class local with an initializer: the value form
+                // is the source address (a big-class call's value IS
+                // its caller-side sret buffer), so the initialization
+                // is a byte copy into the pre-allocated slot.
+                let addr = self.local_addr(cx, idx);
+                let src = self.eval(cx, init);
+                let size = cx.sem_size(ty_sem).unwrap_or(0);
+                self.b.emit(
+                    synthetic_span(),
+                    InstrKind::MemCpy {
+                        dst: addr,
+                        src,
+                        size,
+                    },
+                );
+                return;
+            }
+            let ty = cx.mir_ty(ty_sem);
+            let addr = self.local_addr(cx, idx);
+            let v = self.eval(cx, init);
+            self.b.emit(
+                synthetic_span(),
+                InstrKind::Store {
+                    ptr: addr,
+                    val: v,
+                    ty,
+                },
+            );
+            return;
+        }
+        // Static local: create the data-section global (unique name).
+        if self.static_globals.contains_key(&sym) {
+            return; // re-declaration in a sibling block: same storage
+        }
+        let (ty_sem, span) = match cx.analysis.symbol(sym) {
+            Some(holyc_frontend::sema::Symbol::Var(v)) => (v.ty, v.span),
+            _ => return,
+        };
+        let ty = cx.mir_ty_or_diag(ty_sem, span);
+        let init = match &p.init {
+            Some(e) => match cx.const_of(e) {
+                Some(Const::Int(i)) => GlobalInit::Int(i),
+                Some(Const::Float(f)) => GlobalInit::Float(f),
+                None => {
+                    cx.unresolved_constant(span);
+                    GlobalInit::Zero
+                }
+            },
+            None => GlobalInit::Zero,
+        };
+        let gname = format!(
+            "{}$s{}",
+            p.name.as_ref().map(|n| &*n.name).unwrap_or(""),
+            cx.static_ctr
+        );
+        cx.static_ctr += 1;
+        let idx = cx.module.globals.len();
+        cx.module.globals.push(Global {
+            name: gname.into(),
+            ty,
+            init,
+            export: false,
+            span,
+        });
+        self.static_globals.insert(sym, idx);
+    }
+
+    /// The address value of a local slot (the lvalue foundation for
+    /// initialization, assignment, member access, and indexing).
+    fn local_addr(&mut self, cx: &mut Cx<'_, '_>, idx: u32) -> Value {
+        let ty = self.b.func().locals[idx as usize].ty;
+        let ptr = cx.mir_ptr_mir(ty);
+        self.b.emit1(
+            synthetic_span(),
+            ptr,
+            InstrKind::StorageAddr {
+                slot: StorageSlot::Local(idx),
+            },
+        )
+    }
+
+    /// sret return: copy the value into the caller's buffer (the sret
+    /// parameter is wire position 0; its slot holds the pointer).
+    fn lower_return_sret(&mut self, cx: &mut Cx<'_, '_>, v: &Expr) {
+        // Big-class values evaluate to their address (call result: the
+        // sret buffer; member/index/local: the storage address).
+        let src = self.eval(cx, v);
+        let dst = self.sret_addr();
+        let size = self.sret_size(cx);
+        self.b
+            .emit(synthetic_span(), InstrKind::MemCpy { dst, src, size });
+    }
+
+    /// The sret buffer address (parameter 0's pointer *value*: the
+    /// wire parameter spills into its storage slot, so the value is
+    /// the load from the slot — the slot's own address is not the
+    /// buffer).
+    fn sret_addr(&mut self) -> Value {
+        let pos = self.sret_param.expect("sret function");
+        let ty = self.b.func().params[pos as usize].ty;
+        let slot = StorageSlot::Param(pos);
+        let addr = self
+            .b
+            .emit1(synthetic_span(), ty, InstrKind::StorageAddr { slot });
+        self.b
+            .emit1(synthetic_span(), ty, InstrKind::Load { ptr: addr, ty })
+    }
+
+    /// The sret copy size (bytes).
+    fn sret_size(&mut self, cx: &Cx<'_, '_>) -> i64 {
+        // The sret pointee size is the return type's published size.
+        // The function's MIR return is void for sret functions; the
+        // size is carried by the sret parameter's pointee type.
+        let pos = self.sret_param.expect("sret function");
+        let ty = self.b.func().params[pos as usize].ty;
+        match cx.module.types.get(ty) {
+            MirType::Ptr(p) => cx.module.types.size_of(*p).unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    /// Evaluates a condition to the `0`/`1` truth-value word (HolyC:
+    /// zero/0.0 is false).
+    fn eval_truthy(&mut self, cx: &mut Cx<'_, '_>, e: &Expr) -> Value {
+        let v = self.eval(cx, e);
+        let s = cx.sem(e);
+        let float = s.as_ref().is_some_and(|s| cx.is_float(s.ty));
+        let zero = if float {
+            Value::Const(Const::Float(0.0))
+        } else {
+            Value::Const(Const::Int(0))
+        };
+        let kind = if float {
+            CmpKind::Float
+        } else {
+            CmpKind::Int { signed: true }
+        };
+        self.b.emit1(
+            synthetic_span(),
+            cx.module.types.intern(MirType::Int {
+                bits: 64,
+                signed: false,
+            }),
+            InstrKind::Cmp {
+                op: CmpOp::Ne,
+                kind,
+                lhs: v,
+                rhs: zero,
+            },
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expression lowering
+// ---------------------------------------------------------------------------
+
+/// The source span of an expression, when it carries one (literals do
+/// not: the parser records spans on the shaped nodes only).
+fn span_of(e: &Expr) -> Option<Span> {
+    match e {
+        Expr::Lit(_) => None,
+        Expr::Ident(i) => Some(i.span),
+        Expr::Dollar { span } => Some(*span),
+        Expr::Defined { span, .. } => Some(*span),
+        Expr::SizeOf { span, .. } => Some(*span),
+        Expr::Offset { span, .. } => Some(*span),
+        Expr::Unary { span, .. } => Some(*span),
+        Expr::Binary { span, .. } => Some(*span),
+        Expr::Assign { span, .. } => Some(*span),
+        Expr::Call { span, .. } => Some(*span),
+        Expr::ImplicitCall { span, .. } => Some(*span),
+        Expr::InitList { span, .. } => Some(*span),
+        Expr::Index { span, .. } => Some(*span),
+        Expr::Member { span, .. } => Some(*span),
+        Expr::PostIncDec { span, .. } => Some(*span),
+        Expr::Cast { span, .. } => Some(*span),
+    }
+}
+
+impl<'m> FL<'m> {
+    // -- values ------------------------------------------------------------
+
+    /// Evaluates one expression to its word value (integer, `f64`, or
+    /// pointer). Big-class values (> 8 bytes) evaluate to the address
+    /// of their storage (the documented pointer form); small classes
+    /// ride their word bits.
+    ///
+    /// Evaluation order is left-to-right; **both** operands of every
+    /// binary operator (including `&&`/`||`/`^^` — HC-EXP-16a) are
+    /// evaluated unconditionally, in source order, before combination.
+    fn eval(&mut self, cx: &mut Cx<'_, '_>, e: &Expr) -> Value {
+        let Some(s) = cx.sem(e) else {
+            // Every parser-produced expression is analyzed; a miss is
+            // an internal invariant violation, not a language state.
+            debug_assert!(false, "expression without semantic resolution");
+            return Value::Const(Const::Int(0));
+        };
+        match e {
+            Expr::Lit(lit) => match lit {
+                ExprLit::Int(n) => Value::Const(Const::Int(*n)),
+                ExprLit::Char(n) => Value::Const(Const::Int(*n)),
+                ExprLit::Float(f) => Value::Const(Const::Float(*f)),
+                ExprLit::Str(b) => {
+                    let g = cx.intern_string(b.as_bytes());
+                    self.global_addr(cx, g)
+                }
+            },
+            Expr::Ident(id) => match s.ident {
+                Some(ResolvedIdent::Var(sym)) => self.eval_var(cx, sym, s.ty),
+                Some(ResolvedIdent::FloatConst) => match s.konst {
+                    Some(SemConst::Float(f)) => Value::Const(Const::Float(f)),
+                    _ => Value::Const(Const::Int(0)),
+                },
+                // A function name in value position: the function's
+                // address (the function-pointer wire).
+                Some(ResolvedIdent::Fun(fun)) => {
+                    // sema indexes its own function table (host
+                    // services included); the MIR table holds bodies
+                    // only, so the identity maps through the name.
+                    let f = &cx.analysis.functions()[fun];
+                    let id = cx.func_ids.get(&f.name).copied();
+                    match id {
+                        Some(id) => {
+                            let void = cx.module.types.intern(MirType::Void);
+                            let ptr = cx.mir_ptr_mir(void);
+                            self.b.emit1(
+                                synthetic_span(),
+                                ptr,
+                                InstrKind::FuncAddr {
+                                    fun: id.index() as usize,
+                                },
+                            )
+                        }
+                        // Bodyless target: sema diagnosed the uses that
+                        // require an address; the placeholder keeps
+                        // lowering total.
+                        None => Value::Const(Const::Int(0)),
+                    }
+                }
+                // A class name in value position: sema types it
+                // `Error` (a diagnosed use); the placeholder keeps
+                // lowering total.
+                _ => {
+                    let _ = id;
+                    Value::Const(Const::Int(0))
+                }
+            },
+            Expr::Dollar { .. } => {
+                // `$$` as a value (HC-EXP-07): the patch point. The
+                // capability-constrained granularity is diagnosed at
+                // the use site, never silent (M0 §4.7 / V10).
+                cx.diag(
+                    DiagId::DollarAddressConstrained,
+                    span_of(e).unwrap_or_else(synthetic_span),
+                    Vec::new(),
+                );
+                let void = cx.module.types.intern(MirType::Void);
+                let ptr = cx.mir_ptr_mir(void);
+                self.b.emit1(synthetic_span(), ptr, InstrKind::PatchPoint)
+            }
+            Expr::Defined { .. } => match s.konst {
+                Some(SemConst::Int(n)) => Value::Const(Const::Int(n)),
+                _ => Value::Const(Const::Int(0)),
+            },
+            Expr::SizeOf { .. } | Expr::Offset { .. } => match cx.const_of(e) {
+                Some(Const::Int(n)) => Value::Const(Const::Int(n)),
+                _ => {
+                    if let Some(sp) = span_of(e) {
+                        cx.unresolved_constant(sp);
+                    }
+                    Value::Const(Const::Int(0))
+                }
+            },
+            Expr::Unary { op, expr, .. } => self.eval_unary(cx, *op, expr, &s),
+            Expr::Binary { op, lhs, rhs, .. } => self.eval_binary(cx, *op, lhs, rhs),
+            Expr::Assign {
+                op, target, value, ..
+            } => self.eval_assign(cx, *op, target, value),
+            Expr::Call { callee, args, .. } => self.eval_call(cx, callee, args, &s),
+            Expr::ImplicitCall { fmt, args, .. } => {
+                // sema resolved the implicit target (Print or
+                // PutChars): the format is the first argument; the call
+                // path is identical.
+                let mut all: Vec<Option<&Expr>> = vec![Some(fmt)];
+                for a in args {
+                    all.push(a.expr.as_ref());
+                }
+                self.eval_call_args(cx, &s, &all)
+            }
+            Expr::Index { base, index, .. } => {
+                let addr = self.index_addr(cx, base, index, &s);
+                let elem = match cx.store().get(s.ty) {
+                    TypeDef::Array { elem, .. } => *elem,
+                    TypeDef::Ptr(p) => *p,
+                    _ => s.ty,
+                };
+                self.load_at(cx, addr, elem)
+            }
+            Expr::Member { base, name, .. } => {
+                let m = match s.member {
+                    Some(m) => m,
+                    None => return Value::Const(Const::Int(0)),
+                };
+                let addr = self.member_addr(cx, base, m.class, m.member);
+                let mem_ty = match self.member_type(cx, m.class, m.member) {
+                    Some(t) => t,
+                    None => return Value::Const(Const::Int(0)),
+                };
+                let _ = name;
+                self.load_at(cx, addr, mem_ty)
+            }
+            Expr::PostIncDec {
+                op, expr: target, ..
+            } => self.eval_incdec(cx, *op == PostOp::Inc, false, target),
+            Expr::Cast { expr: inner, .. } => {
+                let v = self.eval(cx, inner);
+                let inner_ty = cx.sem(inner).map(|s| s.ty).unwrap_or(s.ty);
+                self.apply_cast(cx, v, inner_ty, s.ty)
+            }
+            Expr::InitList { .. } => {
+                // Initializer lists never appear as standalone
+                // expressions (declaration position only).
+                Value::Const(Const::Int(0))
+            }
+        }
+    }
+
+    /// Loads a value from an address with the declared storage type
+    /// (extend-on-load; big classes stay addresses).
+    fn load_at(&mut self, cx: &mut Cx<'_, '_>, addr: Value, ty_sem: TypeId) -> Value {
+        if cx.is_big_class(ty_sem) {
+            // The address *is* the value form.
+            return addr;
+        }
+        let ty = cx.mir_ty(ty_sem);
+        let word = cx.word_ty(ty_sem);
+        self.b
+            .emit1(synthetic_span(), word, InstrKind::Load { ptr: addr, ty })
+    }
+
+    /// A variable's value: loaded from its storage. Parameters load
+    /// their wire slot (pointer-shaped parameters load the pointer);
+    /// big-class locals/globals evaluate to their storage address.
+    fn eval_var(&mut self, cx: &mut Cx<'_, '_>, sym: SymId, ty_sem: TypeId) -> Value {
+        if let Some(g) = self.static_globals.get(&sym).copied() {
+            let addr = self.global_addr(cx, g);
+            return self.load_at(cx, addr, ty_sem);
+        }
+        if let Some(g) = cx.global_sym.get(&sym).copied() {
+            let addr = self.global_addr(cx, g);
+            return self.load_at(cx, addr, ty_sem);
+        }
+        if let Some((pos, shape)) = self.param_slots.get(&sym).copied() {
+            let slot = StorageSlot::Param(pos);
+            let obj_ty = self.b.func().params[pos as usize].ty;
+            let ptr = cx.mir_ptr_mir(obj_ty);
+            let addr = self
+                .b
+                .emit1(synthetic_span(), ptr, InstrKind::StorageAddr { slot });
+            let load_ty = if shape {
+                // Array/big-class parameters carry a pointer.
+                obj_ty
+            } else {
+                cx.word_ty(ty_sem)
+            };
+            return self.b.emit1(
+                synthetic_span(),
+                load_ty,
+                InstrKind::Load {
+                    ptr: addr,
+                    ty: load_ty,
+                },
+            );
+        }
+        if let Some(idx) = self.local_slots.get(&sym).copied() {
+            let addr = self.local_addr(cx, idx);
+            return self.load_at(cx, addr, ty_sem);
+        }
+        // Unmapped symbol: internal invariant (every referenced local
+        // was pre-scanned).
+        debug_assert!(false, "unmapped variable symbol");
+        Value::Const(Const::Int(0))
+    }
+
+    /// The address of a global.
+    fn global_addr(&mut self, cx: &mut Cx<'_, '_>, g: usize) -> Value {
+        let ty = cx.module.globals[g].ty;
+        let ptr = cx.mir_ptr_mir(ty);
+        self.b
+            .emit1(synthetic_span(), ptr, InstrKind::GlobalAddr { index: g })
+    }
+
+    // -- addresses ---------------------------------------------------------
+
+    /// Address-of / lvalue-address materialization.
+    fn address_of(&mut self, cx: &mut Cx<'_, '_>, e: &Expr) -> Option<Value> {
+        let s = cx.sem(e)?;
+        match e {
+            Expr::Ident(_) => match s.ident? {
+                ResolvedIdent::Var(sym) => Some(self.var_addr(cx, sym)),
+                // sema diagnosed `AddrOfExternFun`.
+                _ => None,
+            },
+            Expr::Member { base, .. } => {
+                let m = s.member?;
+                Some(self.member_addr(cx, base, m.class, m.member))
+            }
+            Expr::Index { base, index, .. } => Some(self.index_addr(cx, base, index, &s)),
+            Expr::Unary {
+                op: UnOp::Deref,
+                expr,
+                ..
+            } => Some(self.eval(cx, expr)),
+            _ => None,
+        }
+    }
+
+    /// A variable's lvalue address.
+    fn var_addr(&mut self, cx: &mut Cx<'_, '_>, sym: SymId) -> Value {
+        if let Some(g) = self.static_globals.get(&sym).copied() {
+            return self.global_addr(cx, g);
+        }
+        if let Some(g) = cx.global_sym.get(&sym).copied() {
+            return self.global_addr(cx, g);
+        }
+        if let Some((pos, _)) = self.param_slots.get(&sym).copied() {
+            let slot = StorageSlot::Param(pos);
+            let obj_ty = self.b.func().params[pos as usize].ty;
+            let ptr = cx.mir_ptr_mir(obj_ty);
+            return self
+                .b
+                .emit1(synthetic_span(), ptr, InstrKind::StorageAddr { slot });
+        }
+        if let Some(idx) = self.local_slots.get(&sym).copied() {
+            return self.local_addr(cx, idx);
+        }
+        debug_assert!(false, "unmapped variable symbol");
+        Value::Const(Const::Int(0))
+    }
+
+    /// The object-address foundation for member/index bases: parameters
+    /// with pointer shapes contribute their pointer *value*; storages
+    /// contribute their address; other expressions evaluate (call
+    /// results of big classes are already the sret pointer).
+    fn base_addr(&mut self, cx: &mut Cx<'_, '_>, base: &Expr) -> Value {
+        if let Some(s) = cx.sem(base)
+            && let Some(ResolvedIdent::Var(sym)) = s.ident
+        {
+            if self.param_slots.get(&sym).is_some_and(|&(_, shape)| shape) {
+                return self.eval(cx, base);
+            }
+            return self.var_addr(cx, sym);
+        }
+        self.eval(cx, base)
+    }
+
+    /// Member address: base object address + published offset.
+    fn member_addr(
+        &mut self,
+        cx: &mut Cx<'_, '_>,
+        base: &Expr,
+        class_id: holyc_frontend::sema::ClassId,
+        member_idx: usize,
+    ) -> Value {
+        let base_addr = self.base_addr(cx, base);
+        // The published offset — gated: a deferred or erroneous layout
+        // is diagnosed, never read provisionally.
+        let off = cx
+            .store()
+            .class(class_id)
+            .and_then(|ci| ci.member_offset_idx(member_idx));
+        let off = match off {
+            Some(o) => o,
+            None => {
+                if let Some(sp) = span_of(base) {
+                    cx.unresolved_constant(sp);
+                }
+                0
+            }
+        };
+        self.ptr_add_const(cx, base_addr, off)
+    }
+
+    /// The declared semantic type of a class member (the class record's
+    /// member table; `None` when the record or member is absent — an
+    /// internal invariant, already diagnosed upstream).
+    fn member_type(
+        &self,
+        cx: &Cx<'_, '_>,
+        class_id: holyc_frontend::sema::ClassId,
+        member_idx: usize,
+    ) -> Option<TypeId> {
+        cx.store()
+            .class(class_id)
+            .and_then(|ci| ci.members.get(member_idx))
+            .map(|m| m.ty)
+    }
+
+    /// Index address: base pointer + index × element size (the scaling
+    /// factor is a semantic fact computed here).
+    fn index_addr(&mut self, cx: &mut Cx<'_, '_>, base: &Expr, index: &Expr, s: &Sem) -> Value {
+        let elem = match cx.store().get(s.ty) {
+            TypeDef::Array { elem, .. } => *elem,
+            TypeDef::Ptr(p) => *p,
+            _ => s.ty,
+        };
+        let elem_size = cx.elem_size_semantic(elem);
+        let base_ptr = self.base_addr(cx, base);
+        let idx = self.eval(cx, index);
+        let off = self.scale(cx, idx, elem_size);
+        self.ptr_add(cx, base_ptr, off)
+    }
+
+    /// Pointer + byte displacement.
+    fn ptr_add(&mut self, cx: &mut Cx<'_, '_>, ptr: Value, off: Value) -> Value {
+        let ty = self.value_ptr_ty(cx, ptr);
+        self.b.emit1(
+            synthetic_span(),
+            ty,
+            InstrKind::PtrBin {
+                op: PtrBinOp::Add,
+                ptr,
+                off,
+            },
+        )
+    }
+
+    /// Pointer + constant displacement.
+    fn ptr_add_const(&mut self, cx: &mut Cx<'_, '_>, ptr: Value, off: i64) -> Value {
+        let ty = self.value_ptr_ty(cx, ptr);
+        self.b.emit1(
+            synthetic_span(),
+            ty,
+            InstrKind::PtrBin {
+                op: PtrBinOp::Add,
+                ptr,
+                off: Value::Const(Const::Int(off)),
+            },
+        )
+    }
+
+    /// The pointer type carried by a pointer value: address values
+    /// always come from address instructions whose register type is the
+    /// pointer type (a constant pointer never reaches pointer
+    /// arithmetic; the void-pointer fallback keeps the type table
+    /// valid for that impossible shape).
+    fn value_ptr_ty(&mut self, cx: &mut Cx<'_, '_>, v: Value) -> crate::ty::TyId {
+        if let Value::Reg(r) = v {
+            return self.b.func().vregs[r.index() as usize].1;
+        }
+        let void = cx.module.types.intern(MirType::Void);
+        cx.mir_ptr_mir(void)
+    }
+
+    /// Integer × element-size scaling for pointer arithmetic.
+    fn scale(&mut self, cx: &mut Cx<'_, '_>, v: Value, elem: i64) -> Value {
+        if elem == 1 {
+            return v;
+        }
+        let w = cx.module.types.intern(MirType::Int {
+            bits: 64,
+            signed: true,
+        });
+        self.b.emit1(
+            synthetic_span(),
+            w,
+            InstrKind::IntBin {
+                op: IntBinOp::Mul,
+                signed: true,
+                lhs: v,
+                rhs: Value::Const(Const::Int(elem)),
+            },
+        )
+    }
+
+    // -- operators ---------------------------------------------------------
+
+    /// Unary operations.
+    fn eval_unary(&mut self, cx: &mut Cx<'_, '_>, op: UnOp, e: &Expr, s: &Sem) -> Value {
+        match op {
+            UnOp::Not => {
+                let v = self.eval(cx, e);
+                self.zero_cmp(cx, v, cx.is_float(s.ty), cx.is_signed(s.ty), CmpOp::Eq)
+            }
+            UnOp::Plus => self.eval(cx, e),
+            UnOp::Neg => {
+                let v = self.eval(cx, e);
+                if cx.is_float(s.ty) {
+                    let f64t = cx.module.types.intern(MirType::F64);
+                    self.b.emit1(
+                        synthetic_span(),
+                        f64t,
+                        InstrKind::FloatBin {
+                            op: FloatBinOp::Sub,
+                            lhs: Value::Const(Const::Float(0.0)),
+                            rhs: v,
+                        },
+                    )
+                } else {
+                    let signed = cx.is_signed(s.ty);
+                    let w = cx.module.types.intern(MirType::Int { bits: 64, signed });
+                    self.b.emit1(
+                        synthetic_span(),
+                        w,
+                        InstrKind::IntBin {
+                            op: IntBinOp::Sub,
+                            signed,
+                            lhs: Value::Const(Const::Int(0)),
+                            rhs: v,
+                        },
+                    )
+                }
+            }
+            UnOp::BCompl => {
+                let v = self.eval(cx, e);
+                let signed = cx.is_signed(s.ty);
+                let w = cx.module.types.intern(MirType::Int { bits: 64, signed });
+                self.b.emit1(
+                    synthetic_span(),
+                    w,
+                    InstrKind::IntBin {
+                        op: IntBinOp::Xor,
+                        signed,
+                        lhs: v,
+                        rhs: Value::Const(Const::Int(-1)),
+                    },
+                )
+            }
+            UnOp::Deref => {
+                // `*p`: the pointer value is the address; a funptr
+                // dereference yields the function-pointer value itself
+                // (the indirect-call callee form).
+                let v = self.eval(cx, e);
+                if matches!(cx.store().get(s.ty), TypeDef::FunPtr { .. }) {
+                    return v;
+                }
+                let inner = cx.pointee(s.ty);
+                self.load_at(cx, v, inner)
+            }
+            UnOp::Addr => self
+                .address_of(cx, e)
+                .unwrap_or(Value::Const(Const::Int(0))),
+            UnOp::PreInc => self.eval_incdec(cx, true, true, e),
+            UnOp::PreDec => self.eval_incdec(cx, false, true, e),
+        }
+    }
+
+    /// A comparison against zero in an explicit domain (`!`,
+    /// conditions, truthiness combination).
+    fn zero_cmp(
+        &mut self,
+        cx: &mut Cx<'_, '_>,
+        v: Value,
+        float: bool,
+        signed: bool,
+        op: CmpOp,
+    ) -> Value {
+        let zero = if float {
+            Value::Const(Const::Float(0.0))
+        } else {
+            Value::Const(Const::Int(0))
+        };
+        let kind = if float {
+            CmpKind::Float
+        } else {
+            CmpKind::Int { signed }
+        };
+        let u64t = cx.module.types.intern(MirType::Int {
+            bits: 64,
+            signed: false,
+        });
+        self.b.emit1(
+            synthetic_span(),
+            u64t,
+            InstrKind::Cmp {
+                op,
+                kind,
+                lhs: v,
+                rhs: zero,
+            },
+        )
+    }
+
+    /// The domain of a binary/comparison operation, from the operand
+    /// types: float if either operand is float (the analyzer's result
+    /// rule); otherwise the integer domain with the *left* operand's
+    /// signedness (the analyzer's result-type rule — `l.ty` drives).
+    fn binary_domain(&self, cx: &Cx<'_, '_>, lhs: Option<&Sem>, rhs: Option<&Sem>) -> (bool, bool) {
+        let float =
+            lhs.is_some_and(|s| cx.is_float(s.ty)) || rhs.is_some_and(|s| cx.is_float(s.ty));
+        let signed = lhs.is_none_or(|s| cx.is_signed(s.ty));
+        (float, signed)
+    }
+
+    /// Binary operations (HC-EXP-16a: both operands always evaluate,
+    /// left to right).
+    fn eval_binary(&mut self, cx: &mut Cx<'_, '_>, op: BinOp, lhs: &Expr, rhs: &Expr) -> Value {
+        // Operand evaluations, strictly left to right, both always.
+        let ls = cx.sem(lhs);
+        let lv = self.eval(cx, lhs);
+        let rs = cx.sem(rhs);
+        let rv = self.eval(cx, rhs);
+
+        // Pointer arithmetic and difference.
+        let lhs_ptr = ls
+            .as_ref()
+            .is_some_and(|s| matches!(cx.store().get(s.ty), TypeDef::Ptr(_)));
+        let rhs_ptr = rs
+            .as_ref()
+            .is_some_and(|s| matches!(cx.store().get(s.ty), TypeDef::Ptr(_)));
+        match (op, lhs_ptr, rhs_ptr) {
+            (BinOp::Add | BinOp::Sub, true, false) => {
+                let elem = ls.map_or(1, |s| cx.elem_size_semantic(cx.pointee(s.ty)));
+                let off = self.scale(cx, rv, elem);
+                return self.ptr_bin_op(cx, op == BinOp::Add, lv, off);
+            }
+            (BinOp::Add | BinOp::Sub, false, true) => {
+                let elem = rs.map_or(1, |s| cx.elem_size_semantic(cx.pointee(s.ty)));
+                let off = self.scale(cx, lv, elem);
+                return self.ptr_bin_op(cx, op == BinOp::Add, rv, off);
+            }
+            (BinOp::Sub, true, true) => {
+                let elem = ls.map_or(1, |s| cx.elem_size_semantic(cx.pointee(s.ty)));
+                let w = cx.module.types.intern(MirType::Int {
+                    bits: 64,
+                    signed: true,
+                });
+                return self.b.emit1(
+                    synthetic_span(),
+                    w,
+                    InstrKind::PtrDiff {
+                        lhs: lv,
+                        rhs: rv,
+                        elem_size: elem,
+                    },
+                );
+            }
+            _ => {}
+        }
+
+        let (float, signed) = self.binary_domain(cx, ls.as_ref(), rs.as_ref());
+
+        // Comparisons.
+        let cmp = match op {
+            BinOp::EquEqu => Some(CmpOp::Eq),
+            BinOp::NotEqu => Some(CmpOp::Ne),
+            BinOp::Less => Some(CmpOp::Lt),
+            BinOp::Greater => Some(CmpOp::Gt),
+            BinOp::LessEqu => Some(CmpOp::Le),
+            BinOp::GreaterEqu => Some(CmpOp::Ge),
+            _ => None,
+        };
+        if let Some(cop) = cmp {
+            let kind = if float {
+                CmpKind::Float
+            } else if lhs_ptr || rhs_ptr {
+                CmpKind::Ptr
+            } else {
+                CmpKind::Int { signed }
+            };
+            let u64t = cx.module.types.intern(MirType::Int {
+                bits: 64,
+                signed: false,
+            });
+            return self.b.emit1(
+                synthetic_span(),
+                u64t,
+                InstrKind::Cmp {
+                    op: cop,
+                    kind,
+                    lhs: lv,
+                    rhs: rv,
+                },
+            );
+        }
+
+        // Logical operators — HC-EXP-16a: **non-short-circuit**. Both
+        // operand values are already evaluated (above); the combination
+        // observes both unconditionally. No branch shortcut may ever be
+        // introduced here.
+        match op {
+            BinOp::AndAnd | BinOp::OrOr | BinOp::XorXor => {
+                // Each operand's truth bit comes from its own domain.
+                let lt = self.zero_cmp(
+                    cx,
+                    lv,
+                    ls.as_ref().is_some_and(|s| cx.is_float(s.ty)),
+                    ls.as_ref().is_none_or(|s| cx.is_signed(s.ty)),
+                    CmpOp::Ne,
+                );
+                let rt = self.zero_cmp(
+                    cx,
+                    rv,
+                    rs.as_ref().is_some_and(|s| cx.is_float(s.ty)),
+                    rs.as_ref().is_none_or(|s| cx.is_signed(s.ty)),
+                    CmpOp::Ne,
+                );
+                let iop = match op {
+                    BinOp::AndAnd => IntBinOp::And,
+                    BinOp::OrOr => IntBinOp::Or,
+                    // XNOR of the truth bits: `1 ^ (lt ^ rt)`.
+                    _ => IntBinOp::Xor,
+                };
+                let w = cx.module.types.intern(MirType::Int {
+                    bits: 64,
+                    signed: false,
+                });
+                let t = self.b.emit1(
+                    synthetic_span(),
+                    w,
+                    InstrKind::IntBin {
+                        op: iop,
+                        signed: false,
+                        lhs: lt,
+                        rhs: rt,
+                    },
+                );
+                if op == BinOp::XorXor {
+                    // `t == 0` iff the truth bits agree.
+                    return self.zero_cmp(cx, t, false, true, CmpOp::Eq);
+                }
+                return t;
+            }
+            _ => {}
+        }
+
+        // Power.
+        if op == BinOp::Pow {
+            if float {
+                return self.pow_float(cx, lv, rv);
+            }
+            return self.pow_int(cx, lv, rv, signed);
+        }
+
+        // Arithmetic.
+        if float {
+            let fop = match op {
+                BinOp::Add => FloatBinOp::Add,
+                BinOp::Sub => FloatBinOp::Sub,
+                BinOp::Mul => FloatBinOp::Mul,
+                BinOp::Div => FloatBinOp::Div,
+                _ => return Value::Const(Const::Int(0)),
+            };
+            let f64t = cx.module.types.intern(MirType::F64);
+            return self.b.emit1(
+                synthetic_span(),
+                f64t,
+                InstrKind::FloatBin {
+                    op: fop,
+                    lhs: lv,
+                    rhs: rv,
+                },
+            );
+        }
+        let iop = match op {
+            BinOp::Add => IntBinOp::Add,
+            BinOp::Sub => IntBinOp::Sub,
+            BinOp::Mul => IntBinOp::Mul,
+            BinOp::Div => IntBinOp::Div,
+            BinOp::Mod => IntBinOp::Rem,
+            BinOp::BitAnd => IntBinOp::And,
+            BinOp::Or => IntBinOp::Or,
+            BinOp::Xor => IntBinOp::Xor,
+            BinOp::Shl => IntBinOp::Shl,
+            BinOp::Shr => IntBinOp::Shr,
+            _ => return Value::Const(Const::Int(0)),
+        };
+        let w = cx.module.types.intern(MirType::Int { bits: 64, signed });
+        self.b.emit1(
+            synthetic_span(),
+            w,
+            InstrKind::IntBin {
+                op: iop,
+                signed,
+                lhs: lv,
+                rhs: rv,
+            },
+        )
+    }
+
+    /// Pointer ± displacement.
+    fn ptr_bin_op(&mut self, cx: &mut Cx<'_, '_>, add: bool, ptr: Value, off: Value) -> Value {
+        let ty = self.value_ptr_ty(cx, ptr);
+        self.b.emit1(
+            synthetic_span(),
+            ty,
+            InstrKind::PtrBin {
+                op: if add { PtrBinOp::Add } else { PtrBinOp::Sub },
+                ptr,
+                off,
+            },
+        )
+    }
+
+    /// Float power: the host's C `pow` (recorded host service).
+    fn pow_float(&mut self, cx: &mut Cx<'_, '_>, a: Value, b: Value) -> Value {
+        let f64t = cx.module.types.intern(MirType::F64);
+        let args = vec![(a, f64t), (b, f64t)];
+        let res = cx.module.types.intern(MirType::F64);
+        self.b.emit1(
+            synthetic_span(),
+            res,
+            InstrKind::Call {
+                target: CallTarget::Extern(HOST_POW.into(), false),
+                args,
+                sret: None,
+            },
+        )
+    }
+
+    /// Integer power: a wrapping repeated-multiplication loop with
+    /// `count = max(exponent, 0)` (recorded permissive rule: the empty
+    /// product `1` for negative exponents; the analyzer refuses to fold
+    /// them). The loop-carried state lives in hidden frame locals (the
+    /// IR has no phi nodes — cross-block mutable state is storage by
+    /// design).
+    fn pow_int(&mut self, cx: &mut Cx<'_, '_>, a: Value, b: Value, signed: bool) -> Value {
+        let w = cx.module.types.intern(MirType::Int { bits: 64, signed });
+        // Hidden counter and accumulator locals.
+        let cnt_idx = self.b.func().locals.len() as u32;
+        self.b.add_local("$powcnt".into(), w, synthetic_span());
+        let acc_idx = self.b.func().locals.len() as u32;
+        self.b.add_local("$powacc".into(), w, synthetic_span());
+        let caddr = self.local_addr(cx, cnt_idx);
+        let aaddr = self.local_addr(cx, acc_idx);
+        // acc = 1.
+        self.b.emit(
+            synthetic_span(),
+            InstrKind::Store {
+                ptr: aaddr,
+                val: Value::Const(Const::Int(1)),
+                ty: w,
+            },
+        );
+        // counter = max(b, 0).
+        let neg = self.b.emit1(
+            synthetic_span(),
+            cx.module.types.intern(MirType::Int {
+                bits: 64,
+                signed: false,
+            }),
+            InstrKind::Cmp {
+                op: CmpOp::Lt,
+                kind: CmpKind::Int { signed: true },
+                lhs: b,
+                rhs: Value::Const(Const::Int(0)),
+            },
+        );
+        let nb = self.b.new_block();
+        let pb = self.b.new_block();
+        let sd = self.b.new_block();
+        self.b.terminate(Term::Branch {
+            cond: neg,
+            then: nb,
+            els: pb,
+        });
+        self.b.activate(nb);
+        self.b.emit(
+            synthetic_span(),
+            InstrKind::Store {
+                ptr: caddr,
+                val: Value::Const(Const::Int(0)),
+                ty: w,
+            },
+        );
+        self.b.terminate(Term::Jump(sd));
+        self.b.activate(pb);
+        self.b.emit(
+            synthetic_span(),
+            InstrKind::Store {
+                ptr: caddr,
+                val: b,
+                ty: w,
+            },
+        );
+        self.b.terminate(Term::Jump(sd));
+        self.b.activate(sd);
+        // Loop: while counter != 0 { acc *= a; counter -= 1; }
+        let header = self.b.new_block();
+        self.b.terminate(Term::Jump(header));
+        self.b.activate(header);
+        let cval = self
+            .b
+            .emit1(synthetic_span(), w, InstrKind::Load { ptr: caddr, ty: w });
+        let cond = self.b.emit1(
+            synthetic_span(),
+            cx.module.types.intern(MirType::Int {
+                bits: 64,
+                signed: false,
+            }),
+            InstrKind::Cmp {
+                op: CmpOp::Ne,
+                kind: CmpKind::Int { signed: true },
+                lhs: cval,
+                rhs: Value::Const(Const::Int(0)),
+            },
+        );
+        let body = self.b.new_block();
+        let done = self.b.new_block();
+        self.b.terminate(Term::Branch {
+            cond,
+            then: body,
+            els: done,
+        });
+        self.b.activate(body);
+        let av = self
+            .b
+            .emit1(synthetic_span(), w, InstrKind::Load { ptr: aaddr, ty: w });
+        let nv = self.b.emit1(
+            synthetic_span(),
+            w,
+            InstrKind::IntBin {
+                op: IntBinOp::Mul,
+                signed,
+                lhs: av,
+                rhs: a,
+            },
+        );
+        self.b.emit(
+            synthetic_span(),
+            InstrKind::Store {
+                ptr: aaddr,
+                val: nv,
+                ty: w,
+            },
+        );
+        let cv = self
+            .b
+            .emit1(synthetic_span(), w, InstrKind::Load { ptr: caddr, ty: w });
+        let cv1 = self.b.emit1(
+            synthetic_span(),
+            w,
+            InstrKind::IntBin {
+                op: IntBinOp::Sub,
+                signed: true,
+                lhs: cv,
+                rhs: Value::Const(Const::Int(1)),
+            },
+        );
+        self.b.emit(
+            synthetic_span(),
+            InstrKind::Store {
+                ptr: caddr,
+                val: cv1,
+                ty: w,
+            },
+        );
+        self.b.terminate(Term::Jump(header));
+        self.b.activate(done);
+        self.b
+            .emit1(synthetic_span(), w, InstrKind::Load { ptr: aaddr, ty: w })
+    }
+
+    /// Prefix/postfix increment/decrement.
+    fn eval_incdec(&mut self, cx: &mut Cx<'_, '_>, inc: bool, prefix: bool, e: &Expr) -> Value {
+        let s = match cx.sem(e) {
+            Some(s) => s,
+            None => return Value::Const(Const::Int(0)),
+        };
+        let addr = match self.address_of(cx, e) {
+            Some(a) => a,
+            None => {
+                // sema diagnosed `NotAssignable`.
+                return self.eval(cx, e);
+            }
+        };
+        let ty_sem = s.ty;
+        let store_ty = cx.mir_ty(ty_sem);
+        let word = cx.word_ty(ty_sem);
+        let cur = self.b.emit1(
+            synthetic_span(),
+            word,
+            InstrKind::Load {
+                ptr: addr,
+                ty: store_ty,
+            },
+        );
+        let one = if cx.is_float(ty_sem) {
+            Value::Const(Const::Float(1.0))
+        } else {
+            Value::Const(Const::Int(1))
+        };
+        let new = if cx.is_float(ty_sem) {
+            let f64t = cx.module.types.intern(MirType::F64);
+            self.b.emit1(
+                synthetic_span(),
+                f64t,
+                InstrKind::FloatBin {
+                    op: if inc {
+                        FloatBinOp::Add
+                    } else {
+                        FloatBinOp::Sub
+                    },
+                    lhs: cur,
+                    rhs: one,
+                },
+            )
+        } else {
+            let signed = cx.is_signed(ty_sem);
+            let w = cx.module.types.intern(MirType::Int { bits: 64, signed });
+            self.b.emit1(
+                synthetic_span(),
+                w,
+                InstrKind::IntBin {
+                    op: if inc { IntBinOp::Add } else { IntBinOp::Sub },
+                    signed,
+                    lhs: cur,
+                    rhs: one,
+                },
+            )
+        };
+        self.b.emit(
+            synthetic_span(),
+            InstrKind::Store {
+                ptr: addr,
+                val: new,
+                ty: store_ty,
+            },
+        );
+        if prefix { new } else { cur }
+    }
+
+    /// The postfix cast (`value (Type)`).
+    fn apply_cast(&mut self, cx: &mut Cx<'_, '_>, v: Value, from: TypeId, to: TypeId) -> Value {
+        let from_float = cx.is_float(from);
+        let to_float = cx.is_float(to);
+        let from_class = matches!(cx.store().get(from), TypeDef::Class(_));
+        let to_class = matches!(cx.store().get(to), TypeDef::Class(_));
+        let (op, res) = if from_float && !to_float {
+            (
+                ConvOp::FToS,
+                cx.module.types.intern(MirType::Int {
+                    bits: 64,
+                    signed: cx.is_signed(to),
+                }),
+            )
+        } else if !from_float && to_float {
+            (
+                if cx.is_signed(from) {
+                    ConvOp::STof
+                } else {
+                    ConvOp::UTof
+                },
+                cx.module.types.intern(MirType::F64),
+            )
+        } else if from_class != to_class && (from_class || to_class) {
+            // Class ↔ integer reinterpretation: the word bits.
+            (
+                ConvOp::Bitcast,
+                cx.word_ty(if from_class { to } else { from }),
+            )
+        } else {
+            // Integer ↔ integer and same-domain casts are the value
+            // model's no-ops: widths materialize at stores and loads.
+            return v;
+        };
+        self.b
+            .emit1(synthetic_span(), res, InstrKind::Conv { op, val: v })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Assignment and calls
+// ---------------------------------------------------------------------------
+
+impl<'m> FL<'m> {
+    /// Assignment (`=` and the compound forms).
+    ///
+    /// Evaluation order: the target's lvalue address first (a call in
+    /// the target runs there), then the value operand, then the
+    /// combination — both operands always evaluate (HC-EXP-16a). The
+    /// store truncates to the target's declared width.
+    fn eval_assign(
+        &mut self,
+        cx: &mut Cx<'_, '_>,
+        op: AssignOp,
+        target: &Expr,
+        value: &Expr,
+    ) -> Value {
+        let ts = match cx.sem(target) {
+            Some(s) => s,
+            None => return Value::Const(Const::Int(0)),
+        };
+        let addr = match self.address_of(cx, target) {
+            Some(a) => a,
+            None => {
+                // sema diagnosed `NotAssignable`.
+                return self.eval(cx, value);
+            }
+        };
+        // Big-class assignment: byte copy between storages; the value
+        // form is the source address.
+        if cx.is_big_class(ts.ty) {
+            let src = self.eval(cx, value);
+            let size = cx.sem_size(ts.ty).unwrap_or(0);
+            self.b.emit(
+                synthetic_span(),
+                InstrKind::MemCpy {
+                    dst: addr,
+                    src,
+                    size,
+                },
+            );
+            return src;
+        }
+        let vs = cx.sem(value);
+        let rv = self.eval(cx, value);
+        let new = if op == AssignOp::Equ {
+            rv
+        } else {
+            // Compound form: the target's current value participates.
+            let store_ty = cx.mir_ty(ts.ty);
+            let cur = self.b.emit1(
+                synthetic_span(),
+                store_ty,
+                InstrKind::Load {
+                    ptr: addr,
+                    ty: store_ty,
+                },
+            );
+            self.compound_binop(cx, op, cur, rv, ts.ty, vs.as_ref().map(|s| s.ty))
+        };
+        let new = self.apply_cast(cx, new, vs.map_or(ts.ty, |s| s.ty), ts.ty);
+        let store_ty = cx.mir_ty(ts.ty);
+        self.b.emit(
+            synthetic_span(),
+            InstrKind::Store {
+                ptr: addr,
+                val: new,
+                ty: store_ty,
+            },
+        );
+        new
+    }
+
+    /// The arithmetic/bitwise combination of a compound assignment, in
+    /// the target's evaluation domain.
+    fn compound_binop(
+        &mut self,
+        cx: &mut Cx<'_, '_>,
+        op: AssignOp,
+        cur: Value,
+        rhs: Value,
+        target_ty: TypeId,
+        rhs_ty: Option<TypeId>,
+    ) -> Value {
+        let float = cx.is_float(target_ty) || rhs_ty.is_some_and(|t| cx.is_float(t));
+        if float {
+            let fop = match op {
+                AssignOp::Add => FloatBinOp::Add,
+                AssignOp::Sub => FloatBinOp::Sub,
+                AssignOp::Mul => FloatBinOp::Mul,
+                AssignOp::Div => FloatBinOp::Div,
+                _ => return rhs, // non-numeric compound form: diagnosed upstream
+            };
+            let f64t = cx.module.types.intern(MirType::F64);
+            return self.b.emit1(
+                synthetic_span(),
+                f64t,
+                InstrKind::FloatBin {
+                    op: fop,
+                    lhs: cur,
+                    rhs,
+                },
+            );
+        }
+        let signed = cx.is_signed(target_ty);
+        let iop = match op {
+            AssignOp::Add => IntBinOp::Add,
+            AssignOp::Sub => IntBinOp::Sub,
+            AssignOp::Mul => IntBinOp::Mul,
+            AssignOp::Div => IntBinOp::Div,
+            AssignOp::Mod => IntBinOp::Rem,
+            AssignOp::BitAnd => IntBinOp::And,
+            AssignOp::Or => IntBinOp::Or,
+            AssignOp::Xor => IntBinOp::Xor,
+            AssignOp::Shl => IntBinOp::Shl,
+            AssignOp::Shr => IntBinOp::Shr,
+            AssignOp::Equ => unreachable!("Equ handled by the caller"),
+        };
+        let w = cx.module.types.intern(MirType::Int { bits: 64, signed });
+        self.b.emit1(
+            synthetic_span(),
+            w,
+            InstrKind::IntBin {
+                op: iop,
+                signed,
+                lhs: cur,
+                rhs,
+            },
+        )
+    }
+
+    /// The semantic class name of a type for `lastclass` defaults
+    /// (stars stripped; `""` when the type is not class-shaped).
+    fn class_name_of(&self, cx: &Cx<'_, '_>, ty: TypeId) -> String {
+        let mut t = ty;
+        let mut seen = 0;
+        loop {
+            seen += 1;
+            if seen > 16 {
+                return String::new();
+            }
+            match cx.store().get(t) {
+                TypeDef::Ptr(p) => t = *p,
+                TypeDef::Class(cid) => {
+                    return cx
+                        .store()
+                        .class(*cid)
+                        .map(|c| c.name.to_string())
+                        .unwrap_or_default();
+                }
+                _ => return String::new(),
+            }
+        }
+    }
+
+    /// A call expression: dispatch on the resolved call target.
+    fn eval_call(
+        &mut self,
+        cx: &mut Cx<'_, '_>,
+        callee: &Expr,
+        args: &[ast::Arg],
+        s: &Sem,
+    ) -> Value {
+        let cs = match s.call.clone() {
+            Some(c) => c,
+            None => {
+                // sema diagnosed the call shape; keep lowering total.
+                for a in args {
+                    if let Some(e) = &a.expr {
+                        self.eval(cx, e);
+                    }
+                }
+                return Value::Const(Const::Int(0));
+            }
+        };
+        match cs.target {
+            SemCallTarget::Intrinsic(i) => self.eval_intrinsic(cx, i, args, s),
+            SemCallTarget::Function(fun) => {
+                let exprs: Vec<Option<&Expr>> = args.iter().map(|a| a.expr.as_ref()).collect();
+                self.eval_named_call(cx, fun, &exprs, cs.defaulted)
+            }
+            SemCallTarget::Indirect => self.eval_indirect(cx, callee, args, s),
+            SemCallTarget::Cast => {
+                // The reinterpret-cast shape: the argument evaluates,
+                // no call happens.
+                match args.first().and_then(|a| a.expr.as_ref()) {
+                    Some(e) => self.eval(cx, e),
+                    None => Value::Const(Const::Int(0)),
+                }
+            }
+        }
+    }
+
+    /// The implicit-call path (sema resolved the target — `Print` or
+    /// `PutChars`): the format is the first argument, and the call
+    /// machinery is identical.
+    fn eval_call_args(
+        &mut self,
+        cx: &mut Cx<'_, '_>,
+        s: &Sem,
+        arg_exprs: &[Option<&Expr>],
+    ) -> Value {
+        let cs = match s.call.clone() {
+            Some(c) => c,
+            None => return Value::Const(Const::Int(0)),
+        };
+        match cs.target {
+            SemCallTarget::Function(fun) => self.eval_named_call(cx, fun, arg_exprs, cs.defaulted),
+            _ => Value::Const(Const::Int(0)),
+        }
+    }
+
+    /// A call to a declared function (or the host-bound built-in).
+    fn eval_named_call(
+        &mut self,
+        cx: &mut Cx<'_, '_>,
+        fun: usize,
+        arg_exprs: &[Option<&Expr>],
+        defaulted: Vec<usize>,
+    ) -> Value {
+        // Copy the facts needed (the analysis is borrowed immutably for
+        // the copy; the body then lowers with owned data only).
+        let (f_name, f_ret, f_variadic, f_linkage, f_params) = {
+            let f = &cx.analysis.functions()[fun];
+            (
+                f.name.clone(),
+                f.ret,
+                f.variadic,
+                f.linkage,
+                f.params.clone(),
+            )
+        };
+        let ret_big = cx.is_big_class(f_ret);
+        let ret_void = matches!(cx.store().get(f_ret), TypeDef::Builtin(i)
+            if holyc_frontend::sema::BUILTIN_TYPES[*i as usize].signedness
+                == holyc_frontend::sema::Signedness::NoValue);
+
+        // Hidden sret: a caller-frame buffer for a > 8-byte class return.
+        let sret = if ret_big {
+            let ty = cx.mir_ty(f_ret);
+            let idx = self.b.func().locals.len() as u32;
+            self.b.add_local("$sret".into(), ty, synthetic_span());
+            Some(self.local_addr(cx, idx))
+        } else {
+            None
+        };
+
+        // Declared parameters, in order; defaults are materialized by
+        // the caller from the analysis's recorded defaults. Variadic
+        // extras beyond the declared parameters ride as additional
+        // arguments (the `...` position takes each argument's own
+        // shape — the caller materializes the whole vector below).
+        let total = f_params.len().max(arg_exprs.len());
+        let mut wire: Vec<(Value, TyId)> = Vec::with_capacity(total);
+        for j in 0..total {
+            let arg = arg_exprs.get(j).copied().flatten();
+            let span = span_of_expr(arg);
+            if let Some(p) = f_params.get(j) {
+                if let Some(a) = arg {
+                    // Both class shapes evaluate to their address form;
+                    // scalars evaluate to their word.
+                    let v = self.eval(cx, a);
+                    let wt = cx.wire_ty(p.ty, span.unwrap_or_else(synthetic_span));
+                    wire.push((v, wt));
+                } else if defaulted.contains(&j) {
+                    let v = self.materialize_default(cx, &f_params, j);
+                    let wt = cx.wire_ty(p.ty, span.unwrap_or_else(synthetic_span));
+                    wire.push((v, wt));
+                } else {
+                    // An omitted parameter with no recorded default:
+                    // sema diagnosed the arity; a deterministic zero
+                    // keeps the wire shape stable.
+                    let v = Value::Const(Const::Int(0));
+                    let wt = cx.wire_ty(p.ty, span.unwrap_or_else(synthetic_span));
+                    wire.push((v, wt));
+                }
+            } else if let Some(a) = arg {
+                // A variadic extra: the argument's own declared shape
+                // (an unresolved argument type was diagnosed upstream;
+                // the i64 word keeps the wire shape stable).
+                let v = self.eval(cx, a);
+                let wt = match cx.sem(a) {
+                    Some(s) => cx.wire_ty(s.ty, span.unwrap_or_else(synthetic_span)),
+                    None => ty_i64(&mut cx.module.types),
+                };
+                wire.push((v, wt));
+            }
+        }
+
+        // The hidden variadic pair: the caller materializes an argv word
+        // array holding **all** arguments in order (recorded M3
+        // convention), plus `argc`.
+        if f_variadic {
+            let i64t = ty_i64(&mut cx.module.types);
+            let arr = cx.module.types.intern(MirType::Array {
+                elem: i64t,
+                count: VARIADIC_ARGV_DIM as u64,
+            });
+            let argv_idx = self.b.func().locals.len() as u32;
+            self.b.add_local("$argv".into(), arr, synthetic_span());
+            let argv_addr = self.local_addr(cx, argv_idx);
+            self.argv_local = Some(argv_idx);
+            for (i, (v, _)) in wire.iter().enumerate() {
+                // Floats ride the vector as their bit pattern.
+                let v1 = self.float_bitcast(cx, *v, i64t);
+                let slot = self.ptr_add_const(cx, argv_addr, (i as i64) * 8);
+                self.b.emit(
+                    synthetic_span(),
+                    InstrKind::Store {
+                        ptr: slot,
+                        val: v1,
+                        ty: i64t,
+                    },
+                );
+            }
+            wire.push((Value::Const(Const::Int(wire.len() as i64)), i64t));
+            let i64ptr = cx.mir_ptr(i64t);
+            wire.push((argv_addr, i64ptr));
+        }
+
+        // The target: a body-bearing identity is a module function;
+        // every other form is an external symbol (the embedder resolves
+        // it — the `Print`/`PutChars` host services land here).
+        let extern_name = match f_linkage {
+            Linkage::Extern
+            | Linkage::Import
+            | Linkage::UnderscoreExtern
+            | Linkage::UnderscoreImport => true,
+            _ => !cx.func_ids.contains_key(&*f_name),
+        };
+        let target = if extern_name {
+            // Variadic extern calls pass only the (argc, argv) pair —
+            // the host shim reads every argument from the vector.
+            CallTarget::Extern(f_name.clone(), f_variadic)
+        } else {
+            CallTarget::Local(cx.func_ids[&*f_name])
+        };
+
+        // Result: the word for a non-void scalar return; the sret buffer
+        // *is* the result of a big-class return.
+        let res_ty = if ret_big || ret_void {
+            None
+        } else {
+            Some(cx.mir_ty(f_ret))
+        };
+        let args_final = wire;
+        // The call's result register *is* the emit result (no separate
+        // allocation: one instruction, one definition).
+        let result = if ret_big || ret_void {
+            self.b.emit(
+                synthetic_span(),
+                InstrKind::Call {
+                    target,
+                    args: args_final,
+                    sret,
+                },
+            );
+            None
+        } else {
+            Some(self.b.emit1(
+                synthetic_span(),
+                res_ty.expect("checked"),
+                InstrKind::Call {
+                    target,
+                    args: args_final,
+                    sret,
+                },
+            ))
+        };
+        if ret_big {
+            // The buffer address is the value form.
+            sret.unwrap_or(Value::Const(Const::Int(0)))
+        } else {
+            result.unwrap_or(Value::Const(Const::Int(0)))
+        }
+    }
+
+    /// A caller-frame default for parameter `j` (HC-TYP-16 `lastclass`
+    /// or a constant default expression).
+    fn materialize_default(
+        &mut self,
+        cx: &mut Cx<'_, '_>,
+        params: &[holyc_frontend::sema::FunParam<'_>],
+        j: usize,
+    ) -> Value {
+        let p = &params[j];
+        if p.default_is_lastclass {
+            // The previous parameter's declared class name, as a string
+            // (the recorded fallback; the argument-list-shaped form is
+            // the corpus-observed shape where the two coincide).
+            let name = arg_prev_sem_ty(params, j)
+                .map(|t| self.class_name_of(cx, t))
+                .unwrap_or_default();
+            let g = cx.class_name_string(&name);
+            return self.global_addr(cx, g);
+        }
+        if let Some(d) = p.default_expr {
+            if let Some(c) = cx.const_of(d) {
+                return Value::Const(c);
+            }
+            if let Some(sp) = span_of(d) {
+                cx.unresolved_constant(sp);
+            }
+        }
+        Value::Const(Const::Int(0))
+    }
+
+    /// An indirect call through a function-pointer value. The wire
+    /// conventions match [`Self::eval_named_call`] minus the hidden
+    /// variadic pair (the callee's signature is opaque; a variadic
+    /// indirect call is a recorded M3 limitation).
+    fn eval_indirect(
+        &mut self,
+        cx: &mut Cx<'_, '_>,
+        callee: &Expr,
+        args: &[ast::Arg],
+        _s: &Sem,
+    ) -> Value {
+        let fp = self.eval(cx, callee);
+        let mut wire: Vec<(Value, TyId)> = Vec::with_capacity(args.len());
+        for a in args {
+            let Some(e) = a.expr.as_ref() else {
+                continue;
+            };
+            let Some(s) = cx.sem(e) else { continue };
+            let wt = cx.wire_ty(s.ty, span_of(e).unwrap_or_else(synthetic_span));
+            let v = self.eval(cx, e);
+            wire.push((v, wt));
+        }
+        // The call's result: the declared type of the call expression
+        // (the callee's shape is opaque, but sema typed the site).
+        let ret_void = matches!(
+            cx.store().get(_s.ty),
+            TypeDef::Builtin(i) if holyc_frontend::sema::BUILTIN_TYPES[*i as usize].signedness
+                == holyc_frontend::sema::Signedness::NoValue
+        );
+        let ret_big = cx.is_big_class(_s.ty);
+        if ret_void || ret_big {
+            // Void, and a big-class return (the hidden-sret lane is a
+            // recorded M3 limitation for opaque callees): no result
+            // register; the placeholder keeps lowering total.
+            self.b.emit(
+                synthetic_span(),
+                InstrKind::IndirectCall {
+                    fp,
+                    args: wire,
+                    sret: None,
+                },
+            );
+            return Value::Const(Const::Int(0));
+        }
+        let res_ty = cx.mir_ty(_s.ty);
+        self.b.emit1(
+            synthetic_span(),
+            res_ty,
+            InstrKind::IndirectCall {
+                fp,
+                args: wire,
+                sret: None,
+            },
+        )
+    }
+
+    /// A constant-arg intrinsic from the `_intern` family. The flag
+    /// builtins carry no portable semantics: they lower to
+    /// [`crate::ir::FlagOp`] and the architecture-specific layer fuses
+    /// or rejects them.
+    fn eval_intrinsic(
+        &mut self,
+        cx: &mut Cx<'_, '_>,
+        i: Intrinsic,
+        args: &[ast::Arg],
+        s: &Sem,
+    ) -> Value {
+        let res = cx.word_ty(s.ty);
+        match i {
+            Intrinsic::ToBool => {
+                let v = args
+                    .first()
+                    .and_then(|a| a.expr.as_ref())
+                    .map(|e| self.eval(cx, e))
+                    .unwrap_or(Value::Const(Const::Int(0)));
+                self.zero_cmp(cx, v, false, true, CmpOp::Ne)
+            }
+            Intrinsic::ToF64 => {
+                let (v, from) = args
+                    .first()
+                    .and_then(|a| a.expr.as_ref())
+                    .map(|e| {
+                        let from = cx.sem(e).map(|s| s.ty).unwrap_or(s.ty);
+                        (self.eval(cx, e), from)
+                    })
+                    .unwrap_or((Value::Const(Const::Int(0)), s.ty));
+                let op = if cx.is_signed(from) {
+                    ConvOp::STof
+                } else {
+                    ConvOp::UTof
+                };
+                let f64t = cx.module.types.intern(MirType::F64);
+                self.b
+                    .emit1(synthetic_span(), f64t, InstrKind::Conv { op, val: v })
+            }
+            Intrinsic::ToI64 => {
+                let v = args
+                    .first()
+                    .and_then(|a| a.expr.as_ref())
+                    .map(|e| self.eval(cx, e))
+                    .unwrap_or(Value::Const(Const::Int(0)));
+                self.b.emit1(
+                    synthetic_span(),
+                    res,
+                    InstrKind::Conv {
+                        op: ConvOp::FToS,
+                        val: v,
+                    },
+                )
+            }
+            Intrinsic::Carry => self.b.emit1(
+                synthetic_span(),
+                res,
+                InstrKind::FlagOp {
+                    op: FlagOp::Carry,
+                    arg: None,
+                },
+            ),
+            Intrinsic::GetRFlags => self.b.emit1(
+                synthetic_span(),
+                res,
+                InstrKind::FlagOp {
+                    op: FlagOp::GetRFlags,
+                    arg: None,
+                },
+            ),
+            Intrinsic::SetRFlags => {
+                let arg = args
+                    .first()
+                    .and_then(|a| a.expr.as_ref())
+                    .map(|e| self.eval(cx, e));
+                self.b.emit(
+                    synthetic_span(),
+                    InstrKind::FlagOp {
+                        op: FlagOp::SetRFlags,
+                        arg,
+                    },
+                );
+                Value::Const(Const::Int(0))
+            }
+            Intrinsic::GetRBP => {
+                // `GetRBP() -> U8 *` (the frame-pointer value).
+                let i8t = cx.module.types.intern(MirType::Int {
+                    bits: 8,
+                    signed: false,
+                });
+                let ptr = cx.mir_ptr(i8t);
+                self.b.emit1(
+                    synthetic_span(),
+                    ptr,
+                    InstrKind::FlagOp {
+                        op: FlagOp::GetRBP,
+                        arg: None,
+                    },
+                )
+            }
+        }
+    }
+
+    /// The bit-pattern word of a value in the `i64` domain (floats ride
+    /// the variadic vector as their bits; everything else rides its own
+    /// word).
+    fn float_bitcast(&mut self, cx: &mut Cx<'_, '_>, v: Value, target: TyId) -> Value {
+        let is_float_reg = match v {
+            Value::Reg(r) => {
+                let ty = self.b.func().vregs[r.index() as usize].1;
+                matches!(cx.module.types.get(ty), MirType::F64)
+            }
+            Value::Const(Const::Float(_)) => true,
+            _ => false,
+        };
+        if is_float_reg {
+            return self.b.emit1(
+                synthetic_span(),
+                target,
+                InstrKind::Conv {
+                    op: ConvOp::Bitcast,
+                    val: v,
+                },
+            );
+        }
+        v
+    }
+}
+
+/// The previous parameter's declared type for `lastclass`
+/// materialization (the recorded fallback: the argument list's own
+/// expressions are not visible at the default materialization site;
+/// for the corpus-observed forms the declared type and the passed
+/// argument's class coincide).
+fn arg_prev_sem_ty(params: &[holyc_frontend::sema::FunParam<'_>], j: usize) -> Option<TypeId> {
+    j.checked_sub(1).map(|k| params[k].ty)
+}
+
+/// The span of an optional expression (when it carries one).
+fn span_of_expr(e: Option<&Expr>) -> Option<Span> {
+    e.and_then(span_of)
+}

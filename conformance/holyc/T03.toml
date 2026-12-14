@@ -1,0 +1,11 @@
+# T3 — minimal executable test (M3 exec lane): full JIT pipeline, captured output.
+id = "T3"
+dialect = "holyC"
+kind = "exec"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/t03-nosc.hc"
+entry = "T3"
+expect_exit = 0
+expect_stdout = "cnt=2\n"

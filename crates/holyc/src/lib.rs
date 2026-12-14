@@ -30,3 +30,6 @@ pub mod conf;
 /// M1 parse-only driver (lex + parse + diagnostic rendering) shared by the
 /// CLI and the conformance harness.
 pub mod driver;
+/// M3 in-process JIT execution session (the full pipeline through the
+/// entry call, with captured host-service output).
+pub mod exec;

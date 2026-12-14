@@ -1,0 +1,14 @@
+# Deferred at M3: sema does not yet implement the scalar sub-integer
+# union view (`q.i16[2]` on an I64i — HC-D006 today); the corpus test needs
+# it (HC-TYP-05). Recorded gap, not faked.
+# T5 — minimal executable test (M3 exec lane): sub-integer union access (LE).
+id = "T5"
+dialect = "holyC"
+kind = "exec"
+targets = ["x86_64", "aarch64"]
+evidence = "source-derived"
+status = "deferred"
+source = "fixtures/t05-subint.hc"
+entry = "T5"
+expect_exit = 0
+expect_stdout = "a=ba98\nb=ba\nc=dc\nd=32\n"

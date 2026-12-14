@@ -307,9 +307,10 @@ impl Lexer {
         &self.opts
     }
 
-    /// Pushes a diagnostic from a sibling module (the parser records syntax
-    /// errors through this).
-    pub(crate) fn push_diagnostic(&mut self, d: Diagnostic) {
+    /// Pushes a diagnostic from a sibling module or pipeline stage (the
+    /// parser records syntax errors through this; the M3 lowering forwards
+    /// its diagnostics here, keeping one emission-ordered stream).
+    pub fn push_diagnostic(&mut self, d: Diagnostic) {
         let severity = d.severity();
         self.diagnostics.push(d);
         match severity {
@@ -1348,11 +1349,14 @@ impl Lexer {
         None
     }
 
-    /// `#assert expr` (HC-LEX-28): M1 parses the expression (syntax
-    /// diagnostics included); evaluation — and the `Assert Failed` warning
-    /// for false values — lands with M2. The evaluator consumes the
-    /// expression and stops *before* the stopping token, so returning
-    /// `None` yields the same token stream (`#assert 1;` leaves the `;`).
+    /// `#assert expr` (HC-LEX-28): parses the expression (syntax
+    /// diagnostics included), evaluates it with the constant-expression
+    /// engine, and warns (`HC-D061`, `AssertFailed`) when the value is
+    /// known-false. A non-constant condition evaluates to `None`: no
+    /// warning — the engine cannot conclude falsity, and inventing one
+    /// would fabricate semantics. The evaluator consumes the expression
+    /// and stops *before* the stopping token, so returning `None` yields
+    /// the same token stream (`#assert 1;` leaves the `;`).
     fn directive_assert(&mut self) -> Option<Token> {
         if self.at_eof() {
             // EOF returns as-is.
@@ -1361,7 +1365,16 @@ impl Lexer {
         // `#assert` does not enter condition mode: directive sentinels are
         // not produced here (a following `#endif` is processed as a
         // directive).
-        let _ = self.eval_const_expr();
+        if let Some(value) = self.eval_const_expr()
+            && !value.truthy()
+        {
+            let span = self.current_point_span();
+            self.diagnostics.push(Diagnostic::new(
+                DiagId::AssertFailed,
+                Some(span),
+                Vec::new(),
+            ));
+        }
         None
     }
 

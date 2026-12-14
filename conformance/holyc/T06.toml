@@ -1,0 +1,11 @@
+# T6 — minimal executable test (M3 exec lane): full JIT pipeline, captured output.
+id = "T6"
+dialect = "holyC"
+kind = "exec"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/t06-charconst.hc"
+entry = "T6"
+expect_exit = 0
+expect_stdout = "empty=0\nesc=A\n"

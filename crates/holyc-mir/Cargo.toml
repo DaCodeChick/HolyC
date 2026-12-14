@@ -8,5 +8,12 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+# The lowering pass consumes the frontend's AST and semantic analysis
+# (one semantic analyzer — MIR never re-resolves names or types).
+# The boundary rules (docs/01 §11) allow this arrow: only codegen and
+# the driver are forbidden dependents (workspace_boundaries.rs).
+holyc-frontend = { path = "../holyc-frontend" }
+
 [lints]
 workspace = true

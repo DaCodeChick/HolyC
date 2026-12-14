@@ -202,6 +202,11 @@ pub enum DiagId {
     /// Definition of a symbol declared `import`.
     DefineImportedSymbol,
 
+    // ---- T-class: target/capability ----
+    /// A `$$` address value patched at function granularity because
+    /// site-precise patching is unavailable for the construct.
+    DollarAddressConstrained,
+
     // ---- C-class: compiler-original ----
     /// An `#include` target could not be opened.
     IncludeOpen,
@@ -229,6 +234,10 @@ pub enum DiagId {
     /// A class type contains a value of itself, so its packed layout is
     /// not finite (implementation limitation).
     RecursiveClassLayout,
+    /// A constant-expression position cannot be resolved at compile
+    /// time (M3 lowering: the three-way const-eval outcome — an
+    /// unresolved or erroneous constant is diagnosed, never fabricated).
+    UnresolvedConstant,
 }
 
 // One table defines each diagnostic's stable code, class, severity, message,
@@ -513,6 +522,9 @@ diagnostics! {
     RecursiveClassLayout => code 9, class Compiler, severity Error,
         message "class type contains itself; its layout is not finite",
         condition "recursive class member layout (implementation limitation)";
+    UnresolvedConstant => code 10, class Compiler, severity Error,
+        message "constant expression could not be resolved",
+        condition "a constant-expression position cannot be resolved at compile time (M3 const-eval)";
     // Code 33 keeps its number from the original catalogue placement;
     // the condition was never emitted, so no `HC-D033` code ever became
     // externally visible. Static unions are a language construct this
@@ -521,6 +533,11 @@ diagnostics! {
     StaticUnionUnsupported => code 33, class Compiler, severity Error,
         message "static unions are not supported by this compiler",
         condition "static inline union variable declaration (implementation limitation)";
+
+    // ---- T-class: target/capability (HC-T001…) ----
+    DollarAddressConstrained => code 1, class Target, severity Warning,
+        message "'$$' address patch is function-granular on this target",
+        condition "'$$' used as a value where the patch-point mechanism resolves to the enclosing function's address rather than the exact use-site offset (capability-constrained; never silent)";
 }
 
 #[cfg(test)]

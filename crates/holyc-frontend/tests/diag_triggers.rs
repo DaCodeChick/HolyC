@@ -126,3 +126,21 @@ fn define_depth_trigger() {
     let ds = lex_ids_of("#define R R\nR");
     assert!(ds.contains(&DiagId::DefineDepthExceeded), "{ds:?}");
 }
+
+/// HC-D061 (`AssertFailed`): a known-false `#assert` warns; a true or
+/// non-constant condition does not.
+#[test]
+fn assert_failed_trigger() {
+    let ds = lex_ids_of("#assert 0;\n");
+    assert!(ds.contains(&DiagId::AssertFailed), "{ds:?}");
+    // Arithmetic that evaluates to false.
+    let ds = lex_ids_of("#assert 1 == 2;\n");
+    assert!(ds.contains(&DiagId::AssertFailed), "{ds:?}");
+    // A true condition: no warning.
+    let ds = lex_ids_of("#assert 1;\n");
+    assert!(!ds.contains(&DiagId::AssertFailed), "{ds:?}");
+    // A non-constant condition: the engine cannot conclude falsity —
+    // no warning (the disposition is documented on the emitter).
+    let ds = lex_ids_of("#assert x;\n");
+    assert!(!ds.contains(&DiagId::AssertFailed), "{ds:?}");
+}

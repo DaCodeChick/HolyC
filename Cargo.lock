@@ -297,6 +297,7 @@ name = "holyc"
 version = "0.0.0"
 dependencies = [
  "cranelift-jit",
+ "cranelift-module",
  "holyc-codegen",
  "holyc-frontend",
  "holyc-mir",
@@ -324,6 +325,9 @@ version = "0.0.0"
 [[package]]
 name = "holyc-mir"
 version = "0.0.0"
+dependencies = [
+ "holyc-frontend",
+]
 
 [[package]]
 name = "holyc-runtime"

@@ -80,6 +80,9 @@ pub struct Analysis<'a> {
     scope_records: Vec<ScopeRecord>,
     /// Deferred const-eval obligations (M3).
     deferred: Vec<Deferred<'a>>,
+    /// Non-forward class definitions in declaration order, with their
+    /// class records (retained for embedder-side layout queries).
+    class_decls: Vec<(ClassId, &'a ClassDecl)>,
 }
 
 impl<'a> Analysis<'a> {
@@ -223,6 +226,17 @@ impl<'a> Analysis<'a> {
             .filter(move |d| self.scope_records[d.scope.0 as usize].fun == Some(fun))
     }
 
+    /// The local declarations of the synthetic top-level (init)
+    /// statement chain: declarations inside top-level control-flow
+    /// statements (a `for`-init declaration, a nested block's
+    /// declarations). Unit-leading declarations are globals and never
+    /// appear here. Source order, matching the analysis walk.
+    pub fn init_local_decls(&self) -> impl Iterator<Item = &LocalDecl> {
+        self.local_decls
+            .iter()
+            .filter(move |d| self.scope_records[d.scope.0 as usize].fun.is_none())
+    }
+
     /// The recorded scope chain (all scopes ever opened, including
     /// function-body scopes popped during analysis).
     #[must_use]
@@ -236,6 +250,15 @@ impl<'a> Analysis<'a> {
     #[must_use]
     pub fn deferred(&self) -> &[Deferred<'a>] {
         &self.deferred
+    }
+
+    /// The non-forward class definitions in declaration order, paired
+    /// with their class records. The declaration provenance lets a
+    /// consumer (M3 const-eval) re-derive a deferred layout's member
+    /// list when the semantic pass could not publish it.
+    #[must_use]
+    pub fn class_decls(&self) -> &[(ClassId, &'a ClassDecl)] {
+        &self.class_decls
     }
 
     /// The resolution state of one type's array dimension: known,
@@ -277,8 +300,23 @@ impl<'a> Analysis<'a> {
     }
 
     /// Resolves a `sizeof`-shaped query: the size in bytes of
-    /// `root.member1.member2…` (`stars` adds pointer size at the end).
-    /// `None` when any step does not resolve.
+    /// `root.member1.member2…` (`stars` adds a pointer size at the end).
+    ///
+    /// # Contract
+    ///
+    /// - `None` when the root name does not denote a type, when any
+    ///   member step does not resolve, or when the *final* type has no
+    ///   published size (a deferred or erroneous class, an unspecified
+    ///   array dimension, the `Error` fallback).
+    /// - Intermediate classes on the path do **not** need published
+    ///   layouts: a member's *type* is a semantic fact recorded at
+    ///   declaration, independent of the containing class's offsets —
+    ///   `sizeof` of a member of a deferred class resolves whenever the
+    ///   member's own type does. (Offset queries gate on publication;
+    ///   see [`Self::offset_path`].)
+    /// - `stars > 0` returns the pointer size unconditionally (the
+    ///   `sizeof(T*)` shape); the star count itself is not validated
+    ///   against the root type.
     pub fn sizeof_path(&mut self, root: &str, members: &[String], stars: u8) -> Option<i64> {
         let mut cur = self.root_type(root)?;
         for m in members {
@@ -465,6 +503,15 @@ struct Analyzer<'a, 'lx> {
     scope_ids: Vec<ScopeId>,
     /// Constant-position obligations deferred to M3 const-eval.
     deferred: Vec<Deferred<'a>>,
+    /// Non-forward class definitions retained for the deferred-layout
+    /// completion pass (declaration order alone can defer a layout whose
+    /// inputs resolve later in the unit).
+    class_decls: Vec<(ClassId, &'a ClassDecl)>,
+    /// The layout completion pass is running: layout diagnostics are
+    /// suppressed (already reported at the declaration site) and layout
+    /// obligations are not re-recorded (the obligation table is rebuilt
+    /// from the fixpoint state).
+    completing: bool,
     /// The function currently being analyzed (scope provenance).
     cur_fun: Option<usize>,
     /// Cached common type ids.
@@ -508,6 +555,8 @@ impl Analyzer<'_, '_> {
             }],
             scope_ids: vec![ScopeId(0)],
             deferred: Vec::new(),
+            class_decls: Vec::new(),
+            completing: false,
             cur_fun: None,
             scopes: vec![Scope::root()],
             functions: Vec::new(),
@@ -635,6 +684,7 @@ pub fn analyze<'a>(unit: &'a Unit, lx: &mut Lexer) -> Analysis<'a> {
         local_decls: an.local_decls,
         scope_records: an.scope_records,
         deferred: an.deferred,
+        class_decls: an.class_decls,
     }
 }
 
@@ -645,6 +695,90 @@ impl<'a> Analyzer<'a, '_> {
         for stmt in &unit.stmts {
             self.top_level(stmt);
         }
+        // Deferred-layout completion: layouts deferred by declaration
+        // order (unresolved `$$=`, deferred dimensions, not-yet-complete
+        // member or base classes) are resolved against the now-complete
+        // symbol table, to a fixpoint.
+        self.complete_deferred_layouts();
+    }
+
+    /// Resolves deferred class layouts and array dimensions whose
+    /// constant inputs became available after the declaration-order
+    /// pass (the forward-class completion case: a class contained by
+    /// value in a layout declared earlier completes later, and the
+    /// containing layout must be re-laid out).
+    ///
+    /// The pass iterates to a fixpoint: each round resolves the array
+    /// dimensions that now fold and re-lays out every still-deferred
+    /// class; a round that publishes nothing ends it. The obligation
+    /// table is rebuilt afterwards: satisfied dimension obligations and
+    /// obligations of published classes are dropped; unresolved ones
+    /// remain for the M3 const-eval engine (which evaluates a superset
+    /// of the documented constant subset).
+    fn complete_deferred_layouts(&mut self) {
+        self.completing = true;
+        // Bound: each round either publishes at least one dimension or
+        // one class layout, or it ends; the class count bounds the rounds.
+        let rounds = self.class_decls.len() + 2;
+        for _ in 0..rounds {
+            let mut progress = false;
+            // 1. Array dimensions that fold against the complete table.
+            let dims: Vec<(TypeId, &'a Expr)> = self
+                .deferred
+                .iter()
+                .filter_map(|d| match d {
+                    Deferred::ArrayDim { ty, expr } => Some((*ty, *expr)),
+                    _ => None,
+                })
+                .collect();
+            for (ty, expr) in dims {
+                if let Some(c) = self.fold(expr) {
+                    let n = c.as_int();
+                    if n >= 0
+                        && matches!(
+                            self.store.get(ty),
+                            TypeDef::Array { deferred, .. } if deferred.is_some()
+                        )
+                    {
+                        self.store.set_array_dim(ty, n);
+                        progress = true;
+                    }
+                }
+            }
+            // 2. Re-lay out every still-deferred (not failed) class.
+            let targets: Vec<(ClassId, &'a ClassDecl)> = self
+                .class_decls
+                .iter()
+                .copied()
+                .filter(|&(cid, _)| {
+                    self.store
+                        .class(cid)
+                        .is_some_and(|ci| ci.layout_deferred && !ci.layout_failed)
+                })
+                .collect();
+            for (cid, cd) in targets {
+                if self.layout_and_apply(cid, cd) {
+                    progress = true;
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+        // Rebuild the obligation table: drop resolved dimension
+        // obligations and the obligations of published classes.
+        self.deferred.retain(|d| match d {
+            Deferred::ArrayDim { ty, .. } => matches!(
+                self.store.get(*ty),
+                TypeDef::Array { deferred, .. } if deferred.is_some()
+            ),
+            Deferred::MemberOffset { class, .. } => self
+                .store
+                .class(*class)
+                .is_some_and(|ci| ci.layout_deferred && !ci.layout_failed),
+            _ => true,
+        });
+        self.completing = false;
     }
 
     /// Registers the compiler-provided symbols in the root scope: float
@@ -813,9 +947,21 @@ impl<'a> Analyzer<'a, '_> {
             // An explicit dimension that does not fold is a deferred
             // const-eval obligation (M3): the interned type carries the
             // deferred identity, keeping such declarations distinct
-            // from each other and from a genuine `[]`.
+            // from each other and from a genuine `[]`. During layout
+            // completion the live deferred identity of the original
+            // obligation is reused (matched by element type and the
+            // dimension expression), so the obligation table keeps
+            // pointing at the live type across re-layouts.
+            let live = if dim.is_none() && d.count.is_some() && self.completing {
+                self.live_deferred_array(result, d.count.as_ref())
+            } else {
+                None
+            };
             let deferred = if dim.is_none() && d.count.is_some() {
-                Some(self.store.mint_deferred_dim())
+                Some(match live {
+                    Some((_, id)) => id,
+                    None => self.store.mint_deferred_dim(),
+                })
             } else {
                 None
             };
@@ -825,6 +971,7 @@ impl<'a> Analyzer<'a, '_> {
                 deferred,
             });
             if deferred.is_some()
+                && live.is_none()
                 && let Some(e) = &d.count
             {
                 self.deferred.push(Deferred::ArrayDim {
@@ -834,6 +981,33 @@ impl<'a> Analyzer<'a, '_> {
             }
         }
         result
+    }
+
+    /// The live deferred array type recorded for one dimension
+    /// declaration site during the original declaration-order pass
+    /// (matched by element type and the dimension expression's identity)
+    /// — the layout completion pass reuses it so obligation records and
+    /// re-laid-out member types stay the same type.
+    fn live_deferred_array(
+        &self,
+        elem: TypeId,
+        expr: Option<&'a Expr>,
+    ) -> Option<(TypeId, crate::sema::ty::DeferredId)> {
+        let expr_ptr = expr.map(|e| e as *const Expr as usize);
+        for d in &self.deferred {
+            if let Deferred::ArrayDim { ty, expr: de } = d
+                && let TypeDef::Array {
+                    elem: e2,
+                    dim: None,
+                    deferred: Some(id),
+                } = self.store.get(*ty)
+                && *e2 == elem
+                && expr_ptr == Some(*de as *const Expr as usize)
+            {
+                return Some((*ty, *id));
+            }
+        }
+        None
     }
 }
 
@@ -1282,9 +1456,17 @@ impl<'a> Analyzer<'a, '_> {
         linkage: Linkage,
         _sys_name: Option<&str>,
     ) -> Option<ClassId> {
-        let _ = linkage; // classes carry no per-binding linkage in M2.
         let name = cd.name.name.clone();
-        let is_union = cd.kind == ClassKind::Union;
+        // The bodyless forward-declaration form is documented only for
+        // the `extern`-family binding (`extern class Name;` — pointer
+        // references until the definition lands). A *bare* bodyless
+        // `class Name;` is not a language construct: gate the
+        // permissive parse form here rather than inheriting it as if it
+        // were a language rule (the extern path below stays open).
+        if cd.forward && !Self::extern_family(linkage) {
+            self.diag(DiagId::ExpectedLBrace, cd.name.span, Vec::new());
+            return None;
+        }
         // The bodyless forward-declaration form (`extern class Name;`):
         // there is no member list to lay out. The first registration
         // records the forward declaration (its layout state is deferred —
@@ -1319,16 +1501,6 @@ impl<'a> Analyzer<'a, '_> {
                     Some(existing)
                 }
             };
-        }
-        // Resolve the base class (a single base is supported; the parser
-        // rejects multiple bases).
-        let base = cd.base.as_ref().and_then(|b| self.class_id_of(b));
-        if let Some(b) = cd.base.as_ref().filter(|_| base.is_none()) {
-            self.diag(
-                DiagId::NotAClass,
-                b.span,
-                vec![Arg::Text(b.name.to_string())],
-            );
         }
         // Redefinition: an existing extern forward declaration is
         // silently upgraded by its definition; any other existing
@@ -1366,7 +1538,7 @@ impl<'a> Analyzer<'a, '_> {
                 let cid = self.store.add_class(ClassInfo {
                     name: name.clone(),
                     kind: cd.kind,
-                    base,
+                    base: None,
                     pre_type_name: cd.pre_type.as_ref().map(Self::ty_plain_name),
                     size: 0,
                     members: Vec::new(),
@@ -1380,6 +1552,43 @@ impl<'a> Analyzer<'a, '_> {
                 cid
             }
         };
+        // Retain the declaration for the deferred-layout completion pass
+        // (a layout deferred by declaration-order inputs — an unresolved
+        // `$$=`, a deferred dimension, a not-yet-complete member class —
+        // is re-laid out once its inputs resolve).
+        self.class_decls.push((cid, cd));
+        self.layout_and_apply(cid, cd);
+        Some(cid)
+    }
+
+    /// Resolves the base class, lays out the member list, and publishes
+    /// (or defers/fails) the class record — the shared tail of the
+    /// declaration path and the deferred-layout completion pass.
+    ///
+    /// During completion (``completing`` set) the pass is
+    /// diagnostic-silent: every condition it would report was already
+    /// reported at the declaration site, and the re-run must not
+    /// double-report.
+    ///
+    /// Returns whether the resulting layout is published (complete, no
+    /// failed or deferred inputs).
+    fn layout_and_apply(&mut self, cid: ClassId, cd: &'a ClassDecl) -> bool {
+        let name = self.store.class_name(cid).unwrap_or_default().to_string();
+        let is_union = cd.kind == ClassKind::Union;
+        // Resolve the base class (a single base is supported; the parser
+        // rejects multiple bases). The base is re-resolved per layout so
+        // a base that completed after this declaration (the forward
+        // class case) is picked up by the completion pass.
+        let base = cd.base.as_ref().and_then(|b| self.class_id_of(b));
+        if let Some(b) = cd.base.as_ref().filter(|_| base.is_none())
+            && !self.completing
+        {
+            self.diag(
+                DiagId::NotAClass,
+                b.span,
+                vec![Arg::Text(b.name.to_string())],
+            );
+        }
         // The base class seeds the running position for both kinds. A
         // base whose layout is not published propagates its state: a
         // deferred base (unresolved offsets, deferred dimensions, an
@@ -1423,28 +1632,31 @@ impl<'a> Analyzer<'a, '_> {
         self.store.pop_layout();
         // An offset computation overflowed somewhere without a
         // member-level span: reject at the declaration site.
-        if out.overflow {
+        if out.overflow && !self.completing {
             self.diag(
                 DiagId::ClassLayoutOverflow,
                 cd.name.span,
-                vec![Arg::Text(name.to_string())],
+                vec![Arg::Text(name.clone())],
             );
         }
         // Final size: the running position plus the accumulated negative
         // `$$=` offset. Implementation limitation: an overflowing total
         // is rejected rather than wrapped.
         let Some(size) = out.running.checked_add(out.neg_offset) else {
-            self.diag(
-                DiagId::ClassLayoutOverflow,
-                cd.name.span,
-                vec![Arg::Text(name.to_string())],
-            );
+            if !self.completing {
+                self.diag(
+                    DiagId::ClassLayoutOverflow,
+                    cd.name.span,
+                    vec![Arg::Text(name.clone())],
+                );
+            }
             if let Some(ci) = self.store.class_mut(cid) {
                 ci.layout_failed = true;
             }
-            return Some(cid);
+            return false;
         };
         if let Some(ci) = self.store.class_mut(cid) {
+            ci.base = base;
             ci.size = size;
             ci.members = out.members;
             ci.member_index = ci
@@ -1457,7 +1669,7 @@ impl<'a> Analyzer<'a, '_> {
             ci.layout_failed = out.failed || out.overflow;
             ci.layout_deferred = out.deferred;
         }
-        Some(cid)
+        !out.failed && !out.overflow && !out.deferred
     }
 
     /// The plain rendered name of a front type (`I64i union I64` →
@@ -1523,16 +1735,18 @@ impl<'a> Analyzer<'a, '_> {
                         match v.checked_neg() {
                             Some(neg) => out.neg_offset = out.neg_offset.max(neg),
                             None => {
-                                self.diag(
-                                    DiagId::ClassLayoutOverflow,
-                                    other_expr_span(e),
-                                    vec![Arg::Text(
-                                        self.store
-                                            .class_name(self_id)
-                                            .unwrap_or_default()
-                                            .to_string(),
-                                    )],
-                                );
+                                if !self.completing {
+                                    self.diag(
+                                        DiagId::ClassLayoutOverflow,
+                                        other_expr_span(e),
+                                        vec![Arg::Text(
+                                            self.store
+                                                .class_name(self_id)
+                                                .unwrap_or_default()
+                                                .to_string(),
+                                        )],
+                                    );
+                                }
                                 out.failed = true;
                             }
                         }
@@ -1552,11 +1766,17 @@ impl<'a> Analyzer<'a, '_> {
                             ClassMember::Var(p) => p.name.as_ref().map(|n| n.name.clone()),
                             _ => None,
                         });
-                        self.deferred.push(Deferred::MemberOffset {
-                            class: self_id,
-                            member: member.unwrap_or_default(),
-                            expr: e,
-                        });
+                        // During layout completion the original
+                        // obligation is already recorded (and rebuilt
+                        // from the fixpoint state); do not duplicate it.
+                        if !self.completing {
+                            self.deferred.push(Deferred::MemberOffset {
+                                class: self_id,
+                                member: member.unwrap_or_default(),
+                                expr: e,
+                            });
+                        }
+                        let _ = member;
                         out.deferred = true;
                     }
                 }
@@ -1609,11 +1829,13 @@ impl<'a> Analyzer<'a, '_> {
                     // break the containment (a self-referential pointer
                     // is legal).
                     if self.contains_layout_in_progress(ty, self_id) {
-                        self.diag(
-                            DiagId::RecursiveClassLayout,
-                            p.span,
-                            vec![Arg::Text(name.to_string())],
-                        );
+                        if !self.completing {
+                            self.diag(
+                                DiagId::RecursiveClassLayout,
+                                p.span,
+                                vec![Arg::Text(name.to_string())],
+                            );
+                        }
                         out.failed = true;
                         continue;
                     }
@@ -1627,11 +1849,13 @@ impl<'a> Analyzer<'a, '_> {
                         SizeProp::Known(size) => {
                             let Some(end) = off.checked_add(size) else {
                                 // Implementation limitation: no wrapped layout.
-                                self.diag(
-                                    DiagId::ClassLayoutOverflow,
-                                    p.span,
-                                    vec![Arg::Text(name.to_string())],
-                                );
+                                if !self.completing {
+                                    self.diag(
+                                        DiagId::ClassLayoutOverflow,
+                                        p.span,
+                                        vec![Arg::Text(name.to_string())],
+                                    );
+                                }
                                 out.failed = true;
                                 continue;
                             };
@@ -1673,7 +1897,8 @@ impl<'a> Analyzer<'a, '_> {
                         // resolution) or an erroneous class (diagnosed
                         // at its own declaration).
                         SizeProp::Failed => {
-                            let diagnose = !matches!(self.store.get(ty), TypeDef::Error)
+                            let diagnose = !self.completing
+                                && !matches!(self.store.get(ty), TypeDef::Error)
                                 && !matches!(self.store.get(ty), TypeDef::Class(_));
                             if diagnose {
                                 self.diag(
@@ -1873,6 +2098,7 @@ impl<'a> Analyzer<'a, '_> {
         self.scopes[0].bind(name.clone(), id);
         self.globals.push(GlobalInfo {
             name,
+            sym: id,
             ty,
             linkage,
             span: p.span,
@@ -3328,7 +3554,16 @@ impl<'a> Analyzer<'a, '_> {
         }
         // Resolve the builtin target and check the (variadic) call.
         match self.lookup(target).map(|id| self.sym(id)) {
-            Some(Symbol::Fun(idx)) => Val::of(self.functions[*idx].ret),
+            Some(Symbol::Fun(idx)) => Val {
+                // Record the resolution: the lowering lowers the
+                // implicit call exactly like an explicit variadic
+                // call to the builtin declaration.
+                call: Some(CallSem {
+                    target: CallTarget::Function(*idx),
+                    defaulted: Vec::new(),
+                }),
+                ..Val::of(self.functions[*idx].ret)
+            },
             _ => {
                 // Cannot happen: register_builtins binds both targets.
                 let _ = span;
@@ -3355,6 +3590,16 @@ impl<'a> Analyzer<'a, '_> {
             Expr::Ident(id) => match self.lookup(&id.name) {
                 Some(sid) => match self.sym(sid) {
                     Symbol::FloatConst { value } => Some(Const::Float(*value)),
+                    // The M3-extended constant subset: a constant-position
+                    // reference to a *folded global constant* folds.
+                    // Identity match on the global's own symbol — a
+                    // shadowing local (different identity) never folds
+                    // through this rule.
+                    Symbol::Var(_) => self
+                        .globals
+                        .iter()
+                        .find(|g| g.sym == sid)
+                        .and_then(|g| g.init_const),
                     _ => None,
                 },
                 None => None,

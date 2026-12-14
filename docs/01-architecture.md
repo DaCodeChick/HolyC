@@ -579,7 +579,7 @@ nothing in the workspace.
 | Crate | Contents | License | Key dependents |
 |-------|----------|---------|----------------|
 | `holyc` | CLI driver; JIT session; AOT pipeline orchestration; `#ifaot/#ifjit` mode plumbing | AGPL-3.0-only | — (binary) |
-| `holyc-frontend` | lexer+directives, parser, AST, sema, layout, diagnostics registry/rendering; `DialectSpec`, `CompilerOptions`, public `Diagnostic` type | AGPL-3.0-only | `holyc`, `holyc-mir` (types only) |
+| `holyc-frontend` | lexer+directives, parser, AST, sema, layout, diagnostics registry/rendering; `DialectSpec`, `CompilerOptions`, public `Diagnostic` type | AGPL-3.0-only | `holyc`, `holyc-mir` (M3: the lowering consumes the AST and the resolved Analysis tables — the frontend remains the sole resolver) |
 | `holyc-mir` | MIR build/desugar, passes, const-eval | AGPL-3.0-only | `holyc-codegen` |
 | `holyc-codegen` | Cranelift lowering, target capability table, asm-island stubs | AGPL-3.0-only | `holyc` |
 | `holy-asm` | **Holy Assembler** — an *independently usable* assembler library: x86-64 opcode tables (from `OpCodes.DD` semantics), encoder, two-pass fixups, byte-level goldens. Zero workspace dependencies (enforced by test); ISA backends are feature-gated so further instruction sets and a possible standalone CLI remain open | AGPL-3.0-only | `holyc-codegen` (feature-gated `asm-x86`) |

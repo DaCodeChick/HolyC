@@ -1,0 +1,11 @@
+# T4 — minimal executable test (M3 exec lane): packed layout, sizeof/offset.
+id = "T4"
+dialect = "holyC"
+kind = "exec"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/t04-packed.hc"
+entry = "T4"
+expect_exit = 0
+expect_stdout = "sz=11 off=1 9\n"

@@ -1,0 +1,11 @@
+# T24 — top-level execution (gap G1): no `main()`; the init block runs
+# on start-up (HC-STM-22 / F19). Executed through the default entry.
+id = "T24"
+dialect = "holyC"
+kind = "exec"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/t24-toplevel.hc"
+expect_exit = 0
+expect_stdout = "n=42\nfinal=45\n"

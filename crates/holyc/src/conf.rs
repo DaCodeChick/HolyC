@@ -19,14 +19,15 @@
 //! ```text
 //! id          = "SELFTEST-01"        # required; corpus ID verbatim for real tests
 //! dialect     = "holyC"              # holyC | zealc | both
-//! kind        = "command"            # command | unit | diag (M1) | sema (M2); later kinds M3+
+//! kind        = "command"            # command | unit | diag (M1) | sema (M2) | exec (M3)
 //! targets     = ["any"]              # x86_64 | aarch64 | any
 //! evidence    = "source-derived"     # source-derived | verified
 //! status      = "active"             # active | deferred | advisory
 //! command     = ["/bin/echo", "hi"]  # required for kind = "command"
 //! expect_exit = 0
 //! expect_stdout = "hi\n"             # optional; \n \" \\ escapes
-//! source      = "fixtures/x.hc"      # required for kind = unit|diag (manifest-dir relative)
+//! source      = "fixtures/x.hc"      # required for kind = unit|diag|sema|exec (manifest-dir relative)
+//! entry       = "T1"                 # optional; exec entry (default: __holyc_init)
 //! expect_diag = ["HC-D044"]          # diag: exact ordered IDs; unit: optional
 //! expect_diag_spans = ["3:1", "-"]   # optional: exact ordered `<line>:<col>` span starts (`-` = no span)
 //! ```
@@ -85,6 +86,9 @@ pub struct Manifest {
     pub expect_stdout: Option<String>,
     /// Source file for `kind = "unit"`/`"diag"` (manifest-directory relative).
     pub source: String,
+    /// Entry function for `kind = "exec"` (defaults to the synthetic
+    /// top-level init, `__holyc_init`).
+    pub entry: Option<String>,
     /// Expected diagnostic IDs in emission order (required for `diag`).
     pub expect_diag: Vec<String>,
     /// Expected diagnostic span starts in emission order (`<line>:<col>`;
@@ -150,6 +154,7 @@ pub fn parse_manifest(path: &Path) -> Result<Manifest, ManifestError> {
     let mut command = None;
     let mut expect_exit = None;
     let mut expect_stdout = None;
+    let mut entry = None;
     let mut source = None;
     let mut expect_diag = None;
     let mut expect_diag_spans = None;
@@ -200,6 +205,7 @@ pub fn parse_manifest(path: &Path) -> Result<Manifest, ManifestError> {
                 expect_stdout = Some(parse_string(&p, line_no, value)?);
             }
             "source" => source = Some(parse_string(&p, line_no, value)?),
+            "entry" => entry = Some(parse_string(&p, line_no, value)?),
             "expect_diag" => expect_diag = Some(parse_string_array(&p, line_no, value)?),
             "expect_diag_spans" => {
                 expect_diag_spans = Some(parse_string_array(&p, line_no, value)?)
@@ -240,6 +246,7 @@ pub fn parse_manifest(path: &Path) -> Result<Manifest, ManifestError> {
             key: "status",
         })?,
         command: command.unwrap_or_default(),
+        entry,
         expect_exit: expect_exit.unwrap_or(0),
         expect_stdout,
         source: source.unwrap_or_default(),
@@ -364,6 +371,15 @@ pub fn run_manifest(m: &Manifest, parse_only: bool) -> Outcome {
         }
         return run_parse_manifest(m);
     }
+    if m.kind == "exec" {
+        // The execution lane (M3): the full in-process JIT pipeline.
+        if parse_only {
+            return Outcome::Skipped(
+                "kind exec requires the default runner mode (not --parse-only)".into(),
+            );
+        }
+        return run_exec_manifest(m);
+    }
     if m.kind == "sema" {
         // The semantic lane (lex + parse + M2 sema) runs in the default
         // runner mode; `--parse-only` refuses it explicitly.
@@ -461,6 +477,62 @@ fn run_parse_manifest(m: &Manifest) -> Outcome {
         failures.push(format!(
             "diag spans: expected {:?}, got {:?}",
             m.expect_diag_spans, run.diag_spans
+        ));
+    }
+    if failures.is_empty() {
+        Outcome::Pass
+    } else {
+        Outcome::Fail(failures)
+    }
+}
+
+/// Runs one `kind = "exec"` manifest in-process: the full M3 pipeline
+/// (parse → sema → const-eval → MIR → codegen → JIT) with the captured
+/// host-service output; asserts the exit-status rule and, when present,
+/// the exact expected stdout.
+fn run_exec_manifest(m: &Manifest) -> Outcome {
+    if m.source.is_empty() {
+        return Outcome::Fail(vec!["exec test without `source`".into()]);
+    }
+    let manifest_dir = Path::new(&m.path)
+        .parent()
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    let source = manifest_dir.join(&m.source);
+    let Ok(text) = std::fs::read_to_string(&source) else {
+        return Outcome::Fail(vec![format!("cannot read source {}", source.display())]);
+    };
+    let dialect = match m.dialect {
+        DialectApp::HolyC => holyc_frontend::dialect::Dialect::HolyC,
+        DialectApp::ZealC => holyc_frontend::dialect::Dialect::ZealC,
+        // Differential execution manifests run the HolyC pass; ZealC
+        // deltas arrive with the differential suite (M6).
+        DialectApp::Both => holyc_frontend::dialect::Dialect::HolyC,
+    };
+    let run = crate::exec::exec_str(
+        &source.display().to_string(),
+        &text,
+        dialect,
+        m.entry.as_deref(),
+    );
+    let mut failures = Vec::new();
+    let code = run.exit_code();
+    if code != m.expect_exit {
+        failures.push(format!(
+            "exit: expected {}, got {} (diagnostics: {:?}, fatal: {:?})",
+            m.expect_exit, code, run.diagnostics, run.fatal
+        ));
+    }
+    if let Some(expected) = &m.expect_stdout {
+        let got = String::from_utf8_lossy(&run.output);
+        if &got != expected {
+            failures.push(format!("stdout: expected {expected:?}, got {got:?}"));
+        }
+    }
+    if !m.expect_diag.is_empty() && run.diag_ids != m.expect_diag {
+        failures.push(format!(
+            "diag: expected {:?}, got {:?}",
+            m.expect_diag, run.diag_ids
         ));
     }
     if failures.is_empty() {

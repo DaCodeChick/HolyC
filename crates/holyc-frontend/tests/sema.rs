@@ -1054,7 +1054,9 @@ fn extern_class_forward_declaration() {
     assert_eq!(size, Some(0));
 
     // A by-value member of an incomplete class defers the containing
-    // layout (the definition completes both).
+    // layout. It stays deferred while the member class is incomplete;
+    // the completion test below covers the case where the definition
+    // lands later in the unit and the dependent layout completes.
     expect_ids("extern class W;\nclass Hold { W w; };\n", &[]);
     let (_ds, hold) = analyze_with(
         "extern class W;\nclass Hold { W w; };\n",
@@ -1062,4 +1064,62 @@ fn extern_class_forward_declaration() {
         |an| an.layout_state("Hold"),
     );
     assert_eq!(hold, Some(ClassLayoutState::Deferred));
+}
+
+/// Dependent-layout completion: a class contained by value in a layout
+/// declared *earlier* completes when its definition lands later, and
+/// the containing layout is re-laid out and published (the
+/// aggregate-layout dependency completion — the semantic pass does not
+/// leave the containment permanently deferred just because the
+/// declaration order deferred it).
+#[test]
+fn dependent_layout_completes_after_forward_class() {
+    let src = "extern class W;\nclass Hold { W w; U8 tail; };\nclass W { U8 a; U8 b; };\n";
+    expect_ids(src, &[]);
+    let (_ds, (hold_state, hold_size, hold_tail_off, w_size)) =
+        analyze_with(src, CompileMode::Jit, |an| {
+            (
+                an.layout_state("Hold"),
+                an.class_size("Hold"),
+                an.offset_path("Hold", &["tail".to_string()]),
+                an.class_size("W"),
+            )
+        });
+    assert_eq!(hold_state, Some(ClassLayoutState::Complete));
+    assert_eq!(w_size, Some(2));
+    assert_eq!(hold_size, Some(3), "W(2) + tail(1), packed");
+    assert_eq!(hold_tail_off, Some(2));
+    // No layout obligations survive the completion.
+    let (_ds, deferred) = analyze_with(src, CompileMode::Jit, |an| an.deferred().len());
+    assert_eq!(deferred, 0);
+}
+
+/// Inheritance chains complete transitively: a derived class declared
+/// before its base's definition completes once the base lands.
+#[test]
+fn dependent_inherited_layout_completes() {
+    let src = "extern class B;\nclass D : B { U8 t; };\nclass B { U8 a; U8 b; };\n";
+    expect_ids(src, &[]);
+    let (_ds, (state, size, t_off)) = analyze_with(src, CompileMode::Jit, |an| {
+        (
+            an.layout_state("D"),
+            an.class_size("D"),
+            an.offset_path("D", &["t".to_string()]),
+        )
+    });
+    assert_eq!(state, Some(ClassLayoutState::Complete));
+    assert_eq!(size, Some(3), "base 2 + derived member 1");
+    assert_eq!(t_off, Some(2));
+}
+
+/// The bare bodyless class form (`class Name;` with no `extern`
+/// keyword) is not a language construct — only the documented
+/// `extern class Name;` forward declaration is. The permissive parse
+/// form is gated with a controlled diagnostic, not inherited as a
+/// language rule.
+#[test]
+fn bare_bodyless_class_gated() {
+    expect_ids("class Q;\n", &[DiagId::ExpectedLBrace]);
+    // The documented extern form remains accepted.
+    expect_ids("extern class Q;\nQ *q;\n", &[]);
 }

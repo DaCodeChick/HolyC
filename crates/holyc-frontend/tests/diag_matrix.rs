@@ -104,6 +104,13 @@ fn disposition(id: DiagId) -> Disposition {
         }
         NestingTooDeep => Disposition::Trigger(&["crates/holyc-frontend/tests/nesting_bounds.rs"]),
         AstDepthExceeded => Disposition::Trigger(&["crates/holyc-frontend/tests/ast_depth.rs"]),
+        AssertFailed => Disposition::Trigger(&["crates/holyc-frontend/tests/diag_triggers.rs"]),
+        // -- Triggered by the M3 MIR-lowering suite -------------------------
+        // The condition fires in the lowering pass (the frontend never
+        // emits the T-class or the M3 const-eval condition itself).
+        DollarAddressConstrained | UnresolvedConstant => {
+            Disposition::Trigger(&["crates/holyc-mir/tests/lower.rs"])
+        }
         // -- Deferred: no emitter in any current scope ---------------------
         OrgInFunAsm
         | MultipleOrg
@@ -126,13 +133,6 @@ fn disposition(id: DiagId) -> Disposition {
             milestone: "M4",
             reason: "SysTry()/SysUntry() header-form checking belongs to the \
                      M4 library-level exception work",
-        },
-        AssertFailed => Disposition::Deferred {
-            milestone: "M3",
-            reason: "#assert conditions are evaluated by the compile-time \
-                     expression engine; M3 is the execution milestone (the \
-                     obligation is recorded in research/notes/m2-audit-\
-                     remediation.md — the evaluation milestone stays M3)",
         },
         MissingFormatHeader => Disposition::Deferred {
             milestone: "unassigned",

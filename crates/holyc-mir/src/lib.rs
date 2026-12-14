@@ -45,3 +45,34 @@
 //! The rule of thumb: if the result is computable from operand values
 //! alone, it is layer 1 (MIR-representable); if it depends on *how* the
 //! previous operation was implemented, it is layer 2 (backend-only).
+//!
+//! # M3 status
+//!
+//! M3 lands the machine-independent IR ([`ir`]), its type lattice
+//! ([`ty`]), the function builder ([`build`]), the verifier
+//! ([`verify::verify`]), the deterministic inspection renderer ([`render`]),
+//! the compile-time evaluation engine ([`const_eval`]), and the
+//! AST+Analysis → MIR lowering ([`lower`]).
+//!
+//! The lowering consumes the frontend's existing semantic tables —
+//! identities, conversions, call targets, member identities, and
+//! deferred obligations. There is exactly one semantic analyzer; MIR
+//! lowering never re-resolves names, re-checks types, or re-walks
+//! declarations (`docs/01` §11: the frontend is the sole resolver).
+
+pub mod build;
+pub mod const_eval;
+pub mod ir;
+pub mod lower;
+pub mod render;
+pub mod ty;
+pub mod verify;
+
+pub use build::FnBuilder;
+pub use ir::{
+    Block, BlockId, CallTarget, CmpKind, CmpOp, Const, ConvOp, ExternRef, FlagOp, FloatBinOp,
+    FuncId, Global, GlobalInit, Instr, InstrKind, IntBinOp, Local, MirFunction, Module, Param,
+    PtrBinOp, StorageSlot, Term, VRegId, Value,
+};
+pub use ty::{FieldLayout, LowerTypeError, MirType, StructId, StructLayout, TyId, TypeCtx};
+pub use verify::{VerifyError, verify};

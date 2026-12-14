@@ -17,9 +17,12 @@ holyc-frontend = { path = "../holyc-frontend" }
 holyc-mir = { path = "../holyc-mir" }
 holyc-codegen = { path = "../holyc-codegen" }
 # Pinned + M0-verified backend (research/notes/backend-verification.md).
-# The JIT session lands with M3; the dependency is declared now so the pin
-# and the boundary/license rules are enforced from M0.
+# The JIT session lands with M3; the dependencies are declared now so the
+# pin and the boundary/license rules are enforced from M0. The M3 exec
+# session consumes cranelift-jit (builder/module) and cranelift-module
+# (the M0-verified `default_libcall_names` resolver) — both workspace-pinned.
 cranelift-jit = { workspace = true }
+cranelift-module = { workspace = true }
 thiserror = { workspace = true }
 
 # Lints: workspace defaults are repeated here (not inherited) because the
