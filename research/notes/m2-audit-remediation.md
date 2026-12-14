@@ -41,10 +41,13 @@ What the language actually supports (reference: `Compiler/PrsVar.HC`,
   (`size += neg_offset`, reference `PrsStmt.HC`), so
   `class A { U8 a; $$=-1; U8 b; }` does not underflow the size — the final
   size is `checked_add`-verified and HC-C008 fires on real overflow only.
-- Sub-integer scalar spellings (`U8i`, `I64i`, `F32`, …) are **not** built-in
-  language types in this implementation; the embedder-declared union classes
-  with a front-type retype provide the same acceptance path. `I64`/`U64`/`F32`
-  themselves are declared that way by the driver, not by sema.
+- The seventeen built-in scalar names **are** language built-ins — including
+  the sub-integer spellings `U8i`, `I8i`, `I16i`, `U16i`, `I32i`, `U32i`,
+  `I64i`, `U64i`, `F64i` (see `sema/ty.rs`'s built-in table). The plain
+  kernel-namespace spellings `I64`/`U64`/`F32` (without the `i`) are **not**
+  built-ins; in the reference they are embedder-declared sub-integer union
+  classes, and the front-type retype form provides the same acceptance path
+  here.
 
 Implementation changes:
 
@@ -238,7 +241,7 @@ M2 sema-scope gates and where each is verified (parse-only = M1 parser lane;
 | HC-TYP-16 | classes as members/params | sema tests (`nested_*`) |
 | HC-TYP-17 | unions overlay + static rejection | HC-TYP-17 manifest (acceptance) + Area 1 tests |
 | HC-TYP-18 | `$$=` offset control | sema tests (incl. negative, deferred) |
-| HC-TYP-19 | constant dimensions; no array params | HC-TYP-19 manifest + `diag_triggers.rs` (parser) |
+| HC-TYP-19 | constant dimensions; no array params | HC-TYP-19 manifest + `parser_snapshots.rs` (ArrayParameter identity) |
 | HC-TYP-20..23 | typedefs, enums, pointers, refs | sema tests; HC-TYP-14/18 manifests |
 | HC-FUN-01/02 | function declarations, overloading absent | sema tests |
 | HC-FUN-03 | default args, empty slots | HC-FUN-03 manifest (`fixtures/defaults.hc`) |
@@ -247,7 +250,7 @@ M2 sema-scope gates and where each is verified (parse-only = M1 parser lane;
 | HC-FUN-12 | AOT linkage/export | **deferred to M5** (AOT patch table has no sema surface) |
 | HC-FUN-13 | extern declared once | HC-FUN-13 manifest + `audit_diagnostic_regressions` |
 | HC-FUN-14 | import in JIT mode | HC-FUN-14 manifest (HC-D017) |
-| HC-FUN-15 | kernel paths | **justified deferral** (see below) |
+| HC-FUN-15 | `$$Fs->`/`$$Gs->` system-symbol paths | **justified deferral** (see below) |
 | HC-FUN-16..20 | call semantics, implicit calls, top-level stmts | sema tests + HC-TYP-09 |
 | HC-FUN-21 | return completion — **no such diagnostics exist** | HC-FUN-21 manifest: clean run asserted |
 | HC-EXP-01..09 | precedence/associativity lexing+parse | M1 parse-only lane + parser snapshots |
@@ -301,7 +304,8 @@ M2 sema-scope gates and where each is verified (parse-only = M1 parser lane;
   source-observable behavior; no gate can honestly assert it. The fixture
   anchors the ZealC pipeline on the adjacent observable union front-type
   spelling; the lane reports it as skipped-advisory.
-- **HC-FUN-15 deferral recorded** (kernel paths — see Area 5 deferrals).
+- **HC-FUN-15 deferral recorded** (system-symbol paths — see Area 5
+  deferrals).
 - **Per-diagnostic identity triggers**: `tests/diag_triggers.rs` asserts
   identity-emitting triggers for 21 previously untriggered conditions
   (HC-D008/015/043/046–056/063/064, HC-C004/005, include/define depth), and
@@ -318,14 +322,17 @@ M2 sema-scope gates and where each is verified (parse-only = M1 parser lane;
 
 ### F15 — HC-FUN-15 justified deferral
 
-HC-FUN-15 concerns kernel-internal calling conventions (register-parameter
-kernel stubs, `BSP`/`CPL`-style entry shapes) that only exist in the kernel
-sources under `../TempleOS/Kernel`. M2's dialect has no kernel entry-point
-spelling, no kernel object format, and no backend; the conformance corpora
-mark these paths as kernel-file-only. Implementing speculative stubs would be
-untestable fabrication. Deferral recorded in the diagnostic matrix and in the
-roadmap notes; the first milestone that can validate any part of it is M6
-(codegen with the kernel ABI decided).
+HC-FUN-15 concerns the `$$Fs->name` / `$$Gs->name` system-symbol paths: a
+dollar-symbol reference resolved through the kernel's `Fs->hash_table` at
+run time. This is a **runtime dependency**, not a compile-time surface: the
+corpora record that `$$Fs`/`$$Gs` require the TempleOS kernel's hash tables
+to exist. M2 has no runtime, no kernel state, and the dollar-symbol token
+(`$$` in expressions) is recorded for M3 materialization only; there is no
+honest sema-level behavior to implement or test without the runtime. The
+eventual implementation responsibility is the runtime/embedder boundary: the
+JIT load-time symbol resolution (M3 embedder hook) binds `Fs`/`Gs` and the
+dollar-symbol path resolves through the embedder-provided system table.
+Deferral recorded here and in the diagnostic matrix.
 
 ## Area 6 — Documentation and source cleanup (F14, F16)
 
@@ -346,8 +353,9 @@ roadmap notes; the first milestone that can validate any part of it is M6
 - Registry count reconciled to **74 (64 Language + 10 Compiler)** in
   `docs/01-architecture.md` and `docs/04-roadmap.md`; codes 9/16/33/67/68
   recorded as reserved.
-- **`..` vs `...` corpus discrepancy recorded** (in this record and in
-  `research/notes/m2-implementation.md`): `research/holyc/conformance/04-statements.md`
+- **`..` vs `...` corpus discrepancy recorded** (in this record and, as of
+  the second pass, in `research/notes/m2-implementation.md`):
+  `research/holyc/conformance/04-statements.md`
   documents `case lo..hi` with two dots, but the reference lexer produces
   `TK_DOT_DOT` for `..` and `TK_ELLIPSIS` for `...`, and `PrsStmt.HC` consumes
   `TK_ELLIPSIS` for case ranges. The verified three-dot behavior
@@ -407,3 +415,186 @@ were treated as read-only; `git status` in those trees is untouched.
    any future alignment-affecting feature must re-derive them.
 5. `MissingFormatHeader`/`FeatureNotImplemented` have no triggering surface
    yet; their matrix disposition is "unassigned" rather than milestone-attributed.
+
+---
+
+# Second pass — targeted remediation of the re-audit (N-1…N-7, O-1…O-3)
+
+The re-audit of `89a3fbe` verified the original union/switch/diagnostic
+corrections and raised seven numbered findings (N-1…N-7) plus two
+observations (O-1…O-3). This section records every correction, its
+regression test, and the executed verification. All changes remain
+uncommitted; M3 was not started.
+
+## N-1 / O-2 — deferred and erroneous layout propagation
+
+**Correction.** Deferred/erroneous layouts now propagate transitively
+through every by-value containment path, and the distinction is enforced
+by the semantic API rather than by a flag consumers must remember to
+consult:
+
+- `TypeStore::size_of` returns `None` for classes whose layout is not
+  published (`ClassInfo::is_publishable`: complete, not failed, not
+  deferred, not an `extern class`), so provisional sizes cannot leak
+  through the size query at any depth.
+- `MemberInfo::size` is `Option<i64>`: a member whose type has a deferred
+  input (deferred dimension, deferred/`extern` member class) records
+  `None` — the provisional number is never stored — and marks the
+  containing layout deferred. A deferred member no longer makes the class
+  *erroneous*; it stays a deferred obligation (the `Deferred::ArrayDim`
+  record names the type; `dim_state` reports `Deferred(expr)`).
+- `ClassInfo::size` is `pub(crate)`; the only public readers are
+  `published_size()` and the `Analysis` queries (`class_size` now returns
+  `None` unless published).
+- Inheritance propagates the base's state: a deferred base defers the
+  derived layout, an erroneous base fails it (the base-extent guess of
+  `0` is gone).
+- Anonymous nested unions merge the sub-list's `failed`/`overflow`/
+  `deferred` flags into the enclosing list.
+- Member access records `MemberSem::offset` as `MemberOffset::{Known,
+  Deferred, Erroneous}` — the state rides with the value.
+- `offset()`/`sizeof` fold only through published classes; `sizeof` of a
+  deferred layout folds to nothing **without** a diagnostic (an
+  obligation, not an error). `offset_path`/`sizeof_path` queries return
+  `None` on any unpublished path.
+- New public query `Analysis::size_state(ty) -> SizeState`
+  (`Known`/`Deferred`/`Unspecified`/`Erroneous`) propagates through
+  array element types and dimensions and class membership; pointers break
+  the dependency (a pointer is always `Known(8)`).
+- `Analysis::class_type(name)` exposes the interned class type without
+  mutating the store (`TypeStore::class_types` is filled at registration).
+
+**Regression tests** (`tests/sema.rs`, `tests/sema_sem.rs`):
+`deferred_layout_propagation_transitive` (deferred dimension → L3 → L2 →
+L1 and an inheriting class all `Deferred`; the pointer-member class stays
+`Complete`; sizes publish only for the pointer class; exactly one
+`ArrayDim` obligation remains), `deferred_queries_publish_nothing`
+(`sizeof`/`offset` paths resolve to nothing, no diagnostics, member size
+state `Deferred`), `erroneous_layout_propagation` (undefined-size member
+diagnosed once; containing class and inheriting class `Erroneous`, no
+size), `deferred_member_offset_state` (`MemberOffset::Deferred` on the
+access), `size_state_query_propagates`.
+
+## N-2 — recursive containment and the negative-offset accumulator
+
+**Correction.**
+
+- Recursive by-value containment is detected through array element
+  chains (`contains_layout_in_progress` walks `Array` element types;
+  pointers and function pointers break containment): `class A { A a[2]; };`
+  emits HC-C009 `RecursiveClassLayout` and the layout is `Erroneous` —
+  no zero-size layout is published. Multidimensional arrays
+  (`M m[2][3]`) and nested anonymous records behave identically;
+  self-referential pointers (`class N { N *next; };`) are legal (size 8).
+- The extreme negative explicit-offset path: the `i64::MIN` magnitude
+  (reachable because integer literals wrap) previously saturated the
+  accumulator to `i64::MAX`, which could fabricate a published layout.
+  It now emits HC-C008 `ClassLayoutOverflow` at the offset expression and
+  fails the layout; union-extent arithmetic uses `checked_sub`/
+  `checked_add` with a class-level overflow diagnostic instead of
+  saturating advances.
+
+**Regression tests**: `recursive_containment_through_arrays`,
+`extreme_negative_offset_rejected` (HC-C008, `Erroneous`, no published
+size; a legal `$$=-4` still lays out clean).
+
+## N-3 — resolved identifier identities
+
+**Correction.** Every resolved identifier use now records its declaration
+identity in the expression semantic table: `ExprSem::ident` carries
+`ResolvedIdent::{Var(SymId), Fun(index), Class(ClassId), FloatConst,
+Intrinsic(Intrinsic)}`. Declaration information stays queryable:
+`Analysis::ident_sem(id)`, `Analysis::symbol(sym) -> &Symbol`,
+`Analysis::global(i)`, plus the existing function/class/local-decl
+accessors. M3 reads the identity from the table and never repeats
+scope-chain name resolution. Macro-expanded identifiers resolve like
+ordinary ones (expansion is scan-time; sema sees the expanded tokens and
+records each).
+
+**Regression tests**:
+`identifier_identities_resolve_to_declarations` (global vs same-named
+local vs parameter vs extern global vs function vs intrinsic vs float
+constant — each use resolves to its own declaration, queryable and
+distinct), `shadowed_names_resolve_to_distinct_declarations`,
+`macro_expanded_identifiers_resolve`.
+
+## O-1 — conversion representation
+
+**Correction.** `conv_for` completed for the 64-bit-word value model
+with no conventional-C restrictions: a word type (pointer, function
+pointer, class, array) on either side of an assignment/argument/`return`
+use site records `ConvKind::AsIs` when the representations are identical
+(pointer↔pointer, pointer↔integer — demanded but M3 may emit no
+operation; deliberately distinct from `conv: None`, which means no
+conversion at all) and `ConvKind::Reinterpret` when widths differ
+(class→integer and similar). Scalar↔scalar keeps the
+extend/truncate/float-int rules.
+
+**Regression tests**: `word_model_conversions` (pointer→pointer and
+pointer→integer record `AsIs`; class→integer records `Reinterpret`);
+the existing `same_type_needs_no_conversion` keeps the `None` semantics
+pinned.
+
+## O-3 — bodyless `extern class X;` forward declarations
+
+**Correction.** The parser accepts the documented bodyless form
+(`ClassDecl::forward`; a braced empty body `class E {};` remains a real
+zero-size definition). Sema: the first registration records the forward
+declaration (`is_extern`, layout state `Deferred` — pointer uses valid,
+by-value use defers the containing layout); a later definition upgrades
+it silently; a repeat forward declaration (or one after a definition) is
+`Redefinition` and never overwrites the existing record.
+
+**Regression tests**: parser unit test `bodyless_forward_class`;
+`tests/sema.rs::extern_class_forward_declaration` (pointer use before
+completion clean; silent upgrade to `Complete`/size 1; both conflicting
+orderings emit HC-D035 with the definition standing; `class E {};`
+`Complete`/size 0; by-value member of an incomplete class defers the
+containing layout).
+
+## N-4…N-7 — documentation corrections (verified against the files)
+
+- **N-4**: the Area 1 claim is corrected — the seventeen built-in names
+  (verified against `sema/ty.rs`'s `BUILTIN_TYPES`) **include** `U8i`,
+  `I64i` and the rest of the sub-integer spellings; the plain
+  `I64`/`U64`/`F32` kernel spellings are the non-built-ins.
+- **N-5**: the HC-FUN-15 section is corrected — the gate concerns
+  `$$Fs->name`/`$$Gs->name` system-symbol paths resolved through the
+  kernel's hash table (verified against
+  `research/holyc/conformance/05-functions.md` and `07-architecture.md`),
+  a runtime dependency; the deferral reason and the eventual
+  implementation responsibility (JIT load-time/embedder system-table
+  resolution, M3 boundary) are recorded.
+- **N-6**: the HC-TYP-19 row now points at the actual trigger location,
+  `parser_snapshots.rs` (the `ArrayParameter` identity assertion —
+  verified at its current line), not `diag_triggers.rs`.
+- **N-7**: the two-dot discrepancy is now recorded in
+  `research/notes/m2-implementation.md` (switch-statement bullet), so
+  the record's claim of where it lives is accurate.
+- The four remaining historical reference annotations were removed from
+  production source (`diag/ids.rs` ×2, the `defined` token-accounting
+  notes in `lexer/mod.rs`, `parser/mod.rs`, and `parser/ast.rs`); the
+  behavior and the recorded decisions are unchanged, and a full-tree
+  sweep confirms no reference-compiler annotations remain.
+
+## Verification (executed)
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo check --workspace --all-targets --locked` | clean |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 0 warnings |
+| `cargo test --workspace --locked` (debug) | 329 passed, 0 failed |
+| `cargo test --workspace --release --locked` | 329 passed, 0 failed |
+| `RUSTDOCFLAGS="-D warnings" cargo doc` (public + private items) | clean |
+| `holyc-conformance conformance/holyc --parse-only` | 9 passed, 0 failed |
+| `holyc-conformance conformance/sema` | 24 passed, 0 failed, 1 skipped (advisory) |
+| `holyc-conformance conformance/selftest` | 3 passed, 0 failed, 1 skipped |
+| CLI probes: `extern class Q;` + pointer use (exit 0); `class A { A a[2]; };` (HC-C009, exit 1); deferred `sizeof` (no diagnostic, exit 0); `$$=` i64::MIN (HC-C008, exit 1) | as recorded |
+| `scripts/check-final-newline.sh` | ok |
+| `../TempleOS`, `../ZealOS`, `research/holyc/` | untouched (`git status` clean) |
+
+M1's recursion/structural-depth guarantees are untouched (the depth and
+nesting suites pass unchanged); no new diagnostics were introduced, so
+the 74-condition registry and its trigger/deferral matrix stand as
+recorded.

@@ -253,11 +253,14 @@ pub struct MemberInfo {
     pub ty: TypeId,
     /// Byte offset within the class (can be negative under `$$=`).
     pub offset: i64,
-    /// Total element count for array members (`None`: scalar or
-    /// unspecified).
+    /// Total element count for array members (`None`: scalar,
+    /// unspecified, or deferred).
     pub dim: Option<i64>,
-    /// Total member size including array dimensions.
-    pub size: i64,
+    /// Total member size including array dimensions — concrete **only**
+    /// when the member's size is a published fact. `None`: the size is
+    /// unknown (a deferred constant input or an erroneous layout);
+    /// provisional numbers are never stored here.
+    pub size: Option<i64>,
     /// Reflective metadata clauses (`format "..."`, `data expr`).
     pub meta: Vec<crate::parser::ast::MemberMeta>,
 }
@@ -277,8 +280,10 @@ pub struct ClassInfo {
     /// defaults and deferred reflection (architecture §13.6).
     pub pre_type_name: Option<Box<str>>,
     /// Total packed size in bytes (after the final negative-offset
-    /// adjustment).
-    pub size: i64,
+    /// adjustment). Meaningful **only** for a publishable layout (see
+    /// [`ClassInfo::published_size`]); provisional numbers of deferred
+    /// layouts are internal state, never a published fact.
+    pub(crate) size: i64,
     /// Members in declaration order (anonymous nested unions are
     /// flattened; their members share the enclosing union base).
     pub members: Vec<MemberInfo>,
@@ -301,6 +306,26 @@ impl ClassInfo {
     pub fn member(&self, name: &str) -> Option<&MemberInfo> {
         self.member_index.get(name).map(|&i| &self.members[i])
     }
+
+    /// Whether this class's layout is published: complete, with no
+    /// failed or deferred inputs and not an `extern class` forward
+    /// declaration.
+    #[must_use]
+    pub const fn is_publishable(&self) -> bool {
+        !self.layout_failed && !self.layout_deferred && !self.is_extern
+    }
+
+    /// The published size in bytes — `Some` only for a publishable
+    /// layout ([`ClassInfo::is_publishable`]). Deferred and erroneous
+    /// layouts never expose a size.
+    #[must_use]
+    pub const fn published_size(&self) -> Option<i64> {
+        if self.is_publishable() {
+            Some(self.size)
+        } else {
+            None
+        }
+    }
 }
 
 /// The interned type store: types and classes live here.
@@ -310,6 +335,9 @@ pub struct TypeStore {
     intern: HashMap<TypeDef, TypeId>,
     classes: Vec<ClassInfo>,
     class_index: HashMap<Box<str>, ClassId>,
+    /// The interned `TypeDef::Class` identity for each class (parallel
+    /// to `classes`), so class-name queries never mutate the store.
+    class_types: Vec<TypeId>,
     /// Classes whose layout is currently being computed (recursion guard).
     in_progress: Vec<ClassId>,
     /// Deferred-dimension identities minted so far.
@@ -353,8 +381,13 @@ impl TypeStore {
         &self.types[id.0 as usize]
     }
 
-    /// The size of a type in bytes, or `None` for types with no defined
-    /// size (unspecified-dimension arrays, `Error`).
+    /// The size of a type in bytes, or `None` when the size is not a
+    /// published fact: classes with deferred/erroneous layouts and
+    /// `extern class` forward declarations, arrays with unspecified or
+    /// deferred dimensions, element types without a size, and `Error`.
+    /// Deferred inputs propagate transitively (a class containing a
+    /// deferred member is itself deferred — its members could not have
+    /// published sizes); pointers break the dependency.
     #[must_use]
     pub fn size_of(&self, id: TypeId) -> Option<i64> {
         match self.get(id) {
@@ -364,14 +397,7 @@ impl TypeStore {
                 let n = (*dim)?;
                 Some(self.size_of(*elem)?.checked_mul(n)?)
             }
-            TypeDef::Class(c) => {
-                let info = self.class(*c)?;
-                if info.layout_failed {
-                    None
-                } else {
-                    Some(info.size)
-                }
-            }
+            TypeDef::Class(c) => self.class(*c)?.published_size(),
             TypeDef::FunPtr { .. } => Some(PTR_SIZE),
             TypeDef::Error => None,
         }
@@ -388,8 +414,16 @@ impl TypeStore {
         if !info.name.is_empty() {
             self.class_index.insert(info.name.clone(), id);
         }
+        let ty = self.intern(TypeDef::Class(id));
+        self.class_types.push(ty);
         self.classes.push(info);
         id
+    }
+
+    /// The interned type identity denoted by a class.
+    #[must_use]
+    pub fn class_type(&self, id: ClassId) -> TypeId {
+        self.class_types[id.0 as usize]
     }
 
     /// The class record for `id`.

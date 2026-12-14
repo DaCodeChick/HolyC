@@ -224,11 +224,10 @@ pub enum DiagId {
     /// [`CompilerOptions::max_ast_depth`]: crate::dialect::CompilerOptions::max_ast_depth
     AstDepthExceeded,
     /// Class layout size computation overflowed the representable range
-    /// (implementation limitation: the reference compiler had no guard).
+    /// (implementation limitation).
     ClassLayoutOverflow,
     /// A class type contains a value of itself, so its packed layout is
-    /// not finite (implementation limitation: the reference compiler had
-    /// no guard and miscompiled the input).
+    /// not finite (implementation limitation).
     RecursiveClassLayout,
 }
 

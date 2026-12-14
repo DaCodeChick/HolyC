@@ -11,7 +11,7 @@ use holyc_frontend::lexer::Lexer;
 use holyc_frontend::parser::Parser;
 use holyc_frontend::sema::{
     self, CallTarget, ClassLayoutState, Const, ConvKind, Deferred, DimState, ExprSemId, Intrinsic,
-    ValueCategory,
+    Linkage, MemberOffset, ResolvedIdent, SizeState, ValueCategory,
 };
 
 /// Parses, analyzes, and hands both the analysis and the parsed unit to
@@ -246,17 +246,17 @@ fn member_identity_through_inheritance() {
             let a_id = an.type_store().class_by_name("A").expect("class A");
             let b_id = an.type_store().class_by_name("B").expect("class B");
             // `bb.b`: found in the base class A, offset 1 within A.
-            let (base_m, derived_m) = if members[0].offset == 1 {
+            let (base_m, derived_m) = if members[0].offset == sema::MemberOffset::Known(1) {
                 (members[0], members[1])
             } else {
                 (members[1], members[0])
             };
             assert_eq!(base_m.class, a_id, "`b` resolves in its declaring class");
-            assert_eq!(base_m.offset, 1);
+            assert_eq!(base_m.offset, sema::MemberOffset::Known(1));
             // `bb.c`: declared in B, absolute offset after A's 9-byte
             // extent.
             assert_eq!(derived_m.class, b_id);
-            assert_eq!(derived_m.offset, 9);
+            assert_eq!(derived_m.offset, sema::MemberOffset::Known(9));
             let a = an.class("A").expect("class A");
             assert_eq!(&*a.members[base_m.member].name, "b");
             let b = an.class("B").expect("class B");
@@ -436,4 +436,323 @@ fn scope_chain_parents() {
         }
         assert!(depth >= 3, "function + two blocks nested");
     });
+}
+
+// ---------------------------------------------------------------------------
+// Second-pass remediation: resolved identifier identities (N-3)
+// ---------------------------------------------------------------------------
+
+/// Every resolved identifier use records its declaration identity, so
+/// M3 never repeats scope-chain name resolution: identically spelled
+/// names in different scopes resolve to *distinct* declarations, and
+/// each use resolves to the correct one.
+#[test]
+fn identifier_identities_resolve_to_declarations() {
+    use holyc_frontend::parser::ast::{Expr, Stmt};
+    with_unit(
+        "I64i x;\n\
+extern I64i ext;\n\
+I64i Target(I64i a) { return a; }\n\
+I64i f(I64i p) {\n\
+    I64i x;\n\
+    x = p + ext;\n\
+    return Target(1);\n\
+}\n\
+U0 g() { GetRBP; pi; Target; }\n",
+        |an, unit| {
+            // Collect every identifier use with its recorded identity.
+            fn walk<'a>(
+                an: &sema::Analysis,
+                e: &'a Expr,
+                out: &mut Vec<(&'a holyc_frontend::parser::ast::Ident, ResolvedIdent)>,
+            ) {
+                if let Expr::Ident(id) = e
+                    && let Some(id_sem) = an.expr_identity(e).and_then(|id| an.ident_sem(id))
+                {
+                    out.push((id, id_sem));
+                }
+                for child in children(e) {
+                    walk(an, child, out);
+                }
+            }
+            fn children(e: &Expr) -> Vec<&Expr> {
+                use holyc_frontend::parser::ast::*;
+                let mut v = Vec::new();
+                match e {
+                    Expr::Unary { expr, .. }
+                    | Expr::Cast { expr, .. }
+                    | Expr::PostIncDec { expr, .. } => v.push(expr.as_ref()),
+                    Expr::Binary { lhs, rhs, .. } => {
+                        v.push(lhs);
+                        v.push(rhs);
+                    }
+                    Expr::Assign { target, value, .. } => {
+                        v.push(target);
+                        v.push(value);
+                    }
+                    Expr::Call { callee, args, .. } => {
+                        v.push(callee.as_ref());
+                        v.extend(args.iter().filter_map(|a| a.expr.as_ref()));
+                    }
+                    Expr::Index { base, index, .. } => {
+                        v.push(base.as_ref());
+                        v.push(index.as_ref());
+                    }
+                    Expr::Member { base, .. } => v.push(base.as_ref()),
+                    Expr::InitList { items, .. } => v.extend(items.iter()),
+                    Expr::ImplicitCall { fmt, args, .. } => {
+                        v.push(fmt.as_ref());
+                        v.extend(args.iter().filter_map(|a| a.expr.as_ref()));
+                    }
+                    Expr::SizeOf { target, .. } => v.push(target.as_ref()),
+                    Expr::Offset { target, .. } => v.push(target.as_ref()),
+                    _ => {}
+                }
+                v
+            }
+            let mut idents = Vec::new();
+            for st in &unit.stmts {
+                if let Stmt::FunDecl(fd) = st
+                    && let Some(b) = &fd.body
+                {
+                    for s in &b.stmts {
+                        if let Stmt::Expr { expr, .. } = s {
+                            walk(an, expr, &mut idents);
+                        }
+                        if let Stmt::Return { value: Some(e), .. } = s {
+                            walk(an, e, &mut idents);
+                        }
+                    }
+                }
+            }
+            let find = |name: &str| -> Vec<ResolvedIdent> {
+                idents
+                    .iter()
+                    .filter(|(i, _)| &*i.name == name)
+                    .map(|(_, r)| *r)
+                    .collect()
+            };
+
+            // The two identically spelled `x` names: inside `f`, the
+            // use `x = …` reads the *local* — it resolves to the
+            // function-local declaration, not the global.
+            let locals: Vec<_> = idents
+                .iter()
+                .filter(|(i, r)| &*i.name == "x" && matches!(r, ResolvedIdent::Var(_)))
+                .collect();
+            assert!(!locals.is_empty(), "the local `x` use resolves");
+            let local_sym = match locals[0].1 {
+                ResolvedIdent::Var(sym) => sym,
+                other => panic!("`x` resolved to {other:?}"),
+            };
+            // The declaration it names is the function-local one:
+            // queryable, parameter=false, in the function's scope.
+            match an.symbol(local_sym) {
+                Some(sema::Symbol::Var(v)) => {
+                    assert!(!v.is_param, "`x` is the local, not the parameter");
+                }
+                other => panic!("`x` names {other:?}"),
+            }
+
+            // The parameter resolves to its own declaration.
+            let p = find("p");
+            match p.as_slice() {
+                [ResolvedIdent::Var(sym)] => match an.symbol(*sym) {
+                    Some(sema::Symbol::Var(v)) => assert!(v.is_param),
+                    other => panic!("{other:?}"),
+                },
+                other => panic!("`p` resolved to {other:?}"),
+            }
+
+            // The extern declaration resolves as a variable with
+            // extern linkage.
+            match find("ext").as_slice() {
+                [ResolvedIdent::Var(sym)] => match an.symbol(*sym) {
+                    Some(sema::Symbol::Var(v)) => assert_eq!(v.linkage, Linkage::Extern),
+                    other => panic!("{other:?}"),
+                },
+                other => panic!("`ext` resolved to {other:?}"),
+            }
+
+            // Function references name the function declaration.
+            let target_idx = an
+                .functions()
+                .iter()
+                .position(|f| &*f.name == "Target")
+                .expect("Target");
+            assert!(
+                find("Target")
+                    .iter()
+                    .all(|r| *r == ResolvedIdent::Fun(target_idx)),
+                "every `Target` use resolves to the declaration: {:?}",
+                find("Target")
+            );
+
+            // Built-ins resolve to their compiler-provided entities.
+            assert_eq!(
+                find("GetRBP").as_slice(),
+                [ResolvedIdent::Intrinsic(Intrinsic::GetRBP)]
+            );
+            assert_eq!(find("pi").as_slice(), [ResolvedIdent::FloatConst]);
+        },
+    );
+}
+
+/// Identically spelled names in *different* uses resolve to different
+/// declarations (a shadowing pair), each use carrying its own
+/// identity.
+#[test]
+fn shadowed_names_resolve_to_distinct_declarations() {
+    with_unit(
+        "I64i v;\nI64i f() { I64i v; v = 1; return v; }\n",
+        |an, unit| {
+            use holyc_frontend::parser::ast::{Expr, Stmt};
+            // Both `v` uses inside `f` are the local.
+            let mut uses = Vec::new();
+            fn walk(an: &sema::Analysis, e: &Expr, out: &mut Vec<ResolvedIdent>) {
+                if let Expr::Ident(id) = e
+                    && &*id.name == "v"
+                    && let Some(r) = an.expr_identity(e).and_then(|id| an.ident_sem(id))
+                {
+                    out.push(r);
+                }
+                if let Expr::Assign { target, value, .. } = e {
+                    walk(an, target, out);
+                    walk(an, value, out);
+                }
+            }
+            for st in &unit.stmts {
+                if let Stmt::FunDecl(fd) = st
+                    && let Some(b) = &fd.body
+                {
+                    for s in &b.stmts {
+                        if let Stmt::Expr { expr, .. } = s {
+                            walk(an, expr, &mut uses);
+                        }
+                        if let Stmt::Return { value: Some(e), .. } = s {
+                            walk(an, e, &mut uses);
+                        }
+                    }
+                }
+            }
+            assert_eq!(uses.len(), 2, "both uses recorded");
+            let (ResolvedIdent::Var(a), ResolvedIdent::Var(b)) = (uses[0], uses[1]) else {
+                panic!("{uses:?}")
+            };
+            assert_eq!(a, b, "both uses name the same local declaration");
+            // The named declaration is the function-local one, and it
+            // is distinct from the global's symbol (the global's type
+            // is unchanged; the local shadows by identity).
+            match an.symbol(a) {
+                Some(sema::Symbol::Var(v)) => assert!(!v.is_param),
+                other => panic!("{other:?}"),
+            }
+        },
+    );
+}
+
+/// Macro-expanded identifiers resolve like ordinary ones: the
+/// preprocessor runs at scan time, so sema sees the expanded tokens —
+/// and each expanded identifier still records its declaration.
+#[test]
+fn macro_expanded_identifiers_resolve() {
+    with_unit(
+        "I64i base;\n#define D (base+1)\nU0 f() { base = D; }\n",
+        |an, _unit| {
+            let vars: Vec<ResolvedIdent> = all_sem(an).iter().filter_map(|s| s.ident).collect();
+            // Both `base` uses (the assignment target and the expanded
+            // macro operand) resolve to the one global declaration.
+            assert!(
+                vars.iter().all(|r| matches!(r, ResolvedIdent::Var(_))),
+                "expanded operands resolve as variables: {vars:?}"
+            );
+            assert!(vars.len() >= 2, "the macro operand was resolved: {vars:?}");
+            let syms: Vec<_> = vars
+                .iter()
+                .map(|r| match r {
+                    ResolvedIdent::Var(s) => *s,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert!(syms.iter().all(|s| s == &syms[0]), "one declaration");
+        },
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Second-pass remediation: the 64-bit-word conversion model (O-1)
+// ---------------------------------------------------------------------------
+
+/// Pointer↔pointer and pointer↔integer interconvert without any
+/// conventional-C restriction: representation-identical pairs record
+/// `AsIs` (demanded, no emitted operation — distinct from no conversion
+/// at all); differing-width word interconversion records
+/// `Reinterpret`.
+#[test]
+fn word_model_conversions() {
+    with_unit(
+        "class C { U8 a; };\n\nU0 f() {\n\
+             U8i *p;\n\
+             I64i *ip;\n\
+             I64i n;\n\
+             C c;\n\
+             ip = p;\n\
+             n = p;\n\
+             n = c;\n\n\
+             p = ip;\n\
+         }\n",
+        |an, _unit| {
+            let convs: Vec<&ConvKind> = all_sem(an)
+                .iter()
+                .filter_map(|s| s.conv.as_ref())
+                .map(|c| &c.kind)
+                .collect();
+            assert!(
+                convs.contains(&&ConvKind::AsIs),
+                "pointer↔pointer / pointer→integer record AsIs: {convs:?}"
+            );
+            assert!(
+                convs.contains(&&ConvKind::Reinterpret),
+                "class→integer records Reinterpret: {convs:?}"
+            );
+        },
+    );
+}
+
+/// A member access through a deferred layout records the deferred
+/// offset state — never a provisional concrete offset.
+#[test]
+fn deferred_member_offset_state() {
+    with_unit(
+        "U0 later();\nclass Inner { U8 a[later()]; };\nU0 f() { Inner i; i.a; }\n",
+        |an, _unit| {
+            let members: Vec<&MemberOffset> = all_sem(an)
+                .iter()
+                .filter_map(|s| s.member.as_ref())
+                .map(|m| &m.offset)
+                .collect();
+            assert!(
+                members.contains(&&MemberOffset::Deferred),
+                "the deferred layout's member offset carries its state: {members:?}"
+            );
+        },
+    );
+}
+
+/// The published size-state query propagates through aggregates and
+/// breaks at pointers.
+#[test]
+fn size_state_query_propagates() {
+    with_unit(
+        "U0 later();\nclass L3 { U8 z[later()]; };\nclass L2 { L3 l3; };\nclass ByPtr { L3 *lp; };\n",
+        |an, _unit| {
+            let class_ty = |name: &str| an.class_type(name).expect(name);
+            let l3 = class_ty("L3");
+            let l2 = class_ty("L2");
+            let byptr = class_ty("ByPtr");
+            assert_eq!(an.size_state(l3), SizeState::Deferred);
+            assert_eq!(an.size_state(l2), SizeState::Deferred);
+            assert_eq!(an.size_state(byptr), SizeState::Known(8));
+        },
+    );
 }

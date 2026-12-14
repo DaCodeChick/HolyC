@@ -73,9 +73,10 @@ pub use check::{Analysis, analyze};
 pub use constfold::Const;
 pub use sem::{
     CallSem, CallTarget, ClassLayoutState, ConvKind, Conversion, Deferred, DimState, ExprSem,
-    ExprSemId, LocalDecl, MemberSem, ScopeId, ScopeRecord, ValueCategory,
+    ExprSemId, LocalDecl, MemberOffset, MemberSem, ResolvedIdent, ScopeId, ScopeRecord, SizeState,
+    ValueCategory,
 };
-pub use symbols::{ExternRef, Intrinsic, Linkage, Scope, SymId, VarSymbol};
+pub use symbols::{ExternRef, Intrinsic, Linkage, Scope, SymId, Symbol, VarSymbol};
 pub use ty::{
     BUILTIN_TYPES, BuiltinType, ClassId, ClassInfo, MemberInfo, PTR_SIZE, ParamType, Signedness,
     TypeDef, TypeId, TypeStore, builtin_type,

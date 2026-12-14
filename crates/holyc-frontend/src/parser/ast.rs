@@ -332,6 +332,11 @@ pub struct ClassDecl {
     /// Variables of this class declared right after the body
     /// (`class Foo {...} a, b;`).
     pub tail_vars: Vec<Param>,
+    /// The bodyless forward-declaration form (`extern class Name;`):
+    /// no member list follows the name; the record awaits its
+    /// definition. A braced empty body (`class E {};`) is a real
+    /// (zero-size) definition, not a forward declaration.
+    pub forward: bool,
     /// Source span.
     pub span: Span,
 }
@@ -609,9 +614,7 @@ pub enum Expr {
     /// form uses conventional balanced parentheses — one `)` per `(`.
     /// Both lanes (expression and constant-expression) account tokens
     /// identically; the balanced-paren choice is a recorded project
-    /// decision diverging from the reference's extra-closing-paren
-    /// accounting (`research/notes/m1-audit-remediation.md`, second
-    /// pass).
+    /// decision (recorded rationale: the project's research notes).
     Defined {
         /// Subject name; `None` when the subject token was not an
         /// identifier (folds to FALSE in M2).

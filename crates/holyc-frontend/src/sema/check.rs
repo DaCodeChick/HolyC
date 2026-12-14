@@ -41,7 +41,8 @@ use crate::sema::builtins::{self, IMPLICIT_PRINT, IMPLICIT_PUTCHARS};
 use crate::sema::constfold::{self, Const};
 use crate::sema::sem::{
     CallSem, CallTarget, ClassLayoutState, ConvKind, Conversion, Deferred, DimState, ExprSem,
-    ExprSemId, LocalDecl, MemberSem, ScopeId, ScopeRecord, ValueCategory,
+    ExprSemId, LocalDecl, MemberOffset, MemberSem, ResolvedIdent, ScopeId, ScopeRecord, SizeState,
+    ValueCategory,
 };
 use crate::sema::symbols::{ExternRef, Intrinsic, Linkage, Scope, SymId, Symbol, VarSymbol};
 use crate::sema::ty::{
@@ -143,18 +144,61 @@ impl<'a> Analysis<'a> {
         self.store.class(id)
     }
 
-    /// The packed size of a named class (`None`: unknown name or failed
-    /// layout).
+    /// The type denoted by a class name (the interned
+    /// [`TypeDef::Class`] identity).
+    #[must_use]
+    pub fn class_type(&self, name: &str) -> Option<TypeId> {
+        let cid = self.store.class_by_name(name)?;
+        Some(self.store.class_type(cid))
+    }
+
+    /// The packed size of a named class — `Some` only when the layout
+    /// is published (complete, no deferred or failed inputs, not an
+    /// `extern class` forward declaration). Deferred and erroneous
+    /// layouts never expose a size.
     #[must_use]
     pub fn class_size(&self, name: &str) -> Option<i64> {
         let info = self.class(name)?;
-        (!info.layout_failed).then_some(info.size)
+        info.published_size()
+    }
+
+    /// The size state of any type: the propagating answer that never
+    /// exposes a provisional number. Deferred inputs anywhere in the
+    /// type's structure (deferred array dimensions, deferred or
+    /// erroneous class members, `extern class` forward declarations)
+    /// make the whole type deferred or erroneous; pointers break the
+    /// by-value dependency.
+    #[must_use]
+    pub fn size_state(&self, ty: TypeId) -> SizeState {
+        size_state_of(&self.store, ty)
     }
 
     /// The semantic entry for one expression identity.
     #[must_use]
     pub fn expr_sem(&self, id: ExprSemId) -> Option<&ExprSem<'a>> {
         self.expr_sem.get(id.0 as usize)
+    }
+
+    /// The resolved declaration of one identifier use, when the
+    /// expression is an identifier: M3 reads the identity from the
+    /// semantic table and never repeats scope-chain name resolution.
+    #[must_use]
+    pub fn ident_sem(&self, id: ExprSemId) -> Option<ResolvedIdent> {
+        self.expr_sem.get(id.0 as usize)?.ident
+    }
+
+    /// One symbol record (variable, function declaration, class, or
+    /// built-in entity): the declaration information a
+    /// [`ResolvedIdent`] points at.
+    #[must_use]
+    pub fn symbol(&self, id: SymId) -> Option<&Symbol> {
+        self.symbols.get(id.0 as usize)
+    }
+
+    /// One global variable record, by index.
+    #[must_use]
+    pub fn global(&self, i: usize) -> Option<&GlobalInfo<'a>> {
+        self.globals.get(i)
     }
 
     /// The number of analyzed expressions (the semantic table size).
@@ -250,14 +294,20 @@ impl<'a> Analysis<'a> {
     }
 
     /// Resolves an `offset()`-shaped query: the byte offset of
-    /// `root.member1.member2…`. `None` when any step does not resolve.
+    /// `root.member1.member2…` — `None` when any step does not resolve
+    /// **or** when any class on the path has an unpublished (deferred
+    /// or erroneous) layout: provisional offsets are never returned.
     pub fn offset_path(&mut self, root: &str, members: &[String]) -> Option<i64> {
         let mut total = 0i64;
         let mut cur = self.root_type(root)?;
         for m in members {
             let class = self.deref_class(cur)?;
-            let member = self.find_member(class, m)?;
+            let (owner, _, member) = self.find_member_with(class, m)?;
+            let published = self.store.class(owner)?.is_publishable();
             total = total.checked_add(member.offset)?;
+            if !published {
+                return None;
+            }
             cur = member.ty;
         }
         Some(total)
@@ -271,6 +321,19 @@ impl<'a> Analysis<'a> {
             let info = self.store.class(cid)?;
             if let Some(m) = info.member(name) {
                 return Some(m);
+            }
+            cur = info.base;
+        }
+        None
+    }
+
+    /// Member lookup with the owning class (for layout-state checks).
+    fn find_member_with(&self, class: ClassId, name: &str) -> Option<(ClassId, usize, MemberInfo)> {
+        let mut cur = Some(class);
+        while let Some(cid) = cur {
+            let info = self.store.class(cid)?;
+            if let Some(&idx) = info.member_index.get(name) {
+                return Some((cid, idx, info.members[idx].clone()));
             }
             cur = info.base;
         }
@@ -314,6 +377,46 @@ impl<'a> Analysis<'a> {
     #[must_use]
     pub fn render_type(&self, id: TypeId) -> String {
         self.store.render(id)
+    }
+}
+
+/// The propagating size-state query shared by the analyzer and the
+/// finished analysis: deferred inputs anywhere in a type's structure
+/// make the whole type deferred or erroneous; pointers break the
+/// by-value dependency.
+fn size_state_of(store: &TypeStore, ty: TypeId) -> SizeState {
+    match store.get(ty) {
+        TypeDef::Array {
+            elem,
+            dim,
+            deferred,
+        } => {
+            if deferred.is_some() {
+                return SizeState::Deferred;
+            }
+            match size_state_of(store, *elem) {
+                SizeState::Known(es) => match dim {
+                    Some(n) if *n >= 0 => es
+                        .checked_mul(*n)
+                        .map(SizeState::Known)
+                        .unwrap_or(SizeState::Erroneous),
+                    _ => SizeState::Unspecified,
+                },
+                SizeState::Deferred => SizeState::Deferred,
+                other => other,
+            }
+        }
+        TypeDef::Class(c) => match store.class(*c) {
+            None => SizeState::Erroneous,
+            Some(ci) if ci.layout_failed => SizeState::Erroneous,
+            Some(ci) if !ci.is_publishable() => SizeState::Deferred,
+            Some(ci) => SizeState::Known(ci.size),
+        },
+        TypeDef::Error => SizeState::Erroneous,
+        _ => store
+            .size_of(ty)
+            .map(SizeState::Known)
+            .unwrap_or(SizeState::Erroneous),
     }
 }
 
@@ -1114,6 +1217,10 @@ struct MembersOut {
     members: Vec<MemberInfo>,
     /// Whether any member failed to lay out (diagnosed once per cause).
     failed: bool,
+    /// Whether an unchecked offset computation overflowed somewhere
+    /// without a member-level span (union extents): the class-level
+    /// overflow diagnostic fires at the declaration site.
+    overflow: bool,
     /// The running position after the list: the class mode's next-offset
     /// (the furthest member end, possibly rewound by `$$=`) or the
     /// union mode's furthest member end.
@@ -1123,9 +1230,23 @@ struct MembersOut {
     /// The largest negative `$$=` offset seen (added back into the final
     /// size).
     neg_offset: i64,
-    /// Whether a `$$=` offset stayed unresolved (the layout is deferred,
-    /// not final).
+    /// Whether a constant input stayed unresolved (a `$$=` offset or
+    /// a deferred member size): the layout is deferred, not final.
     deferred: bool,
+}
+
+/// The size-propagation result of one member type: the layout engine's
+/// internal three-way answer (the published surface uses
+/// [`SizeState`]/[`MemberOffset`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SizeProp {
+    /// A concrete size in bytes.
+    Known(i64),
+    /// A deferred constant input (deferred dimension, deferred or
+    /// `extern` member class): the layout stays an obligation.
+    Deferred,
+    /// No size (unspecified dimension, `Error`, erroneous class).
+    Failed,
 }
 
 impl<'a> Analyzer<'a, '_> {
@@ -1142,13 +1263,19 @@ impl<'a> Analyzer<'a, '_> {
     ///   offset, which is added back into the final size.
     /// - Derived classes inherit the base's layout: member offsets are
     ///   relative to the derived instance base and the base's size is
-    ///   folded into the total.
+    ///   folded into the total. A non-published base propagates its
+    ///   deferred/erroneous state.
     /// - Unions (HC-TYP-17): every member sits at the union base (0, or
     ///   the last `$$=` value); the union's size is the furthest member
     ///   end from its base. Anonymous nested unions overlay at the
     ///   enclosing list's running position.
-    /// - `extern class Name;` forward declarations record an unknown
-    ///   (zero) layout; a later definition fills it in silently.
+    /// - The bodyless forward-declaration form (`extern class Name;`)
+    ///   records an unknown layout; a later definition fills it in
+    ///   silently.
+    /// - Deferred constant inputs (unresolved `$$=`, deferred array
+    ///   dimensions, deferred member classes) mark the layout deferred —
+    ///   never erroneous — and their provisional numbers are not
+    ///   published.
     fn declare_class(
         &mut self,
         cd: &'a ClassDecl,
@@ -1158,6 +1285,41 @@ impl<'a> Analyzer<'a, '_> {
         let _ = linkage; // classes carry no per-binding linkage in M2.
         let name = cd.name.name.clone();
         let is_union = cd.kind == ClassKind::Union;
+        // The bodyless forward-declaration form (`extern class Name;`):
+        // there is no member list to lay out. The first registration
+        // records the forward declaration (its layout state is deferred —
+        // pointer uses are valid, by-value uses await the definition);
+        // a repeat (or one after a definition) is a redefinition and
+        // never overwrites the existing record.
+        if cd.forward {
+            return match self.store.class_by_name(&name) {
+                None => {
+                    let cid = self.store.add_class(ClassInfo {
+                        name: name.clone(),
+                        kind: cd.kind,
+                        base: None,
+                        pre_type_name: cd.pre_type.as_ref().map(Self::ty_plain_name),
+                        size: 0,
+                        members: Vec::new(),
+                        member_index: HashMap::new(),
+                        is_extern: true,
+                        layout_failed: false,
+                        layout_deferred: false,
+                    });
+                    let id = self.push_symbol(Symbol::Class(cid));
+                    self.scopes[0].bind(name.clone(), id);
+                    Some(cid)
+                }
+                Some(existing) => {
+                    self.diag(
+                        DiagId::Redefinition,
+                        cd.name.span,
+                        vec![Arg::Text(name.to_string())],
+                    );
+                    Some(existing)
+                }
+            };
+        }
         // Resolve the base class (a single base is supported; the parser
         // rejects multiple bases).
         let base = cd.base.as_ref().and_then(|b| self.class_id_of(b));
@@ -1174,7 +1336,7 @@ impl<'a> Analyzer<'a, '_> {
         let upgrading_extern = self
             .scopes[0]
             .lookup(&self.scopes, &name)
-            .is_some_and(|id| matches!(self.sym(id), Symbol::Class(c) if self.store.class(*c).is_some_and(|ci| ci.is_extern) && !cd.members.is_empty()));
+            .is_some_and(|id| matches!(self.sym(id), Symbol::Class(c) if self.store.class(*c).is_some_and(|ci| ci.is_extern)));
         if !upgrading_extern && self.store.class_by_name(&name).is_some() {
             self.diag(
                 DiagId::Redefinition,
@@ -1218,22 +1380,56 @@ impl<'a> Analyzer<'a, '_> {
                 cid
             }
         };
-        // The base class size seeds the running position for both kinds
-        // (a base's extent is laid out before this declaration's members,
-        // unions included).
-        let base_size = match base {
+        // The base class seeds the running position for both kinds. A
+        // base whose layout is not published propagates its state: a
+        // deferred base (unresolved offsets, deferred dimensions, an
+        // `extern class` forward declaration) defers this layout — its
+        // extent is unknown; an erroneous base fails this layout.
+        let mut out = match base {
             Some(b) => {
-                let ty = self.store.intern(TypeDef::Class(b));
-                self.store.size_of(ty).unwrap_or(0)
+                let (size, deferred, failed) = match self.store.class(b) {
+                    Some(ci) if ci.layout_failed => (0, false, true),
+                    Some(ci) if !ci.is_publishable() => (0, true, false),
+                    _ => {
+                        let ty = self.store.intern(TypeDef::Class(b));
+                        (self.store.size_of(ty).unwrap_or(0), false, false)
+                    }
+                };
+                MembersOut {
+                    members: Vec::new(),
+                    failed,
+                    overflow: false,
+                    running: size,
+                    union_base: 0,
+                    neg_offset: 0,
+                    deferred,
+                }
             }
-            None => 0,
+            None => MembersOut {
+                members: Vec::new(),
+                failed: false,
+                overflow: false,
+                running: 0,
+                union_base: 0,
+                neg_offset: 0,
+                deferred: false,
+            },
         };
         self.store.push_layout(cid);
         // A named union's member base is 0 (the union-mode entry),
         // independent of any base class's extent; a class's running
         // position starts after the base.
-        let out = self.layout_members(&cd.members, cid, base_size, is_union, 0);
+        self.layout_members_into(&cd.members, cid, is_union, 0, &mut out);
         self.store.pop_layout();
+        // An offset computation overflowed somewhere without a
+        // member-level span: reject at the declaration site.
+        if out.overflow {
+            self.diag(
+                DiagId::ClassLayoutOverflow,
+                cd.name.span,
+                vec![Arg::Text(name.to_string())],
+            );
+        }
         // Final size: the running position plus the accumulated negative
         // `$$=` offset. Implementation limitation: an overflowing total
         // is rejected rather than wrapped.
@@ -1258,7 +1454,7 @@ impl<'a> Analyzer<'a, '_> {
                 .map(|(i, m)| (m.name.clone(), i))
                 .filter(|(n, _)| !n.is_empty())
                 .collect();
-            ci.layout_failed = out.failed;
+            ci.layout_failed = out.failed || out.overflow;
             ci.layout_deferred = out.deferred;
         }
         Some(cid)
@@ -1291,7 +1487,8 @@ impl<'a> Analyzer<'a, '_> {
     }
 
     /// Lays out one member list (a class/union declaration body or an
-    /// anonymous nested union) starting at `start`.
+    /// anonymous nested union) into `out` (seeded by the caller with the
+    /// base-class state).
     ///
     /// Class mode: members pack at the running position; `$$=v` moves the
     /// running position to `v` (negative values accumulate into
@@ -1299,36 +1496,46 @@ impl<'a> Analyzer<'a, '_> {
     /// every member sits at the union base (0, or the last `$$=` value)
     /// and the running position is the furthest member end. Anonymous
     /// nested unions overlay at the current running position and advance
-    /// it by their extent.
-    fn layout_members(
+    /// it by their extent. Deferred member inputs (unresolved `$$=`,
+    /// deferred array dimensions, deferred or `extern` member classes)
+    /// set the deferred flag — the layout stays an obligation, never an
+    /// erroneous one, and its provisional numbers are not published.
+    fn layout_members_into(
         &mut self,
         members: &'a [ClassMember],
         self_id: ClassId,
-        start: i64,
         union_mode: bool,
         union_start: i64,
-    ) -> MembersOut {
-        let mut out = MembersOut {
-            members: Vec::new(),
-            failed: false,
-            running: start,
-            union_base: union_start,
-            neg_offset: 0,
-            deferred: false,
-        };
+        out: &mut MembersOut,
+    ) {
+        if union_mode {
+            out.union_base = union_start;
+        }
         for (mi, m) in members.iter().enumerate() {
             match m {
                 ClassMember::Offset(e) => {
                     if let Some(v) = self.fold(e).map(|c| c.as_int()) {
-                        // The negative-offset accumulation (checked: a
-                        // `$$=` magnitude beyond `i64::MAX` — only
-                        // reachable at `i64::MIN` — pins the accumulator
-                        // so the final size computation reports the
-                        // overflow diagnostic instead of wrapping).
-                        out.neg_offset = match v.checked_neg() {
-                            Some(neg) => out.neg_offset.max(neg),
-                            None => i64::MAX,
-                        };
+                        // The negative-offset accumulation is checked: a
+                        // `$$=` magnitude outside the representable range
+                        // (only reachable at `i64::MIN`) is rejected with
+                        // the overflow condition — never saturated, which
+                        // would fabricate a published layout.
+                        match v.checked_neg() {
+                            Some(neg) => out.neg_offset = out.neg_offset.max(neg),
+                            None => {
+                                self.diag(
+                                    DiagId::ClassLayoutOverflow,
+                                    other_expr_span(e),
+                                    vec![Arg::Text(
+                                        self.store
+                                            .class_name(self_id)
+                                            .unwrap_or_default()
+                                            .to_string(),
+                                    )],
+                                );
+                                out.failed = true;
+                            }
+                        }
                         if union_mode {
                             out.union_base = v;
                         } else {
@@ -1366,21 +1573,42 @@ impl<'a> Analyzer<'a, '_> {
                     } else {
                         out.running
                     };
-                    let sub = self.layout_members(inner, self_id, base, true, base);
+                    let mut sub = MembersOut {
+                        members: Vec::new(),
+                        failed: out.failed,
+                        overflow: false,
+                        running: base,
+                        union_base: base,
+                        neg_offset: 0,
+                        deferred: out.deferred,
+                    };
+                    self.layout_members_into(inner, self_id, true, base, &mut sub);
                     out.failed |= sub.failed;
-                    // The sub-list's extent above its base.
-                    let extent = sub.running.saturating_sub(base).max(0);
-                    out.running = out.running.max(base.saturating_add(extent));
+                    out.overflow |= sub.overflow;
+                    out.deferred |= sub.deferred;
+                    // The sub-list's extent above its base — checked:
+                    // an overflowing computation is rejected, never
+                    // saturated into a fabricated advance (a rewound
+                    // extent leaves the running position untouched).
+                    match sub.running.checked_sub(base) {
+                        Some(extent) if extent >= 0 => match base.checked_add(extent) {
+                            Some(end) => out.running = out.running.max(end),
+                            None => out.overflow = true,
+                        },
+                        Some(_) => {}
+                        None => out.overflow = true,
+                    }
                     out.members.extend(sub.members);
                 }
                 ClassMember::Var(p) => {
                     let name = p.name.clone().map(|n| n.name).unwrap_or_default();
                     let ty = self.decl_ty(&p.ty, &p.dims);
-                    // A direct member of its own (still-laying-out) class
-                    // cannot terminate: recursion guard.
-                    if let TypeDef::Class(c) = self.store.get(ty)
-                        && (*c == self_id || self.store.layout_in_progress(*c))
-                    {
+                    // Recursive by-value containment — through array
+                    // element chains and nested anonymous records —
+                    // cannot terminate. Pointers and function pointers
+                    // break the containment (a self-referential pointer
+                    // is legal).
+                    if self.contains_layout_in_progress(ty, self_id) {
                         self.diag(
                             DiagId::RecursiveClassLayout,
                             p.span,
@@ -1394,58 +1622,125 @@ impl<'a> Analyzer<'a, '_> {
                     } else {
                         out.running
                     };
-                    let Some(size) = self.member_size(ty, p.span, &name) else {
-                        out.failed = true;
-                        continue;
-                    };
-                    let Some(end) = off.checked_add(size) else {
-                        // Implementation limitation: no wrapped layout.
-                        self.diag(
-                            DiagId::ClassLayoutOverflow,
-                            p.span,
-                            vec![Arg::Text(name.to_string())],
-                        );
-                        out.failed = true;
-                        continue;
-                    };
-                    out.running = if union_mode {
-                        out.running.max(end)
-                    } else {
-                        end
-                    };
                     let (dim, meta) = self.member_shape(ty, p);
-                    out.members.push(MemberInfo {
-                        name,
-                        ty,
-                        offset: off,
-                        dim,
-                        size,
-                        meta,
-                    });
+                    match self.member_size_prop(ty) {
+                        SizeProp::Known(size) => {
+                            let Some(end) = off.checked_add(size) else {
+                                // Implementation limitation: no wrapped layout.
+                                self.diag(
+                                    DiagId::ClassLayoutOverflow,
+                                    p.span,
+                                    vec![Arg::Text(name.to_string())],
+                                );
+                                out.failed = true;
+                                continue;
+                            };
+                            out.running = if union_mode {
+                                out.running.max(end)
+                            } else {
+                                end
+                            };
+                            out.members.push(MemberInfo {
+                                name,
+                                ty,
+                                offset: off,
+                                dim,
+                                size: Some(size),
+                                meta,
+                            });
+                        }
+                        // A deferred constant input in the member's type
+                        // (deferred dimension, deferred or `extern`
+                        // member class): the layout stays deferred — an
+                        // obligation, not an error — and the provisional
+                        // offset is not published (the member's size
+                        // stays `None`).
+                        SizeProp::Deferred => {
+                            out.deferred = true;
+                            out.members.push(MemberInfo {
+                                name,
+                                ty,
+                                offset: off,
+                                dim,
+                                size: None,
+                                meta,
+                            });
+                        }
+                        // The member's size is undefined (unspecified
+                        // dimension, `Error`, or an erroneous member
+                        // class): diagnosed here unless the type is the
+                        // `Error` fallback (already diagnosed at
+                        // resolution) or an erroneous class (diagnosed
+                        // at its own declaration).
+                        SizeProp::Failed => {
+                            let diagnose = !matches!(self.store.get(ty), TypeDef::Error)
+                                && !matches!(self.store.get(ty), TypeDef::Class(_));
+                            if diagnose {
+                                self.diag(
+                                    DiagId::SizeUndefined,
+                                    p.span,
+                                    vec![Arg::Text(name.to_string())],
+                                );
+                            }
+                            out.failed = true;
+                        }
+                    }
                 }
             }
         }
-        out
     }
 
-    /// The layout size of one member: undefined-size members (arrays
-    /// without dimensions, unresolved types) raise
-    /// [`DiagId::SizeUndefined`].
-    fn member_size(&mut self, ty: TypeId, span: crate::diag::Span, name: &str) -> Option<i64> {
-        match self.store.size_of(ty) {
-            Some(n) => Some(n),
-            None => {
-                if !matches!(self.store.get(ty), TypeDef::Error) {
-                    // An `Error` member type was already diagnosed at
-                    // resolution; do not double-report.
-                    self.diag(
-                        DiagId::SizeUndefined,
-                        span,
-                        vec![Arg::Text(name.to_string())],
-                    );
-                }
-                None
+    /// Whether `ty` contains, by value (through array element chains
+    /// only — pointers and function pointers break containment), the
+    /// class being laid out or any class whose layout is in progress.
+    fn contains_layout_in_progress(&self, ty: TypeId, self_id: ClassId) -> bool {
+        let mut cur = ty;
+        loop {
+            match self.store.get(cur) {
+                TypeDef::Array { elem, .. } => cur = *elem,
+                TypeDef::Class(c) => return *c == self_id || self.store.layout_in_progress(*c),
+                _ => return false,
             }
+        }
+    }
+
+    /// The layout size of one member type: the three-way propagation
+    /// answer (no diagnostics — the caller decides what the failure
+    /// mode reports). Deferred inputs anywhere in the type make the
+    /// member deferred; pointers break the dependency.
+    fn member_size_prop(&self, ty: TypeId) -> SizeProp {
+        match self.store.get(ty) {
+            TypeDef::Array {
+                elem,
+                dim,
+                deferred,
+            } => {
+                if deferred.is_some() {
+                    return SizeProp::Deferred;
+                }
+                match self.member_size_prop(*elem) {
+                    SizeProp::Known(es) => match dim {
+                        Some(n) if *n >= 0 => es
+                            .checked_mul(*n)
+                            .map(SizeProp::Known)
+                            .unwrap_or(SizeProp::Failed),
+                        _ => SizeProp::Failed,
+                    },
+                    other => other,
+                }
+            }
+            TypeDef::Class(c) => match self.store.class(*c) {
+                Some(ci) if ci.layout_failed => SizeProp::Failed,
+                Some(ci) if !ci.is_publishable() => SizeProp::Deferred,
+                Some(ci) => SizeProp::Known(ci.size),
+                None => SizeProp::Failed,
+            },
+            TypeDef::Error => SizeProp::Failed,
+            _ => self
+                .store
+                .size_of(ty)
+                .map(SizeProp::Known)
+                .unwrap_or(SizeProp::Failed),
         }
     }
 
@@ -2026,6 +2321,8 @@ struct Val {
     is_type: bool,
     /// The resolved member identity, for member accesses.
     member: Option<MemberSem>,
+    /// The resolved declaration, for identifier uses.
+    ident: Option<ResolvedIdent>,
     /// The resolved call target, for call-shaped expressions.
     call: Option<CallSem>,
     /// This expression's semantic-table identity (set by the
@@ -2062,6 +2359,7 @@ impl<'a> Analyzer<'a, '_> {
             konst: v.konst,
             call: v.call.take(),
             member: v.member.take(),
+            ident: v.ident.take(),
             conv: None,
             src: e,
         });
@@ -2072,8 +2370,10 @@ impl<'a> Analyzer<'a, '_> {
 
     /// The implicit conversion a use site requires from `from` to `to`
     /// when the consumer demands a different representation (the
-    /// truncate-on-store / extend-on-load value model). `None`: the
-    /// value carries over as-is.
+    /// truncate-on-store / extend-on-load value model over HolyC's
+    /// 64-bit-word values — no conventional-C conversion restrictions
+    /// apply). `None`: the value carries over as-is with no conversion
+    /// demanded at all.
     fn conv_for(&self, from: TypeId, to: TypeId) -> Option<Conversion> {
         if from == to {
             return None;
@@ -2089,6 +2389,31 @@ impl<'a> Analyzer<'a, '_> {
             let bt = BUILTIN_TYPES.get(*b as usize)?;
             Some((bt.size, bt.signedness == Signedness::Float))
         };
+        // A word type (pointer, function pointer, class, array) on
+        // either side: the 64-bit-word interconversion. Representation-
+        // identical pairs record `AsIs` (demanded but no emitted
+        // operation — deliberately distinct from `conv: None`); wider
+        // mismatches are bit-level reinterpretations.
+        let is_word = |td: &TypeDef| {
+            matches!(
+                td,
+                TypeDef::Ptr(_)
+                    | TypeDef::FunPtr { .. }
+                    | TypeDef::Class(_)
+                    | TypeDef::Array { .. }
+            )
+        };
+        if is_word(fd) || is_word(td) {
+            let same = match (self.store.size_of(from), self.store.size_of(to)) {
+                (Some(a), Some(b)) => a == b,
+                _ => false,
+            };
+            return mk(if same {
+                ConvKind::AsIs
+            } else {
+                ConvKind::Reinterpret
+            });
+        }
         let (fs, ff) = scalar(fd)?;
         let (ts, tf) = scalar(td)?;
         match (ff, tf) {
@@ -2195,29 +2520,35 @@ impl<'a> Analyzer<'a, '_> {
                     Symbol::Var(_) => Val {
                         ty: self.var_ty(sid),
                         lvalue: true,
+                        ident: Some(ResolvedIdent::Var(sid)),
                         ..Val::default()
                     },
                     Symbol::Fun(idx) => Val {
                         ty: self.ty_error,
                         fun: Some(*idx),
+                        ident: Some(ResolvedIdent::Fun(*idx)),
                         ..Val::default()
                     },
                     Symbol::Class(cid) => {
-                        let ty = self.store.intern(TypeDef::Class(*cid));
+                        let cid = *cid;
+                        let ty = self.store.intern(TypeDef::Class(cid));
                         Val {
                             ty,
                             is_type: true,
+                            ident: Some(ResolvedIdent::Class(cid)),
                             ..Val::default()
                         }
                     }
                     Symbol::FloatConst { value } => Val {
                         ty: self.ty_f64,
                         konst: Some(Const::Float(*value)),
+                        ident: Some(ResolvedIdent::FloatConst),
                         ..Val::default()
                     },
                     Symbol::Intrinsic(i) => Val {
                         ty: self.ty_error,
                         intrinsic: Some(*i),
+                        ident: Some(ResolvedIdent::Intrinsic(*i)),
                         ..Val::default()
                     },
                 }
@@ -2321,7 +2652,12 @@ impl<'a> Analyzer<'a, '_> {
                 ..Val::default()
             },
             None => {
-                self.diag(DiagId::SizeUndefined, target_span(target), Vec::new());
+                // A deferred layout is an obligation, not an error: no
+                // diagnostic fires, the value simply does not fold (M3
+                // const-eval resolves it).
+                if size_state_of(&self.store, cur) != SizeState::Deferred {
+                    self.diag(DiagId::SizeUndefined, target_span(target), Vec::new());
+                }
                 Val::of(self.ty_i64)
             }
         }
@@ -2409,14 +2745,26 @@ impl<'a> Analyzer<'a, '_> {
             }
         };
         let mut total: i64 = 0;
+        let mut deferred_path = false;
         let mut cur = cur;
         for m in &path {
             let class = match self.deref_to_class(cur, span) {
                 Some(c) => c,
                 None => return Val::of(self.ty_i64),
             };
-            match self.find_member(class, m) {
-                Some(member) => {
+            match self.find_member_with(class, m) {
+                Some((owner, _, member)) => {
+                    // An unpublished (deferred or erroneous) owning class
+                    // never yields a concrete offset: the value simply
+                    // does not fold (the deferred state is an M3
+                    // obligation, not a diagnostic).
+                    if !self
+                        .store
+                        .class(owner)
+                        .is_some_and(|ci| ci.is_publishable())
+                    {
+                        deferred_path = true;
+                    }
                     total = total.checked_add(member.offset).unwrap_or(i64::MAX);
                     cur = member.ty;
                 }
@@ -2425,6 +2773,9 @@ impl<'a> Analyzer<'a, '_> {
                     return Val::of(self.ty_i64);
                 }
             }
+        }
+        if deferred_path {
+            return Val::of(self.ty_i64);
         }
         Val {
             ty: self.ty_i64,
@@ -2665,10 +3016,20 @@ impl<'a> Analyzer<'a, '_> {
             Some(m) => {
                 let member = self
                     .find_member_with(class_id, &name.name)
-                    .map(|(c, i, m)| MemberSem {
-                        class: c,
-                        member: i,
-                        offset: m.offset,
+                    .map(|(c, i, m)| {
+                        // The offset carries the owning class's layout
+                        // state: a provisional number is never published
+                        // as a concrete offset.
+                        let offset = match self.store.class(c) {
+                            Some(ci) if ci.layout_failed => MemberOffset::Erroneous,
+                            Some(ci) if !ci.is_publishable() => MemberOffset::Deferred,
+                            _ => MemberOffset::Known(m.offset),
+                        };
+                        MemberSem {
+                            class: c,
+                            member: i,
+                            offset,
+                        }
                     });
                 Val {
                     ty: m.ty,
@@ -3092,7 +3453,16 @@ impl<'a> Analyzer<'a, '_> {
                         },
                         _ => return None,
                     };
-                    let member = self.find_member(class, m)?;
+                    let (owner, _, member) = self.find_member_with(class, m)?;
+                    // A provisional offset never folds: an unpublished
+                    // owning class defers the whole expression.
+                    if !self
+                        .store
+                        .class(owner)
+                        .is_some_and(|ci| ci.is_publishable())
+                    {
+                        return None;
+                    }
                     total = total.checked_add(member.offset)?;
                     cur = member.ty;
                 }

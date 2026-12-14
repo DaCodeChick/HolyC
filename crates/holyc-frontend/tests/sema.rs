@@ -11,7 +11,7 @@ use holyc_frontend::diag::{Arg, DiagId, Diagnostic, Severity};
 use holyc_frontend::dialect::{CompileMode, CompilerOptions, Dialect};
 use holyc_frontend::lexer::Lexer;
 use holyc_frontend::parser::Parser;
-use holyc_frontend::sema::{self, Analysis, Linkage};
+use holyc_frontend::sema::{self, Analysis, ClassLayoutState, Linkage};
 
 /// Runs parse + sema on `src`, returning the diagnostics and the
 /// analyzer's query result.
@@ -808,4 +808,258 @@ fn diagnostic_arguments() {
     let d = one("U0 f(I64i x) { switch (x) { case 1: case 1: } }");
     assert_eq!(d.id, DiagId::DuplicateCase);
     assert_eq!(d.args, vec![Arg::Int(1)]);
+}
+
+// ---------------------------------------------------------------------------
+// Second-pass remediation: deferred/erroneous layout propagation (N-1, O-2)
+// ---------------------------------------------------------------------------
+
+/// A deferred array dimension inside an aggregate keeps the whole
+/// aggregate deferred — an obligation, never an erroneous layout — and
+/// no provisional size is published at any level.
+#[test]
+fn deferred_layout_propagation_transitive() {
+    let src = "\
+U0 later();
+class L3 { U8 z[later()]; };
+class L2 { L3 l3; };
+class L1 { L2 l2; U8 tail; };
+class ByPtr { L3 *lp; };
+class Derived : L2 { U8 d; };
+";
+    expect_ids(src, &[]);
+    let (_ds, (l1, l2, l3, byptr, derived, sizes)) = analyze_with(src, CompileMode::Jit, |an| {
+        (
+            an.layout_state("L1"),
+            an.layout_state("L2"),
+            an.layout_state("L3"),
+            an.layout_state("ByPtr"),
+            an.layout_state("Derived"),
+            (
+                an.class_size("L1"),
+                an.class_size("L2"),
+                an.class_size("L3"),
+                an.class_size("ByPtr"),
+            ),
+        )
+    });
+    // Every by-value aggregate containing the deferred member is
+    // deferred, through array-free nesting and inheritance alike.
+    assert_eq!(l3, Some(ClassLayoutState::Deferred), "deferred dimension");
+    assert_eq!(l2, Some(ClassLayoutState::Deferred), "one level up");
+    assert_eq!(l1, Some(ClassLayoutState::Deferred), "two levels up");
+    assert_eq!(
+        derived,
+        Some(ClassLayoutState::Deferred),
+        "inheritance propagates"
+    );
+    // Pointers break the by-value containment dependency.
+    assert_eq!(byptr, Some(ClassLayoutState::Complete), "pointer member");
+    // Provisional sizes are never published.
+    assert_eq!(sizes, (None, None, None, Some(8)));
+    // The deferred dimension remains an obligation naming its type.
+    let (_ds, obligations) = analyze_with(src, CompileMode::Jit, |an| {
+        an.deferred()
+            .iter()
+            .filter(|d| matches!(d, sema::Deferred::ArrayDim { .. }))
+            .count()
+    });
+    assert_eq!(obligations, 1, "the dimension stays a deferred obligation");
+}
+
+/// The published query surface enforces the distinction: `sizeof`/
+/// `offset` paths through deferred layouts resolve to nothing (no
+/// provisional numbers), and `sizeof` of a deferred layout folds to
+/// nothing *without* a diagnostic — the state is an obligation, not
+/// an error.
+#[test]
+fn deferred_queries_publish_nothing() {
+    let src = "\
+U0 later();
+class Inner { U8 a[later()]; };
+class Outer { Inner in; };
+I64i s = sizeof(Inner);
+I64i t = sizeof(Inner.a);
+I64i o = offset(Inner.a);
+";
+    let ds = diags(src);
+    assert!(ds.is_empty(), "deferred inputs are not errors: {ds:?}");
+    analyze_with(src, CompileMode::Jit, |an| {
+        assert_eq!(an.sizeof_path("Inner", &[], 0), None, "no size published");
+        assert_eq!(
+            an.sizeof_path("Inner", &["a".to_string()], 0),
+            None,
+            "no member size published"
+        );
+        assert_eq!(
+            an.offset_path("Inner", &["a".to_string()]),
+            None,
+            "no provisional offset published"
+        );
+        assert_eq!(
+            an.size_state(
+                an.type_store()
+                    .class_by_name("Inner")
+                    .map_or(sema::TypeId::default(), |c| {
+                        an.type_store().class(c).unwrap().members[0].ty
+                    })
+            ),
+            sema::SizeState::Deferred,
+            "the member's type state is deferred"
+        );
+    });
+}
+
+/// Erroneous layouts propagate too: a class containing an erroneous
+/// member is erroneous, with no size and no duplicate diagnostics.
+#[test]
+fn erroneous_layout_propagation() {
+    // `U8 b[];` has an undefined size: diagnosed once, at its member.
+    let ds = diags("class Bad { U8 b[]; };\nclass Hold { Bad b; };\nclass Der : Bad { U8 x; };\n");
+    assert_eq!(
+        ds.iter().filter(|d| d.id == DiagId::SizeUndefined).count(),
+        1,
+        "diagnosed once: {ds:?}"
+    );
+    let (_ds, (hold, der, hold_size)) = analyze_with(
+        "class Bad { U8 b[]; };\nclass Hold { Bad b; };\nclass Der : Bad { U8 x; };\n",
+        CompileMode::Jit,
+        |an| {
+            (
+                an.layout_state("Hold"),
+                an.layout_state("Der"),
+                an.class_size("Hold"),
+            )
+        },
+    );
+    assert_eq!(hold, Some(ClassLayoutState::Erroneous));
+    assert_eq!(der, Some(ClassLayoutState::Erroneous));
+    assert_eq!(hold_size, None);
+}
+
+// ---------------------------------------------------------------------------
+// Second-pass remediation: recursive containment and arithmetic (N-2)
+// ---------------------------------------------------------------------------
+
+/// Recursive by-value containment through array element chains is the
+/// same non-terminating layout: HC-C009, never a published zero-size
+/// layout. Self-referential *pointers* stay legal.
+#[test]
+fn recursive_containment_through_arrays() {
+    let d = one("class A { A a[2]; };");
+    assert_eq!(d.id, DiagId::RecursiveClassLayout);
+    // The layout is not published: erroneous, no size.
+    let (_ds, (state, size)) = analyze_with("class A { A a[2]; };", CompileMode::Jit, |an| {
+        (an.layout_state("A"), an.class_size("A"))
+    });
+    assert_eq!(state, Some(ClassLayoutState::Erroneous));
+    assert_eq!(size, None, "no zero-size layout is published");
+
+    // Multidimensional arrays.
+    let d = one("class M { M m[2][3]; };");
+    assert_eq!(d.id, DiagId::RecursiveClassLayout);
+
+    // A legal self-referential pointer: complete, 8 bytes.
+    expect_ids("class N { N *next; };", &[]);
+    let (_ds, size) = analyze_with("class N { N *next; };", CompileMode::Jit, |an| {
+        an.class_size("N")
+    });
+    assert_eq!(size, Some(8));
+
+    // Nested anonymous records cannot smuggle containment in.
+    let d = one("class R { union { R r; }; };");
+    assert_eq!(d.id, DiagId::RecursiveClassLayout);
+
+    // A legal multidimensional non-recursive member still lays out.
+    expect_ids("class D { U8 d[2][3]; };", &[]);
+    let (_ds, size) = analyze_with("class D { U8 d[2][3]; };", CompileMode::Jit, |an| {
+        an.class_size("D")
+    });
+    assert_eq!(size, Some(6));
+}
+
+/// The extreme negative explicit-offset magnitude (only reachable at
+/// `i64::MIN`, whose literal wraps) is rejected with the overflow
+/// condition — the accumulator never saturates into a fabricated
+/// published layout.
+#[test]
+fn extreme_negative_offset_rejected() {
+    let d = one("class Z { $$=-9223372036854775808; };");
+    assert_eq!(d.id, DiagId::ClassLayoutOverflow);
+    let (_ds, (state, size)) = analyze_with(
+        "class Z { $$=-9223372036854775808; };",
+        CompileMode::Jit,
+        |an| (an.layout_state("Z"), an.class_size("Z")),
+    );
+    assert_eq!(state, Some(ClassLayoutState::Erroneous));
+    assert_eq!(size, None, "nothing is published");
+
+    // A legal large negative offset still works.
+    expect_ids("class Y { U8 a; $$=-4; };", &[]);
+}
+
+// ---------------------------------------------------------------------------
+// Second-pass remediation: extern class forward declarations (O-3)
+// ---------------------------------------------------------------------------
+
+/// The documented bodyless `extern class X;` form: pointer uses are
+/// valid before completion; a definition upgrades silently; conflicting
+/// declarations are redefinitions; the braced empty body is a real
+/// (zero-size) definition.
+#[test]
+fn extern_class_forward_declaration() {
+    // Pointer use before completion is valid.
+    expect_ids("extern class Q;\nQ *q;\nQ f(Q *p) { return p; }\n", &[]);
+    let (_ds, (state, size)) = analyze_with("extern class Q;\nQ *q;\n", CompileMode::Jit, |an| {
+        (an.layout_state("Q"), an.class_size("Q"))
+    });
+    assert_eq!(state, Some(ClassLayoutState::Deferred));
+    assert_eq!(size, None, "no size before the definition");
+
+    // The definition upgrades the forward declaration silently.
+    expect_ids("extern class Q;\nclass Q { U8 a; };\nQ v;\n", &[]);
+    let (_ds, (state, size)) = analyze_with(
+        "extern class Q;\nclass Q { U8 a; };\n",
+        CompileMode::Jit,
+        |an| (an.layout_state("Q"), an.class_size("Q")),
+    );
+    assert_eq!(state, Some(ClassLayoutState::Complete));
+    assert_eq!(size, Some(1));
+
+    // Conflicting declarations: a repeat forward declaration.
+    expect_ids(
+        "extern class Q;\nextern class Q;\n",
+        &[DiagId::Redefinition],
+    );
+    // A forward declaration after the definition.
+    expect_ids(
+        "class Q { U8 a; };\nextern class Q;\n",
+        &[DiagId::Redefinition],
+    );
+    // The rejected record is never overwritten by the rejection.
+    let (_ds, size) = analyze_with(
+        "class Q { U8 a; };\nextern class Q;\n",
+        CompileMode::Jit,
+        |an| an.class_size("Q"),
+    );
+    assert_eq!(size, Some(1), "the definition stands");
+
+    // The braced empty body is a real definition, not a forward
+    // declaration: complete at zero size.
+    expect_ids("class E {};\n", &[]);
+    let (_ds, (state, size)) = analyze_with("class E {};\n", CompileMode::Jit, |an| {
+        (an.layout_state("E"), an.class_size("E"))
+    });
+    assert_eq!(state, Some(ClassLayoutState::Complete));
+    assert_eq!(size, Some(0));
+
+    // A by-value member of an incomplete class defers the containing
+    // layout (the definition completes both).
+    expect_ids("extern class W;\nclass Hold { W w; };\n", &[]);
+    let (_ds, hold) = analyze_with(
+        "extern class W;\nclass Hold { W w; };\n",
+        CompileMode::Jit,
+        |an| an.layout_state("Hold"),
+    );
+    assert_eq!(hold, Some(ClassLayoutState::Deferred));
 }

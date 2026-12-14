@@ -103,9 +103,16 @@ pub enum ConvKind {
     Extend,
     /// Float ↔ integer conversion (either direction).
     FloatInt,
-    /// Bit-level reinterpretation (pointer ↔ integer, pointer ↔
-    /// pointer-of-different-pointee, class ↔ integer).
+    /// Bit-level reinterpretation between values whose representations
+    /// differ (e.g. a class instance word-sliced into an integer of a
+    /// different width).
     Reinterpret,
+    /// The conversion is semantically demanded but representation-
+    /// identical: M3 may emit **no** operation. This is deliberately
+    /// distinct from `conv: None`, which means the use site demands no
+    /// conversion at all — `AsIs` records that the word-model
+    /// interconversion happened and was found to be a no-op.
+    AsIs,
 }
 
 /// One required implicit conversion at a use site (assignment, call
@@ -143,6 +150,23 @@ pub struct CallSem {
     pub defaulted: Vec<usize>,
 }
 
+/// The state of one member's byte offset.
+///
+/// A member offset is a concrete fact only when the owning class's
+/// layout is published; deferred and erroneous layouts propagate their
+/// state into the offset itself, so a consumer can never read a
+/// provisional number as a resolved one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MemberOffset {
+    /// A concrete byte offset in the instance.
+    Known(i64),
+    /// The owning class's layout is deferred (M3 const-eval obligation);
+    /// the provisional offset is not published.
+    Deferred,
+    /// The owning class's layout failed (recursion or overflow).
+    Erroneous,
+}
+
 /// The resolved identity of one member access.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MemberSem {
@@ -150,8 +174,32 @@ pub struct MemberSem {
     pub class: ClassId,
     /// The member index within that class.
     pub member: usize,
-    /// The member's byte offset in the instance.
-    pub offset: i64,
+    /// The member's byte offset in the instance (with its layout
+    /// state — see [`MemberOffset`]).
+    pub offset: MemberOffset,
+}
+
+/// The declaration an identifier use resolved to.
+///
+/// Every resolved identifier use in the semantic table records one of
+/// these, so M3 never repeats scope-chain name resolution: the payload
+/// *is* the declaration identity (a [`SymId`] into the analysis symbol
+/// arena, a function-table index, or a class id). Declaration
+/// information stays queryable through the analysis's symbol,
+/// function, and class accessors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResolvedIdent {
+    /// A variable declaration (global, local, parameter, or the
+    /// synthetic variadic pair): the symbol identity.
+    Var(SymId),
+    /// A function declaration: the function-table index.
+    Fun(usize),
+    /// A class/union type name: the class identity.
+    Class(ClassId),
+    /// A compiler-provided float constant.
+    FloatConst,
+    /// A compiler-provided intrinsic.
+    Intrinsic(Intrinsic),
 }
 
 /// The semantic resolution of one expression.
@@ -167,6 +215,8 @@ pub struct ExprSem<'a> {
     pub call: Option<CallSem>,
     /// The member resolution, for member accesses.
     pub member: Option<MemberSem>,
+    /// The resolved declaration, for identifier uses.
+    pub ident: Option<ResolvedIdent>,
     /// The implicit conversion this expression's value requires at its
     /// use site, when the consumer's type differs.
     pub conv: Option<Conversion>,
@@ -276,5 +326,28 @@ pub enum ClassLayoutState {
     /// obligations); the published numbers are not final.
     Deferred,
     /// The layout failed (recursion or overflow; diagnosed).
+    Erroneous,
+}
+
+/// The size state of any type: the propagating answer to "how many
+/// bytes is this?" that never exposes a provisional number.
+///
+/// Deferred inputs anywhere in the type's structure (a deferred array
+/// dimension, a deferred or erroneous class member, an `extern class`
+/// forward declaration) make the whole type [`Deferred`](Self::Deferred)
+/// or [`Erroneous`](Self::Erroneous); pointers break the dependency
+/// (a pointer to anything is 8 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizeState {
+    /// A concrete size in bytes.
+    Known(i64),
+    /// The size waits on unresolved constant inputs (M3 obligations);
+    /// this includes by-value containment in a deferred or `extern`
+    /// class.
+    Deferred,
+    /// The size is genuinely unspecified (`[]` without a dimension,
+    /// the `Error` fallback).
+    Unspecified,
+    /// The size is invalid (an erroneous class layout).
     Erroneous,
 }

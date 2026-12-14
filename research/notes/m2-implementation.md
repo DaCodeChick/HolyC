@@ -99,7 +99,11 @@ extension (not reference-faithful), **[U]** unresolved.
      switch case collection with per-case spans, duplicate case
      detection ([HC-D020]), switch range protocol ([HC-D019]: clamp
      `0<lo<=16 → 0`, then require `0 < hi-lo+1 <= 0xFFFF`), goto label
-     resolution ([HC-D028]);
+     resolution ([HC-D028]); case ranges use the three-dot spelling
+     `case lo...hi:` — the two-dot `..` spelling in
+     `research/holyc/conformance/04-statements.md` is a documented
+     corpus discrepancy (the language's range operator lexes as an
+     ellipsis; see the M2 audit-remediation record);
    - top-level statements collected into a synthetic init block (F19)
      with program-duration variable lifetimes (no unused-local warnings
      there — function bodies only).

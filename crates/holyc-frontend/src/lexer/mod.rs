@@ -1906,21 +1906,17 @@ impl Lexer {
         }
     }
 
-    /// `defined` / `defined(X)` / `defined X` — token accounting per the
-    /// project's recorded decisions (`research/notes/m1-audit-remediation.md`,
-    /// second pass):
+    /// `defined` / `defined(X)` / `defined X` — token accounting per
+    /// the project's recorded decisions:
     ///
     /// - Parenthesis-free form: the token after the name is consumed
-    ///   unconditionally (and discarded) — the reference paren-counting
-    ///   behavior, matched by the parser lane's `parse_defined`.
-    /// - Parenthesized form: conventional **balanced** parentheses — the
-    ///   token after the subject is the first closing paren and the
+    ///   unconditionally (and discarded), keeping this lane's token
+    ///   accounting identical to the parser's `defined` handling.
+    /// - Parenthesized form: conventional **balanced** parentheses —
+    ///   the token after the subject is the first closing paren and the
     ///   counting validates one `)` per opening paren. This is a
-    ///   deliberate project decision **diverging from the reference**, whose
-    ///   accounting consumes one extra token after the subject and
-    ///   therefore requires one additional `)` (the reference accepts
-    ///   `defined(X))` and rejects `defined(X)` here). The divergence is
-    ///   recorded, not claimed as reference equivalence.
+    ///   deliberate project decision; the recorded rationale lives in
+    ///   the project's research notes, not here.
     fn eval_defined(&mut self) -> Option<ConstVal> {
         let mut parens = 0;
         // LParen is not a constant operator, so this counts directly against

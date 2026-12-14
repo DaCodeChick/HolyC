@@ -1285,6 +1285,7 @@ impl<'a> Parser<'a> {
                         pre_type: Some(pre),
                         members,
                         tail_vars: Vec::new(),
+                        forward: false,
                         span,
                     };
                     // The remaining declarators in this group declare
@@ -1881,6 +1882,22 @@ impl<'a> Parser<'a> {
                 return None;
             }
         }
+        // The bodyless forward-declaration form (`extern class Name;`):
+        // no member list follows the name — the record awaits its
+        // definition (only pointer references are valid until then).
+        if self.at_p(Punct::Semicolon) {
+            self.tok();
+            return Some(DeclOut::Class(Box::new(ClassDecl {
+                kind,
+                name,
+                base: base_cls,
+                pre_type: None,
+                members: Vec::new(),
+                tail_vars: Vec::new(),
+                forward: true,
+                span: self.last_span_of(&start.span),
+            })));
+        }
         // Member list: the list entry skips one `(`/`{` and runs to `}`.
         if self.at_p(Punct::LBrace) || self.at_p(Punct::LParen) {
             self.tok();
@@ -1906,6 +1923,7 @@ impl<'a> Parser<'a> {
             pre_type: None,
             members,
             tail_vars,
+            forward: false,
             span: self.last_span_of(&start.span),
         };
         if cd.name.name.is_empty() {
@@ -2955,14 +2973,13 @@ impl<'a> Parser<'a> {
     /// `defined` subject: consecutive `(`, then *exactly one* token (a
     /// non-identifier folds to FALSE without error), then one `)` per
     /// `(`. In the parenthesis-free form the token **after** the subject
-    /// is additionally consumed and discarded — the reference
-    /// paren-counting behavior, which keeps this lane consistent with the
-    /// lexer's constant-expression evaluator (`eval_defined`). The
-    /// parenthesized form uses conventional balanced parentheses: this is
-    /// a deliberate project decision diverging from the reference's
-    /// extra-closing-paren accounting (recorded in
-    /// `research/notes/m1-audit-remediation.md`, second pass). The keyword
-    /// token itself is consumed by the caller.
+    /// is additionally consumed and discarded — the project's recorded
+    /// token-accounting decision, which keeps this lane consistent with
+    /// the lexer's constant-expression evaluator (`eval_defined`). The
+    /// parenthesized form uses conventional balanced parentheses: this
+    /// is a deliberate project decision (recorded rationale: the
+    /// project's research notes). The keyword token itself is consumed
+    /// by the caller.
     fn parse_defined(&mut self, s0: Span) -> Option<Expr> {
         let mut j = 0u32;
         while self.eat_p(Punct::LParen) {
@@ -2974,9 +2991,9 @@ impl<'a> Parser<'a> {
             _ => None,
         };
         if j == 0 {
-            // Parenthesis-free form: the reference consumes (and
-            // discards) the token following the subject; match it so
-            // both `defined` lanes account tokens identically.
+            // Parenthesis-free form: the token following the subject is
+            // consumed (and discarded) so both `defined` lanes account
+            // tokens identically.
             let _ = self.tok();
         }
         for _ in 0..j {
@@ -3308,6 +3325,29 @@ mod tests {
             panic!()
         };
         assert!(matches!(&e.decls[0], ExternItem::Class(_)));
+    }
+
+    #[test]
+    fn bodyless_forward_class() {
+        // `extern class Q;` — the forward-declaration form parses with no
+        // members and the forward flag set; a braced empty body is a
+        // definition, not a forward declaration.
+        let u = unit_of("extern class Q;");
+        let Stmt::Extern(e) = &u.stmts[0] else {
+            panic!()
+        };
+        let ExternItem::Class(cd) = &e.decls[0] else {
+            panic!()
+        };
+        assert!(cd.forward);
+        assert!(cd.members.is_empty());
+        assert_eq!(&*cd.name.name, "Q");
+
+        let u = unit_of("class E {};");
+        let Stmt::ClassDecl(cd) = &u.stmts[0] else {
+            panic!()
+        };
+        assert!(!cd.forward, "a braced empty body is a definition");
     }
 
     #[test]
