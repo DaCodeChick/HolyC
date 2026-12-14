@@ -1,41 +1,100 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! `holyc` binary — CLI driver entry point (M0: surface only).
+//! `holyc` binary — CLI driver entry point.
+//!
+//! M1 surface: `--parse-only` runs the lexer + parser fast lane
+//! (`docs/03` §4) and renders diagnostics. The compilation pipeline modes
+//! stay honestly unavailable until their milestones.
 
 use std::process::ExitCode;
+
+use holyc_frontend::diag::Dialect;
 
 /// Crate version, reported by `--version`.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+fn usage(mut out: impl FnMut(&str)) {
+    out("usage: holyc [OPTIONS] <input.hc|input.zc>");
+    out("");
+    out("options:");
+    out("  --parse-only        lex + parse only (M1 fast lane; no codegen yet)");
+    out("  --dialect <d>       holyC | zealc (default: .zc → zealc, else holyC)");
+    out("  -V, --version       print version and exit");
+    out("  -h, --help          print this help and exit");
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.as_slice() {
-        [] => {
-            eprintln!("usage: holyc [OPTIONS] <input.hc|input.zc>");
-            eprintln!(
-                "the compiler pipeline is not implemented yet (roadmap M1+; see docs/04-roadmap.md)"
-            );
-            ExitCode::FAILURE
-        }
-        [flag] if flag == "--version" || flag == "-V" => {
-            println!("holyc {VERSION}");
-            ExitCode::SUCCESS
-        }
-        [flag] if flag == "--help" || flag == "-h" => {
-            println!("holyc {VERSION} — portable HolyC/ZealC compiler (under construction)");
-            println!();
-            println!("usage: holyc [OPTIONS] <input.hc|input.zc>");
-            println!();
-            println!("options:");
-            println!("  -V, --version   print version and exit");
-            println!("  -h, --help      print this help and exit");
-            ExitCode::SUCCESS
-        }
-        _ => {
-            eprintln!(
-                "holyc: compilation is not implemented yet — no milestone before M1 produces a compiler"
-            );
-            eprintln!("see docs/04-roadmap.md for the milestone plan");
-            ExitCode::FAILURE
+
+    let mut parse_only = false;
+    let mut dialect: Option<Dialect> = None;
+    let mut input: Option<String> = None;
+
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-V" | "--version" => {
+                println!("holyc {VERSION}");
+                return ExitCode::SUCCESS;
+            }
+            "-h" | "--help" => {
+                usage(|s| println!("{s}"));
+                return ExitCode::SUCCESS;
+            }
+            "--parse-only" => parse_only = true,
+            "--dialect" => match it.next().as_deref() {
+                Some("holyC") | Some("holyc") => dialect = Some(Dialect::HolyC),
+                Some("zealc") | Some("zeal_c") => dialect = Some(Dialect::ZealC),
+                Some(other) => {
+                    eprintln!("holyc: --dialect must be holyC|zealc, got {other:?}");
+                    return ExitCode::FAILURE;
+                }
+                None => {
+                    eprintln!("holyc: --dialect requires a value (holyC|zealc)");
+                    return ExitCode::FAILURE;
+                }
+            },
+            other if other.starts_with('-') => {
+                eprintln!("holyc: unknown option {other:?}");
+                usage(|s| eprintln!("{s}"));
+                return ExitCode::FAILURE;
+            }
+            other => {
+                if input.is_some() {
+                    eprintln!("holyc: more than one input file");
+                    return ExitCode::FAILURE;
+                }
+                input = Some(other.to_string());
+            }
         }
     }
+
+    let Some(input) = input else {
+        eprintln!("usage: holyc [OPTIONS] <input.hc|input.zc>");
+        eprintln!(
+            "the compilation pipeline is not implemented yet (roadmap M1+; see docs/04-roadmap.md)"
+        );
+        return ExitCode::FAILURE;
+    };
+
+    if !parse_only {
+        eprintln!(
+            "holyc: compilation is not implemented yet — only --parse-only runs at M1 \
+             (see docs/04-roadmap.md)"
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let path = std::path::Path::new(&input);
+    let dialect = dialect.unwrap_or_else(|| holyc::driver::dialect_for_path(path));
+    let run = match holyc::driver::parse_file(path, dialect) {
+        Some(r) => r,
+        None => {
+            eprintln!("holyc: cannot read {input}");
+            return ExitCode::FAILURE;
+        }
+    };
+    for d in &run.diagnostics {
+        eprintln!("{d}");
+    }
+    ExitCode::from(run.exit_code() as u8)
 }

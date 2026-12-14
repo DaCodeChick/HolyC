@@ -1,0 +1,10 @@
+# T11 — `do ... while` requires a terminating `;` (HC-STM-03).
+id = "T11"
+dialect = "holyC"
+kind = "diag"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/t11-do-nosemi.hc"
+expect_exit = 1
+expect_diag = ["HC-D044"]

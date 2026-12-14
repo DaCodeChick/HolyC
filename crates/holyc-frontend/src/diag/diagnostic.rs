@@ -105,6 +105,10 @@ pub struct Diagnostic {
     pub span: Option<Span>,
     /// Template arguments filling `{}` placeholders in the message template.
     pub args: Vec<Arg>,
+    /// Explicit message for diagnostics without catalogued reference
+    /// wording (C/T classes). D-class diagnostics ignore this field and
+    /// always resolve through the catalog.
+    pub original_message: Option<String>,
 }
 
 impl Diagnostic {
@@ -123,6 +127,23 @@ impl Diagnostic {
             severity,
             span,
             args,
+            original_message: None,
+        }
+    }
+
+    /// Creates a compiler-/target-original diagnostic with an explicit
+    /// message (no catalog entry; the message is rendered verbatim).
+    #[must_use]
+    pub fn original(
+        class: DiagnosticClass,
+        id: DiagnosticId,
+        severity: Severity,
+        span: Option<Span>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            original_message: Some(message.into()),
+            ..Self::new(class, id, severity, span, Vec::new())
         }
     }
 }

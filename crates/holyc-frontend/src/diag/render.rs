@@ -108,15 +108,18 @@ pub fn render_json_array(
 /// Resolves the message template for `d` in `dialect`, unfilled.
 ///
 /// D-class diagnostics resolve through the catalog (ZealC uses the verified
-/// per-entry reword when present). Other classes have no catalogued
-/// reference wording; their stable artifact is the ID and the message is
-/// supplied by the emitting stage (M0 renders a marked placeholder).
+/// per-entry reword when present). Other classes carry an explicit
+/// `original_message` supplied by the emitting stage; without one the stable
+/// artifact is the ID and a marked placeholder is rendered.
 fn message_for(d: &Diagnostic, dialect: Dialect) -> String {
     if let (DiagnosticClass::Language, Some(entry)) = (d.class, catalog::lookup(d.id)) {
         return match dialect {
             Dialect::HolyC => entry.message.to_string(),
             Dialect::ZealC => entry.message_zealc.unwrap_or(entry.message).to_string(),
         };
+    }
+    if let Some(m) = &d.original_message {
+        return m.clone();
     }
 
     format!(

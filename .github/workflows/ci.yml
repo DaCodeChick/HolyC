@@ -66,3 +66,9 @@ jobs:
           cargo run -p holyc --bin holyc-conformance -- \
             conformance/selftest --report /tmp/conf-report.json
           cat /tmp/conf-report.json
+
+      - name: Conformance fast lane (M1 parse-only)
+        run: |
+          cargo run -p holyc --bin holyc-conformance -- --parse-only \
+            conformance/holyc --report /tmp/conf-holyc.json
+          cat /tmp/conf-holyc.json

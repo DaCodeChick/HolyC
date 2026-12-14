@@ -1,0 +1,11 @@
+# T9 — an unclosed `start:` group is an error (HC-STM-05/05a).
+# `diag` kind: exact ordered diagnostic IDs.
+id = "T9"
+dialect = "holyC"
+kind = "diag"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/t09-start-noend.hc"
+expect_exit = 1
+expect_diag = ["HC-D021"]

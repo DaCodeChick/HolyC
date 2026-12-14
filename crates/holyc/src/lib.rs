@@ -26,3 +26,6 @@
 // rather than deleting pins.
 
 pub mod conf;
+/// M1 parse-only driver (lex + parse + diagnostic rendering) shared by the
+/// CLI and the conformance harness.
+pub mod driver;

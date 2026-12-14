@@ -1,0 +1,10 @@
+# T8 — bare `case:` auto-numbering parses cleanly (HC-STM-06, HC-STM-05).
+# `unit` kind: parse-only, expects a clean parse (exit 0).
+id = "T8"
+dialect = "holyC"
+kind = "unit"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/t08-nullcase.hc"
+expect_exit = 0

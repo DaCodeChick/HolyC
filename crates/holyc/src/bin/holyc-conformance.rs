@@ -10,14 +10,19 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
-    // Compiler-driven modes: recognized, honestly refused until M1+.
-    for mode in ["--parse-only", "--jit", "--aot", "--bytes"] {
+    // The `--parse-only` fast lane (unit/diag kinds) is real from M1; the
+    // remaining compiler-driven modes stay honestly refused until they exist.
+    let mut parse_only = false;
+    for mode in ["--jit", "--aot", "--bytes"] {
         if args.iter().any(|a| a == mode) {
             eprintln!(
-                "holyc-conformance: mode {mode} requires the compiler pipeline (roadmap M1+); it is not faked at M0"
+                "holyc-conformance: mode {mode} requires the compiler pipeline (roadmap M2+); it is not faked"
             );
             return ExitCode::FAILURE;
         }
+    }
+    if args.iter().any(|a| a == "--parse-only") {
+        parse_only = true;
     }
 
     let mut dir = None;
@@ -28,6 +33,7 @@ fn main() -> ExitCode {
         match a.as_str() {
             "--report" => report = it.next(),
             "--filter" => filter = it.next(),
+            "--parse-only" => parse_only = true,
             "--dialect" | "--target" => {
                 // Accepted for schema completeness; filtering by these at M0
                 // would silently skip everything, so refuse instead.
@@ -40,6 +46,7 @@ fn main() -> ExitCode {
                 println!("options:");
                 println!("  --report <path>   write the JSON report artifact to <path>");
                 println!("  --filter <substr> only run manifests whose ID contains <substr>");
+                println!("  --parse-only      run unit/diag manifests in-process (M1 fast lane)");
                 println!();
                 println!(
                     "runs every *.toml manifest in <manifest-dir> (see conformance/README.md)"
@@ -62,7 +69,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
 
-    let lines = holyc::conf::run_dir(std::path::Path::new(&dir), filter.as_deref());
+    let lines = holyc::conf::run_dir(std::path::Path::new(&dir), filter.as_deref(), parse_only);
     let json = holyc::conf::report_json(&lines);
 
     for l in &lines {

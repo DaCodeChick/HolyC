@@ -1,0 +1,10 @@
+# T23 — a switch with no matching case and no `default:` parses cleanly
+# (HC-STM-10); the runtime fall-through is M2.
+id = "T23"
+dialect = "holyC"
+kind = "unit"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/t23-switch-nomatch.hc"
+expect_exit = 0

@@ -1,0 +1,10 @@
+# T12 — arrays are not allowed in function args (HC-TYP-19).
+id = "T12"
+dialect = "holyC"
+kind = "diag"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/t12-array-arg.hc"
+expect_exit = 1
+expect_diag = ["HC-D030"]

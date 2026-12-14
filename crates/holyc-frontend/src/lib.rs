@@ -8,12 +8,20 @@
 //! rendering, `DialectSpec`, `CompilerOptions`, and the public `Diagnostic`
 //! type.
 //!
-//! At M0 the diagnostics infrastructure (§9 of the architecture doc) is
-//! implemented: diagnostic classes, severities, spans, the seeded reference
-//! condition catalog, and human/JSON rendering. The lexer/parser/sema modules
-//! land with M1/M2; this crate root intentionally contains no placeholders
-//! for them.
+//! At M1 the frontend carries the lexer + directives/conditional
+//! compilation (incl. the injectable source-stream stack, §13.1), the
+//! dialect boundary ([`dialect`]), and the M0 diagnostics infrastructure
+//! (§9 of the architecture doc). The parser/AST and semantic analysis land
+//! within M1/M2 per the roadmap.
 
 #![deny(rust_2018_idioms)]
 
 pub mod diag;
+pub mod dialect;
+pub mod lexer;
+pub mod parser;
+
+pub use diag::{Arg, Diagnostic, DiagnosticClass, DiagnosticId, Dialect, Severity};
+pub use dialect::{CompileMode, CompilerOptions, DialectSpec};
+pub use lexer::{Lexer, Token, TokenKind};
+pub use parser::ast;

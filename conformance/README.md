@@ -1,9 +1,21 @@
-# Conformance harness (M0 skeleton)
+# Conformance harness (M0 skeleton + M1 parse lane)
 
-Runner: `cargo run -p holyc --bin holyc-conformance -- <manifest-dir> [--report out.json] [--filter SUBSTR]`.
+Runner: `cargo run -p holyc --bin holyc-conformance -- [OPTIONS] <manifest-dir>`.
 Schema and runner implementation: `crates/holyc/src/conf.rs`.
 
-## Manifest format (M0 subset)
+Options:
+
+- `--report <path>` — write the JSON report artifact to `<path>` (otherwise
+  printed to stdout).
+- `--filter <substr>` — only run manifests whose ID contains `<substr>`.
+- `--parse-only` — enable the in-process `unit`/`diag` kinds (the `docs/03`
+  §4 fast lane). Without it those kinds are skipped with an explicit reason.
+- `-h` / `--help` — usage.
+
+The compiler-driven modes (`--jit`, `--aot`, `--bytes`) are recognized but
+refuse to run until their milestone exists; they are never faked.
+
+## Manifest format (M1 subset)
 
 One file per test. TOML-*shaped*, parsed by a purpose-built strict reader —
 no TOML dependency at M0 — assessed 2026-12-13 (Q13 resolved): keep the
@@ -12,15 +24,17 @@ dependency approval) at the first trigger: nested/array-of-table manifest
 values, a second manifest consumer, or a parser bug:
 
 ```toml
-id          = "SELFTEST-01"        # required; corpus ID verbatim for real tests
-dialect     = "holyC"              # holyC | zealc | both
-kind        = "command"            # M0 executes kind = "command" only
-targets     = ["any"]              # x86_64 | aarch64 | any
-evidence    = "source-derived"     # source-derived | verified
-status      = "active"             # active | deferred | advisory
-command     = ["/bin/echo", "hi"]  # required for kind = "command"
-expect_exit = 0
-expect_stdout = "hi\n"             # optional; escapes: \n \r \t \" \\
+id          = "T9"                   # required; corpus ID verbatim for real tests
+dialect     = "holyC"                # holyC | zealc | both
+kind        = "unit"                 # command | unit | diag (M1); later kinds M2+
+targets     = ["any"]                # x86_64 | aarch64 | any
+evidence    = "source-derived"       # source-derived | verified
+status      = "active"               # active | deferred | advisory
+expect_exit = 1                      # expected process/run exit status
+source      = "fixtures/t09.hc"      # required for kind = unit|diag (manifest-dir relative)
+expect_diag = ["HC-D021"]            # diag: exact ordered IDs; unit: optional
+command     = ["/bin/echo", "hi"]    # required for kind = "command"
+expect_stdout = "hi\n"               # command: optional; escapes \n \r \t \" \\
 ```
 
 Rules:
@@ -29,17 +43,31 @@ Rules:
   schema is strict on purpose — manifests are conformance artifacts).
 - `status = deferred|advisory` manifests are reported but never gate the
   suite (`docs/03` §4).
-- Corpus test kinds (`unit`, `diag`, `run`, `bytes`, `differential`,
-  `layout`, `arch-gated`) map to compiler-driven runner modes that arrive
-  with M1+; at M0 they are skipped with an explicit reason, never faked.
-- Real tests carry corpus IDs verbatim (`HC-LEX-01`, `T1`, …) —
-  traceability is the point. Migrated fixtures start at their milestones.
+- `kind = "unit"` runs the source through the lexer + parser in-process and
+  asserts the exit-status rule (any error-severity diagnostic ⇒ exit 1). With
+  `expect_diag` set, it additionally asserts the exact ordered diagnostic-ID
+  list. A clean fixture therefore uses `expect_exit = 0`.
+- `kind = "diag"` is the same plus a **required** `expect_diag`; it pins the
+  exact diagnostic conditions, IDs and order.
+- `kind = "command"` spawns an external command (harness self-tests).
+- The remaining corpus kinds (`run`, `bytes`, `advisory`, `differential`,
+  `layout`, `arch-gated`) map to runner modes that arrive with M2+; at M1 they
+  are skipped with an explicit reason, never faked.
+- Real tests carry corpus IDs verbatim (`T9`, `HC-LEX-01`, …) — traceability
+  is the point.
 
-## Self-tests
+## Test suites
 
-`selftest/` holds infrastructure self-tests (external commands only — they
-test the harness, not the language). CI runs:
+- `selftest/` — infrastructure self-tests (external commands only; they test
+  the harness, not the language).
+- `holyc/` — HolyC language conformance fixtures (M1 parse lane): `unit`
+  acceptance cases (T8, T14, T22, T23) and `diag` rejection cases (T9, T11,
+  T12, T13, T15), each fixture citing its requirement ID in a header comment.
+  Fixtures are minimal original programs, never OS source.
+
+CI runs both suites:
 
 ```sh
-cargo run -p holyc --bin holyc-conformance -- conformance/selftest --report /tmp/conf-report.json
+cargo run -p holyc --bin holyc-conformance -- --parse-only conformance/selftest --report /tmp/conf-selftest.json
+cargo run -p holyc --bin holyc-conformance -- --parse-only conformance/holyc    --report /tmp/conf-holyc.json
 ```

@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Conformance harness skeleton (`docs/03-conformance-and-testing.md` §4).
 //!
-//! # Status (M0)
+//! # Status (M1)
 //!
 //! The harness *infrastructure* is real: manifest parsing, a command-kind
 //! runner, status gating (active vs deferred/advisory), deterministic
-//! ordering, and a JSON report artifact. The compiler-driven modes
-//! (`--parse-only`, `--jit`, `--aot`, `--bytes`) are recognized by the CLI
-//! but refuse to run until the corresponding milestone exists — they are
-//! never faked.
+//! ordering, and a JSON report artifact. From M1 the in-process
+//! `kind = "unit"`/`"diag"` runner exists (lex + parse + diagnostic comparison via
+//! [`holyc_frontend`]); the remaining compiler-driven modes (`--jit`,
+//! `--aot`, `--bytes`) are recognized by the CLI but refuse to run until
+//! the corresponding milestone exists — they are never faked.
 //!
 //! # Manifest format (M0 subset)
 //!
@@ -18,13 +19,15 @@
 //! ```text
 //! id          = "SELFTEST-01"        # required; corpus ID verbatim for real tests
 //! dialect     = "holyC"              # holyC | zealc | both
-//! kind        = "command"            # M0: command only; corpus kinds arrive M1+
+//! kind        = "command"            # command | unit | diag (M1); later kinds M2+
 //! targets     = ["any"]              # x86_64 | aarch64 | any
 //! evidence    = "source-derived"     # source-derived | verified
 //! status      = "active"             # active | deferred | advisory
 //! command     = ["/bin/echo", "hi"]  # required for kind = "command"
 //! expect_exit = 0
 //! expect_stdout = "hi\n"             # optional; \n \" \\ escapes
+//! source      = "fixtures/x.hc"      # required for kind = unit|diag (manifest-dir relative)
+//! expect_diag = ["HC-D044"]          # diag: exact ordered IDs; unit: optional
 //! ```
 //!
 //! Lines starting with `#` are comments. Unknown keys are an error (the
@@ -79,6 +82,10 @@ pub struct Manifest {
     pub expect_exit: i32,
     /// Expected stdout, `None` = not asserted.
     pub expect_stdout: Option<String>,
+    /// Source file for `kind = "unit"`/`"diag"` (manifest-directory relative).
+    pub source: String,
+    /// Expected diagnostic IDs in emission order (required for `diag`).
+    pub expect_diag: Vec<String>,
     /// Source path (for report provenance).
     pub path: String,
 }
@@ -137,6 +144,8 @@ pub fn parse_manifest(path: &Path) -> Result<Manifest, ManifestError> {
     let mut command = None;
     let mut expect_exit = None;
     let mut expect_stdout = None;
+    let mut source = None;
+    let mut expect_diag = None;
 
     for (i, raw) in text.lines().enumerate() {
         let line = raw.trim();
@@ -183,6 +192,8 @@ pub fn parse_manifest(path: &Path) -> Result<Manifest, ManifestError> {
             "expect_stdout" => {
                 expect_stdout = Some(parse_string(&p, line_no, value)?);
             }
+            "source" => source = Some(parse_string(&p, line_no, value)?),
+            "expect_diag" => expect_diag = Some(parse_string_array(&p, line_no, value)?),
             other => {
                 return Err(ManifestError::Parse {
                     path: p.clone(),
@@ -221,6 +232,8 @@ pub fn parse_manifest(path: &Path) -> Result<Manifest, ManifestError> {
         command: command.unwrap_or_default(),
         expect_exit: expect_exit.unwrap_or(0),
         expect_stdout,
+        source: source.unwrap_or_default(),
+        expect_diag: expect_diag.unwrap_or_default(),
         path: p,
     })
 }
@@ -326,14 +339,23 @@ pub enum Outcome {
     Skipped(String),
 }
 
-/// Runs one manifest's command and compares against expectations.
-pub fn run_manifest(m: &Manifest) -> Outcome {
+/// Runs one manifest and compares against expectations.
+///
+/// `parse_only` enables the `unit`/`diag` kinds (the `docs/03` §4 fast
+/// lane); without it they are skipped with an explicit reason.
+pub fn run_manifest(m: &Manifest, parse_only: bool) -> Outcome {
     if m.status != Status::Active {
         return Outcome::Skipped(format!("status = {:?}", m.status));
     }
+    if m.kind == "unit" || m.kind == "diag" {
+        if !parse_only {
+            return Outcome::Skipped("kind unit|diag requires the --parse-only runner mode".into());
+        }
+        return run_parse_manifest(m);
+    }
     if m.kind != "command" {
         return Outcome::Skipped(format!(
-            "kind {:?} requires compiler milestones (M1+); M0 executes kind = \"command\" only",
+            "kind {:?} requires compiler milestones (M2+); M1 executes kind = \"command\" and kind = \"unit\"/\"diag\" (with --parse-only)",
             m.kind
         ));
     }
@@ -374,8 +396,55 @@ pub struct ReportLine {
     pub path: String,
 }
 
+/// Runs one `kind = "unit"`/`"diag"` manifest in-process: lex + parse the
+/// source file and compare the exit-status rule (any error-severity
+/// diagnostic) and, when asserted, the exact ordered diagnostic-ID list.
+fn run_parse_manifest(m: &Manifest) -> Outcome {
+    if m.source.is_empty() {
+        return Outcome::Fail(vec!["unit|diag test without `source`".into()]);
+    }
+    if m.kind == "diag" && m.expect_diag.is_empty() {
+        return Outcome::Fail(vec!["diag test without `expect_diag`".into()]);
+    }
+    let manifest_dir = Path::new(&m.path)
+        .parent()
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    let source = manifest_dir.join(&m.source);
+    let dialect = match m.dialect {
+        DialectApp::HolyC => holyc_frontend::diag::Dialect::HolyC,
+        DialectApp::ZealC => holyc_frontend::diag::Dialect::ZealC,
+        // Differential parse manifests run the HolyC pass; ZealC deltas are
+        // M6 (no premature dialect behavior at M1).
+        DialectApp::Both => holyc_frontend::diag::Dialect::HolyC,
+    };
+    let run = match crate::driver::parse_file(&source, dialect) {
+        Some(r) => r,
+        None => return Outcome::Fail(vec![format!("cannot read source {}", source.display())]),
+    };
+    let mut failures = Vec::new();
+    let code = run.exit_code();
+    if code != m.expect_exit {
+        failures.push(format!(
+            "exit: expected {}, got {} (diagnostics: {:?})",
+            m.expect_exit, code, run.diagnostics
+        ));
+    }
+    if !m.expect_diag.is_empty() && run.diag_ids != m.expect_diag {
+        failures.push(format!(
+            "diag: expected {:?}, got {:?}",
+            m.expect_diag, run.diag_ids
+        ));
+    }
+    if failures.is_empty() {
+        Outcome::Pass
+    } else {
+        Outcome::Fail(failures)
+    }
+}
+
 /// Runs every `*.toml` manifest in `dir`, sorted by ID (deterministic).
-pub fn run_dir(dir: &Path, filter: Option<&str>) -> Vec<ReportLine> {
+pub fn run_dir(dir: &Path, filter: Option<&str>, parse_only: bool) -> Vec<ReportLine> {
     let mut manifests = Vec::new();
     let entries = std::fs::read_dir(dir).expect("manifest dir must be readable");
     for e in entries.flatten() {
@@ -392,7 +461,7 @@ pub fn run_dir(dir: &Path, filter: Option<&str>) -> Vec<ReportLine> {
         .into_iter()
         .filter(|m| filter.is_none_or(|f| m.id.contains(f)))
         .map(|m| {
-            let outcome = run_manifest(&m);
+            let outcome = run_manifest(&m, parse_only);
             ReportLine {
                 id: m.id,
                 outcome,

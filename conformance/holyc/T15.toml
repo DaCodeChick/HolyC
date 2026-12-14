@@ -1,0 +1,11 @@
+# T15 — only one base class is allowed (HC-TYP-08). Uses the comma form that
+# reaches the reference's check (see the fixture note on the corpus colon form).
+id = "T15"
+dialect = "holyC"
+kind = "diag"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/t15-one-base.hc"
+expect_exit = 1
+expect_diag = ["HC-D015"]

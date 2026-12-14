@@ -47,11 +47,14 @@ both pipelines); M8 last.
    rendering, dialect template table seed (82 conditions from ZC-DIFF-08 +
    HC-ERR-*), `no_warn` scope placeholder. ✅ implemented with a 41/82
    catalog seed (the corpus-grouped subset); remaining 41 extracted at
-   M1/M2; `no_warn` is a parser statement — arrives with M1 grammar.
+   M1/M2 (M1 raised the catalog to 64 IDs — `HC-D042…64` parse-site and
+   lexer messages; the rest land with M2 sema wording — see
+   `research/notes/m1-implementation.md`); `no_warn` is a parser statement — arrives with M1 grammar.
 5. Conformance harness skeleton: manifest schema (`03` §4), runner modes,
    report artifacts; **no tests migrated yet** (they arrive with their
    milestones). ✅ `holyc-conformance` runs the strict-subset manifests with
-   status gating + JSON reports; self-tests green.
+   status gating + JSON reports; self-tests green. M1 adds the `unit`/`diag`
+   `--parse-only` lane and 9 HolyC fixtures under `conformance/holyc/`.
 6. Backend verification tasks V1–V7 (`02` §8) executed and recorded in
    `research/notes/backend-verification.md` (new directory; research corpus
    untouched). **DONE 2026-12-12 — extended beyond V1–V7 to the full
@@ -71,14 +74,15 @@ harness runs a synthetic self-test manifest ✅ (3 pass + 1 deferred skip, JSON
 report); license metadata in place ✅ (per-crate SPDX headers + license split,
 test-enforced; the repo `LICENSE` remains the pre-existing unmodified AGPL-3.0
 text — no new license text files created; per-crate license-file formalities
-remain Q6).
+closed in the finalization pass, Q6 resolved 2026-12-13 — see
+`research/notes/m0-implementation.md` §13).
 **Risks:** `cranelift-object` inadequacy discovered here → invoke LLVM
 fallback trigger 1 (`02` §6) *before* any language code exists — this is
 exactly why V2 is an M0 task. **M0 outcome: trigger 1 not fired —
 `cranelift-object` emit/link/execute verified for Mach-O and ELF (incl.
 x86-64 cross and s390x BE), conditional on PIC (`01` §13.8 item 8).**
 
-### M1 — Lexer & parser (HolyC)  **[P]**
+### M1 — Lexer & parser (HolyC)  **[P — implemented 2026-12-13; results in `research/notes/m1-implementation.md`]**
 
 **Scope:** lexer with char bitmaps, literals (decimal/hex/binary, char
 constants, strings with documented escapes), nested `/* */` comments,

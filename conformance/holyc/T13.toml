@@ -1,0 +1,10 @@
+# T13 — F32 is not a type (HC-TYP-03).
+id = "T13"
+dialect = "holyC"
+kind = "diag"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/t13-f32.hc"
+expect_exit = 1
+expect_diag = ["HC-D034"]

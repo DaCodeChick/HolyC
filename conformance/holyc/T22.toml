@@ -1,0 +1,9 @@
+# T22 — block comments nest (HC-LEX-06a).
+id = "T22"
+dialect = "holyC"
+kind = "unit"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/t22-nested-comment.hc"
+expect_exit = 0

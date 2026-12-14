@@ -1,0 +1,9 @@
+# T14 — postfix typecasting parses cleanly (HC-TYP-22).
+id = "T14"
+dialect = "holyC"
+kind = "unit"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/t14-postfix-cast.hc"
+expect_exit = 0
