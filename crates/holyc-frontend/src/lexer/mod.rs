@@ -1,46 +1,41 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! The HolyC lexer — a faithful transcription of `Compiler/Lex.HC` `Lex()`
-//! plus the directive/conditional-compilation machinery that lives inside
-//! the reference lexer (F2: there is no separate preprocessor pass).
+//! The HolyC lexer: a single-pass scanner producing the token stream, with
+//! `#define` expansion, `#include` and conditional compilation handled
+//! inside the lexer (there is no separate preprocessor pass).
 //!
-//! # Reference structure mirrored here
+//! # Structure
 //!
-//! - `Lex()` dispatch (`Compiler/Lex.HC` ~441–1195): byte-classified token
-//!   start; identifiers with `#define` body injection (`LexIncludeStr`);
-//!   number/string/char-const scanning; dual-token punctuation tables
-//!   (`cmp.dual_U16_tokens1/2/3`, `Compiler/CInit.HC` ~258–296); nested
-//!   `/* */` comments; `$`-skip; `#`-directives.
-//! - Conditional compilation (`Lex.HC` ~810–1020): the `CCF_IN_IF` sentinel
-//!   mechanism is reproduced *as-is* — during a `#if`-family condition
-//!   expression, `#if`/`#ifdef`/`#ifndef`/`#ifaot`/`#ifjit`/`#else`/`#endif`
-//!   are returned as sentinel tokens instead of being processed, and the
-//!   dispatch after the expression jumps between region handlers. Skipped
-//!   regions use the reference's raw character scan: `#` is consumed by the
-//!   scan loop and the following keyword is lexed as a plain identifier and
-//!   counted (`PrsKeyWord`), so nested directives inside skipped regions are
-//!   **neither evaluated nor processed** (the skip loop never sees a `#`
-//!   inside `Lex`, so no directive machinery runs).
-//! - One-token lookahead (`peek_token`): the reference prefetches one
-//!   character after every token (`lex_end`); the observable quirk is that
+//! - Byte-classified token start: identifiers with `#define` body
+//!   injection; number/string/char-const scanning; dual-token
+//!   punctuation (two-character spellings decided with one lookahead
+//!   character); nested `/* */` comments; `$`-skip; `#`-directives.
+//! - Conditional compilation uses sentinel tokens: during a `#if`-family
+//!   condition expression, `#if`/`#ifdef`/`#ifndef`/`#ifaot`/`#ifjit`/
+//!   `#else`/`#endif` are returned as sentinel tokens instead of being
+//!   processed, and the dispatch after the expression jumps between
+//!   region handlers. Skipped regions use a raw character scan: `#` is
+//!   consumed by the scan loop and the following keyword is lexed as a
+//!   plain identifier and counted, so nested directives inside skipped
+//!   regions are **neither evaluated nor processed**.
+//! - One-token lookahead (`peek_token`): the observable quirk is that
 //!   directives take effect while the *following* token is being fetched
-//!   (HC-LEX-26, `Doc/Quirks.DD`).
+//!   (HC-LEX-26).
 //!
 //! # Divergences (recorded in `research/notes/m1-implementation.md`)
 //!
 //! - DolDoc (`.DD`) source input is deferred: doc-mode token synthesis
-//!   (`TK_SUPERSCRIPT`/`TK_SUBSCRIPT`/`TK_NORMALSCRIPT` from doc entries,
-//!   `LexDollar`, `TK_INS_BIN*`) is not produced. Plain bytes 1–3 still
-//!   re-enter identifier scanning as `>`/`<`/`=` exactly like the reference
-//!   dispatch does.
+//!   (superscript/subscript/normal-script forms from doc entries and
+//!   binary-insert tokens) is not produced. Plain bytes 1–3 still re-enter
+//!   identifier scanning as `>`/`<`/`=`.
 //! - `#exe` is deferred (roadmap): a C-class diagnostic aborts the compile.
-//! - `ExtDft` appends the plain dialect default extension (`HC`/`ZC`) rather
-//!   than the reference's `"HC.Z"` (the `.Z` suffix is a TempleOS filesystem
-//!   compression convention, not a language feature).
+//! - `ext_dft` appends the plain dialect default extension (`HC`/`ZC`); a
+//!   compressed-volume suffix would be a filesystem convention, not a
+//!   language feature, and is not appended.
 //! - Defensive depth guards for `#include` and `#define` chains emit
-//!   C-class diagnostics (the reference has no bound).
-//! - `#assert` parses its expression (syntax diagnostics included) but does
-//!   not evaluate it — evaluation, and the `Assert Failed` warning for false
-//!   values, lands with M2 per the roadmap.
+//!   C-class diagnostics (the language defines no bound).
+//! - `#assert` parses its expression (syntax diagnostics included) but
+//!   does not evaluate it — evaluation, and the `Assert Failed` warning
+//!   for false values, lands with M2 per the roadmap.
 //! - `sizeof` in constant expressions covers built-in types only; `offset`
 //!   in constant expressions is deferred to M2 (needs class layout).
 //! - Non-UTF-8 string bytes are carried via Latin-1 code points (round-trips
@@ -50,9 +45,7 @@ mod source;
 mod token;
 
 pub use source::{SourceStack, ext_dft};
-pub use token::{
-    KEYWORD_COUNT, KEYWORDS, Keyword, Punct, Token, TokenKind, keyword_from_name, position_of,
-};
+pub use token::{KEYWORDS, Keyword, Punct, Token, TokenKind, keyword_from_name, position_of};
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -133,7 +126,7 @@ impl ConstVal {
 }
 
 /// Why a constant-expression evaluation stopped without a value.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Stop {
     /// A directive sentinel terminated the expression (the sentinel token
     /// was produced by the scan and is considered handled).
@@ -147,12 +140,12 @@ enum Stop {
 pub struct HelpMetadata {
     /// `#help_index` strings in emission order, with their file.
     pub help_index: Vec<(FileId, String)>,
-    /// `#help_file` targets (extension-defaulted, like the reference).
+    /// `#help_file` targets (extension-defaulted).
     pub help_file: Vec<(FileId, String)>,
 }
 
-/// Reads include files from the filesystem. Tests and embedders can replace
-/// this (the reference's filesystem is the TempleOS one).
+/// Reads include files from the filesystem. Tests and embedders can
+/// replace this.
 pub type FileReader = Box<dyn FnMut(&Path) -> Option<Vec<u8>> + 'static>;
 
 fn default_reader(path: &Path) -> Option<Vec<u8>> {
@@ -184,31 +177,27 @@ pub struct Lexer {
     /// removed; backslashes otherwise preserved verbatim).
     defines: HashMap<String, String>,
     /// Expansions performed since the last emitted token — the runaway
-    /// self-reference guard (the reference has no bound and loops forever
-    /// on `#define R R`; recorded divergence).
+    /// self-reference guard.
     expansions_since_token: usize,
-    /// `CCF_NO_DEFINES`: suppresses expansion while scanning a `#define`
-    /// name/body or an `#ifdef`/`#ifndef` subject.
+    /// Suppresses expansion while scanning a `#define` name/body or an
+    /// `#ifdef`/`#ifndef` subject.
     no_defines: bool,
-    /// `CCF_IN_IF`: true while a `#if` condition expression is being
+    /// True while a `#if` condition expression is being
     /// scanned; directive sentinels are returned as tokens instead of being
     /// processed.
     in_if_expr: bool,
-    /// Set by an uncaught D/C-class error (the reference `throw('Compiler')`
-    /// unwinds to the unit catch; compilation is over).
+    /// Set by an uncaught D/C-class error; compilation is over.
     aborted: bool,
     /// True while inside a caught expression evaluation (`#if`): D-class
-    /// errors are recorded without setting `aborted` (the reference's
-    /// `try/catch` around `LexExpression`).
+    /// errors are recorded without setting `aborted`.
     recoverable: bool,
     /// Stop reason recorded by the constant-expression evaluator.
     eval_stop: Option<Stop>,
-    /// Reference `CCF_LAST_WAS_DOT` (`Compiler/Lex.HC`:566): set when a
-    /// decimal integer's `.`-tail turned out to be a second `.` (the
-    /// `1..5` / `1...5` forms). The next `.` dispatch jumps straight to
-    /// [`Lexer::lex_dot_dot`] with the pushed-back dot as the current
-    /// character, which is what makes `1...5` lex as `I64(1) ELLIPSIS
-    /// I64(5)` (the reference's `case 0...7:` switch-range form).
+    /// Set when a decimal integer's `.`-tail turned out to be a second
+    /// `.` (the `1..5` / `1...5` forms). The next `.` dispatch jumps
+    /// straight to [`Lexer::lex_dot_dot`] with the pushed-back dot as the
+    /// current character, which is what makes `1...5` lex as
+    /// `I64(1) ELLIPSIS I64(5)`.
     last_was_dot: bool,
     /// One-token lookahead cache for the public facade.
     look: Option<Token>,
@@ -303,7 +292,7 @@ impl Lexer {
     }
 
     /// Compiler options in use (the parser reads the dialect's
-    /// `ptr_stars_num` for `PrsType`'s star limit).
+    /// `ptr_stars_num` for the declarator star limit).
     #[must_use]
     pub const fn opts(&self) -> &CompilerOptions {
         &self.opts
@@ -377,8 +366,8 @@ impl Lexer {
 
     /// Next token (public facade with one-token lookahead).
     ///
-    /// The lookahead exists so directive effects are observable at exactly
-    /// the reference's point: a directive is processed while the token
+    /// The lookahead exists so directive effects are observable at the
+    /// language-defined point: a directive is processed while the token
     /// *after* it is fetched.
     pub fn next_token(&mut self) -> Token {
         if let Some(t) = self.look.take() {
@@ -414,7 +403,7 @@ impl Lexer {
         self.look = None;
     }
 
-    /// Scans one token (the reference `Lex()`), processing directives.
+    /// Scans one token, processing directives.
     ///
     /// Returns [`TokenKind::Eof`] at end of the whole stack. Directive
     /// sentinels ([`TokenKind::DirIf`] & friends) are only produced while
@@ -423,15 +412,13 @@ impl Lexer {
         loop {
             // A directive's expression evaluation may have peeked its
             // stopping token into the lookahead cache; that token
-            // logically precedes anything the raw scan would read next
-            // (the reference holds the stopping token in `cc->token`), so
+            // logically precedes anything the raw scan would read next, so
             // it is served first.
             if let Some(tok) = self.look.take() {
                 self.expansions_since_token = 0;
                 return tok;
             }
-            // Whitespace/directive consumption loops back here (the
-            // reference's `lex_cont`).
+            // Whitespace/directive consumption loops back here.
             if let Some(tok) = self.scan_once() {
                 self.expansions_since_token = 0;
                 return tok;
@@ -439,13 +426,13 @@ impl Lexer {
         }
     }
 
-    /// One dispatch iteration of the reference `Lex()` switch. `None` means
+    /// One dispatch iteration of the scanner. `None` means
     /// "consumed, rescan" (whitespace, comments, processed directives).
     fn scan_once(&mut self) -> Option<Token> {
         let ch = self.gc();
         self.tok_start = Some((self.src.current_file(), self.tok_char_pos));
         if ch == b'\n' {
-            // Newlines are swallowed (CCF_KEEP_NEW_LINES off).
+            // Newlines are swallowed.
             return None;
         }
         if ch == b'#' {
@@ -453,7 +440,7 @@ impl Lexer {
         }
         // Identifier family: `@`, letters, `_`, bytes 128–255 — and the
         // doc-mode remaps (bytes 1–3 enter identifier scanning as
-        // `>`/`<`/`=`; reference dispatch `case TK_SUPERSCRIPT:` etc.).
+        // `>`/`<`/`=`).
         // `lex_ident` returns None when a `#define` body frame was pushed
         // (the caller rescans inside the new frame).
         if ch == b'@' || ch.is_ascii_alphabetic() || ch == b'_' || ch >= 0x80 || matches!(ch, 1..=3)
@@ -479,19 +466,17 @@ impl Lexer {
         Some(tok)
     }
 
-    /// Reads one character with span bookkeeping (`LexGetChar`).
+    /// Reads one character with span bookkeeping.
     ///
-    /// The reference's `lgc_done` exit rewrites `CH_SHIFT_SPACE` (0x1F) to
-    /// `CH_SPACE` (0x20) on **every** fetch (`Compiler/Lex.HC`:255–256,
-    /// `Kernel/KernelA.HH`:3456–3457), so 0x1F bytes inside string/char-const
-    /// content surface as 0x20.
+    /// Every fetch rewrites 0x1F (shift-space) to 0x20 (space), so 0x1F
+    /// bytes inside string/char-const content surface as 0x20.
     fn gc(&mut self) -> u8 {
         self.tok_char_pos = self.src.position_pos();
         let b = self.src.read_char();
         if b == 0x1f { 0x20 } else { b }
     }
 
-    /// Pushes one character back (`CCF_USE_LAST_U16`).
+    /// Pushes one character back (single-slot pushback).
     fn unget(&mut self, b: u8) {
         self.src.pushback(b);
     }
@@ -515,8 +500,7 @@ impl Lexer {
     ///
     /// Returns `None` when the identifier names a `#define`: the body frame
     /// is pushed and the caller rescans (no token is produced for the macro
-    /// name itself — the reference's `LexIncludeStr` pushes the body and
-    /// keeps scanning inside it).
+    /// name itself — the body is pushed and scanning continues inside it).
     fn lex_ident(&mut self, first: u8) -> Option<Token> {
         let mut buf: Vec<u8> = vec![first];
         loop {
@@ -536,18 +520,17 @@ impl Lexer {
             }
         }
         let name = String::from_utf8_lossy(&buf).into_owned();
-        // HC-LEX-10: define-body injection — the reference pushes the body
-        // as a new source frame (`LexIncludeStr`) and keeps scanning inside
-        // it; frame exhaustion returns to the includer naturally.
+        // HC-LEX-10: define-body injection — the body is pushed as a new
+        // source frame and scanning continues inside it; frame exhaustion
+        // returns to the includer naturally.
         if !self.no_defines
             && let Some(body) = self.defines.get(&name).cloned()
         {
-            // Runaway-guard: the reference loops forever on
-            // self-referential macros (`#define R R` + use → no bound,
-            // no cycle detection). Counting expansions *without an emitted
-            // token* catches the recursion (a legitimate chain eventually
-            // emits a token and resets the count) while leaving bounded
-            // expansion untouched.
+            // Runaway-guard: unguarded expansion loops forever on
+            // self-referential macros (`#define R R` + use). Counting
+            // expansions *without an emitted token* catches the recursion
+            // (a legitimate chain eventually emits a token and resets the
+            // count) while leaving bounded expansion untouched.
             self.expansions_since_token += 1;
             if self.expansions_since_token > self.opts.max_define_depth {
                 self.c_error(DiagId::DefineDepthExceeded, &[]);
@@ -561,12 +544,10 @@ impl Lexer {
             // Rescan: the next characters come from the define body.
             return None;
         }
-        let mut tok = self.finish(TokenKind::Ident);
-        tok.text = Some(name.into_boxed_str());
-        Some(tok)
+        Some(self.finish(TokenKind::Ident(name.into_boxed_str())))
     }
 
-    /// Number scanning (`Lex.HC` ~515–604): decimal/hex/binary integers,
+    /// Number scanning: decimal/hex/binary integers,
     /// floats with `1.`, `.5`, `e`/`E` exponents (`-` sign only).
     fn lex_number(&mut self, first: u8) -> Token {
         let mut i: i64 = i64::from(first - b'0');
@@ -587,21 +568,18 @@ impl Lexer {
                     // `+` in HolyC, i.e. `(i<<4)+d`.
                     i = (i << 4).wrapping_add(d);
                 } else {
-                    // The reference pushes back `last_U16` — the
-                    // **uppercased** character (`ToUpper` ran before the
-                    // test), so `0xFFg` continues with ident "G".
+                    // The pushed-back character is the **uppercased** one
+                    // (uppercasing runs before the test), so `0xFFg`
+                    // continues with ident "G".
                     if c != 0 {
                         self.unget(c);
                     }
-                    let mut tok = self.finish(TokenKind::I64);
-                    tok.int = i;
-                    return tok;
+                    return self.finish(TokenKind::I64(i));
                 }
             }
         }
         if !self.opts.decimal_only && upper == b'B' {
-            // Binary (HC-LEX-13): digits are *case-sensitive* (the reference
-            // reads them without ToUpper).
+            // Binary (HC-LEX-13): digits are *case-sensitive*.
             loop {
                 let c = self.gc();
                 if c == b'0' {
@@ -613,9 +591,7 @@ impl Lexer {
                     if c != 0 {
                         self.unget(c);
                     }
-                    let mut tok = self.finish(TokenKind::I64);
-                    tok.int = i;
-                    return tok;
+                    return self.finish(TokenKind::I64(i));
                 }
             }
         }
@@ -629,27 +605,22 @@ impl Lexer {
                 if ch != 0 {
                     self.unget(ch);
                 }
-                let mut tok = self.finish(TokenKind::I64);
-                tok.int = i;
-                return tok;
+                return self.finish(TokenKind::I64(i));
             }
             ch = self.gc();
         }
         if ch == b'.' {
             let c = self.gc();
             if c == b'.' {
-                // HC-LEX-15: `1..5` stays an integer. The reference sets
-                // `CCF_LAST_WAS_DOT` and pushes the second `.` back; the
-                // next `.` dispatch then runs `lex_dot_dot` directly with
-                // that dot as the current character (`Compiler/Lex.HC`:
-                // 562–568, 1063–1084), so `1...5` becomes
+                // HC-LEX-15: `1..5` stays an integer. Record the dot and
+                // push the second `.` back; the next `.` dispatch then
+                // runs `lex_dot_dot` directly with that dot as the
+                // current character, so `1...5` becomes
                 // `I64(1) ELLIPSIS I64(5)` and `1..5` becomes
                 // `I64(1) DOT_DOT I64(5)`.
                 self.unget(c);
                 self.last_was_dot = true;
-                let mut tok = self.finish(TokenKind::I64);
-                tok.int = i;
-                return tok;
+                return self.finish(TokenKind::I64(i));
             }
             return self.lex_float_tail(i, c);
         }
@@ -672,9 +643,7 @@ impl Lexer {
                 if ch != 0 {
                     self.unget(ch);
                 }
-                let mut tok = self.finish(TokenKind::F64);
-                tok.float = pow10_mul(i, -k);
-                return tok;
+                return self.finish(TokenKind::F64(pow10_mul(i, -k)));
             }
             ch = self.gc();
         }
@@ -697,16 +666,13 @@ impl Lexer {
                     self.unget(ch);
                 }
                 let exp = if neg_e { -j - k } else { j - k };
-                let mut tok = self.finish(TokenKind::F64);
-                tok.float = pow10_mul(i, exp);
-                return tok;
+                return self.finish(TokenKind::F64(pow10_mul(i, exp)));
             }
             ch = self.gc();
         }
     }
 
-    /// String literal (HC-LEX-19/20) with the `LexInStr` escape table
-    /// (`Compiler/Lex.HC` ~367–440).
+    /// String literal (HC-LEX-19/20) with the escape table.
     fn lex_string(&mut self) -> Token {
         let mut buf: Vec<u8> = Vec::new();
         loop {
@@ -743,9 +709,7 @@ impl Lexer {
                     }
                     b'$' => {
                         // `\$`: appends '$' and swallows an immediately
-                        // following second '$' (plain-text behavior; the
-                        // reference's dollar_cnt bookkeeping is doc-mode
-                        // only, `Lex.HC`:93–105).
+                        // following second '$' (plain-text behavior).
                         buf.push(b'$');
                         let c = self.gc();
                         if c != b'$' && c != 0 {
@@ -769,9 +733,7 @@ impl Lexer {
         // points (round-trips byte-exactly; recorded divergence).
         let text = String::from_utf8(buf.clone())
             .unwrap_or_else(|_| buf.iter().map(|&b| char::from(b)).collect());
-        let mut tok = self.finish(TokenKind::Str);
-        tok.text = Some(text.into_boxed_str());
-        tok
+        self.finish(TokenKind::Str(text.into_boxed_str()))
     }
 
     /// Character constant (HC-LEX-21…24): up to 8 bytes packed into a
@@ -841,16 +803,13 @@ impl Lexer {
                 self.lex_except(DiagId::CharConstTooLong, &[]);
             }
         }
-        let mut tok = self.finish(TokenKind::CharConst);
-        tok.int = k as i64;
-        tok
+        self.finish(TokenKind::CharConst(k))
     }
 
     /// `.`-dispatch (HC-LEX-15): `.5` floats, `..` ranges, `...` ellipsis,
     /// plain `.`.
     fn lex_dot(&mut self) -> Token {
-        // Reference `case '.'` (`Compiler/Lex.HC`:1062–1086). The
-        // `CCF_LAST_WAS_DOT` short-circuit runs `lex_dot_dot` with the
+        // The `last_was_dot` short-circuit runs `lex_dot_dot` with the
         // current (pushed-back) dot as `ch`, which is what turns `1...5`
         // into `I64(1) ELLIPSIS I64(5)`.
         if self.last_was_dot {
@@ -873,10 +832,9 @@ impl Lexer {
         self.finish(TokenKind::Punct(Punct::Dot))
     }
 
-    /// `lex_dot_dot` (`Compiler/Lex.HC`:1075–1083): emit DOT_DOT, upgraded
-    /// to ELLIPSIS when a third `.` follows. The current character must be
-    /// a `.` (either the dispatch character or the pushed-back second dot
-    /// of the `CCF_LAST_WAS_DOT` path).
+    /// Emits DOT_DOT, upgraded to ELLIPSIS when a third `.` follows. The
+    /// current character must be a `.` (either the dispatch character or
+    /// the pushed-back second dot of the `last_was_dot` path).
     fn lex_dot_dot(&mut self) -> Token {
         let c = self.gc();
         let kind = if c == b'.' {
@@ -890,7 +848,7 @@ impl Lexer {
         self.finish(kind)
     }
 
-    /// Punctuation via the dual-token tables (`cmp.dual_U16_tokens1/2/3`).
+    /// Punctuation via the dual-token tables.
     /// `None` means "consumed, rescan" (comments, `$`-skip).
     fn lex_punct(&mut self, ch: u8) -> Option<Token> {
         // tokens1: first char → (second char, token or None for `/*`).
@@ -928,9 +886,8 @@ impl Lexer {
             b'/' => Some((b'=', TokenKind::Punct(Punct::DivEqu))),
             _ => None,
         };
-        // The dual-token tables decide with ONE lookahead character (the
-        // reference reads it at `lex_end` and keeps it in CCF_USE_LAST_U16);
-        // a mismatched lookahead is pushed back untouched.
+        // The dual-token tables decide with ONE lookahead character; a
+        // mismatched lookahead is pushed back untouched.
         let need_ahead = t1.is_some() || t2.is_some() || t3.is_some();
         let c1 = if need_ahead { self.gc() } else { 0 };
         if let Some((_, tok)) = t1.filter(|(e, _)| *e == c1) {
@@ -990,19 +947,18 @@ impl Lexer {
                     }
                 }
             }
-            // `$` at EOF: the '$' token itself (reference dispatch).
+            // `$` at EOF: the '$' token itself.
             return Some(self.finish(TokenKind::Punct(Punct::Dollar)));
         }
         if let Some(p) = Punct::from_byte(ch) {
             return Some(self.finish(TokenKind::Punct(p)));
         }
-        // Unlexable byte (no reference default case exists — such bytes are
-        // doc-mode artifacts): skip and rescan. Recorded divergence.
+        // Unlexable byte: skip and rescan. Recorded divergence.
         None
     }
 
     /// `/* */` nested comment skip (HC-LEX-06a): unterminated → silent EOF
-    /// (no diagnostic; the reference returns `TK_EOF` at ~:1125–1131).
+    /// (no diagnostic).
     fn skip_block_comment(&mut self) {
         let mut depth: i32 = 1;
         while depth > 0 {
@@ -1090,21 +1046,22 @@ impl Lexer {
         )
     }
 
-    /// The `#`-directive handler (`Lex.HC` ~686–1060). Returns `None` to
+    /// The `#`-directive handler. Returns `None` to
     /// rescan (directive consumed) or a token to emit.
     fn lex_directive(&mut self) -> Option<Token> {
-        // The reference fetches the next token with full `Lex` semantics
-        // (define expansion included); a non-identifier or non-keyword token
-        // is returned to the stream as-is.
+        // Fetches the next token with full scanning semantics (define
+        // expansion included); a non-identifier or non-keyword token is
+        // returned to the stream as-is.
         let tok = self.scan();
-        if tok.kind != TokenKind::Ident {
-            return Some(tok);
-        }
-        let Some((kw, _)) = keyword_from_name(tok.ident_name()) else {
+        let kw = match &tok.kind {
+            TokenKind::Ident(name) => keyword_from_name(name),
+            _ => None,
+        };
+        let Some(kw) = kw else {
             return Some(tok);
         };
         // During condition-expression scanning the conditional keywords
-        // become sentinel tokens (CCF_IN_IF).
+        // become sentinel tokens.
         if self.in_if_expr {
             let sentinel = match kw {
                 Keyword::If => Some(TokenKind::DirIf),
@@ -1145,10 +1102,11 @@ impl Lexer {
     /// form exists); extension defaulted when absent; pushed as a frame.
     fn directive_include(&mut self) -> Option<Token> {
         let tok = self.scan();
-        if tok.kind != TokenKind::Str {
+        let name = if let TokenKind::Str(text) = tok.kind {
+            text.to_string()
+        } else {
             return Some(tok);
-        }
-        let name = tok.str_value().to_string();
+        };
         let defaulted = ext_dft(&name, self.opts.dialect_spec.include_default_ext);
         if self.src.depth() >= self.opts.max_include_depth {
             self.c_error(DiagId::IncludeDepthExceeded, &[]);
@@ -1177,10 +1135,10 @@ impl Lexer {
         self.no_defines = true;
         let tok = self.scan();
         self.no_defines = false;
-        if tok.kind != TokenKind::Ident {
-            return None; // non-identifier subject: swallowed (reference)
-        }
-        let name = tok.ident_name().to_string();
+        let TokenKind::Ident(name) = &tok.kind else {
+            return None; // non-identifier subject: swallowed
+        };
+        let name = name.to_string();
         // Skip space between name and body (non-EOL white space).
         let mut ch = self.gc_non_eol_ws();
         let mut body: Vec<u8> = Vec::new();
@@ -1216,10 +1174,9 @@ impl Lexer {
                     }
                 }
             } else if ch == b'/' {
-                // `//` comments strip (HC-LEX define bodies; the reference
-                // does not strip `/* */` — corpus §2.10.2 corrected in the
-                // M1 record). The leading `/` is pushed only when it is not
-                // a comment start.
+                // `//` comments strip in define bodies only (corpus §2.10.2
+                // corrected in the M1 record). The leading `/` is pushed
+                // only when it is not a comment start.
                 let n = self.gc();
                 if n == b'/' {
                     break;
@@ -1250,8 +1207,8 @@ impl Lexer {
         None
     }
 
-    /// Reads characters while they are non-EOL white space (the reference's
-    /// name/body space skip); returns the first non-space character.
+    /// Reads characters while they are non-EOL white space (the name/body
+    /// space skip); returns the first non-space character.
     fn gc_non_eol_ws(&mut self) -> u8 {
         let mut ch = self.gc();
         while is_non_eol_white(ch) {
@@ -1270,18 +1227,19 @@ impl Lexer {
     /// `#help_index "..."` (HC-LEX-30).
     fn directive_help_index(&mut self) -> Option<Token> {
         let tok = self.scan();
-        if tok.kind != TokenKind::Str {
+        // A following string is concatenated only when a `\` follows the
+        // first one.
+        let mut value = if let TokenKind::Str(text) = tok.kind {
+            text.to_string()
+        } else {
             return Some(tok);
-        }
-        // LexExtStr(lex_next=FALSE): concatenate a following string only
-        // when a `\` follows the first one.
-        let mut value = tok.str_value().to_string();
+        };
         loop {
             let c = self.gc();
             if c == b'\\' {
                 let n = self.scan();
-                if n.kind == TokenKind::Str {
-                    value.push_str(n.str_value());
+                if let TokenKind::Str(s) = &n.kind {
+                    value.push_str(s);
                     continue;
                 }
             }
@@ -1298,13 +1256,11 @@ impl Lexer {
     /// `#help_file "..."` (HC-LEX-30): extension-defaulted with `DD`.
     fn directive_help_file(&mut self) -> Option<Token> {
         let tok = self.scan();
-        if tok.kind != TokenKind::Str {
+        let defaulted = if let TokenKind::Str(text) = tok.kind {
+            ext_dft(&text, self.opts.dialect_spec.help_file_default_ext)
+        } else {
             return Some(tok);
-        }
-        let defaulted = ext_dft(
-            tok.str_value(),
-            self.opts.dialect_spec.help_file_default_ext,
-        );
+        };
         let file = self.src.current_file();
         self.help.help_file.push((file, defaulted));
         None
@@ -1312,37 +1268,35 @@ impl Lexer {
 
     /// `#assert expr` (HC-LEX-28): M1 parses the expression (syntax
     /// diagnostics included); evaluation — and the `Assert Failed` warning
-    /// for false values — lands with M2. The reference (`Compiler/Lex.HC`:
-    /// 1025–1030) reads the first token, evaluates, and returns the
-    /// stopping token — the evaluator here consumes the expression and
-    /// stops *before* the stopping token, so returning `None` yields the
-    /// same stream (`#assert 1;` leaves the `;`).
+    /// for false values — lands with M2. The evaluator consumes the
+    /// expression and stops *before* the stopping token, so returning
+    /// `None` yields the same token stream (`#assert 1;` leaves the `;`).
     fn directive_assert(&mut self) -> Option<Token> {
         if self.at_eof() {
-            // Reference: `if (!Lex(cc)) goto lex_end;` — EOF returns as-is.
+            // EOF returns as-is.
             return Some(self.eof_token());
         }
-        // `#assert` does not set CCF_IN_IF: directive sentinels are not
-        // produced here (a following `#endif` is processed as a directive).
+        // `#assert` does not enter condition mode: directive sentinels are
+        // not produced here (a following `#endif` is processed as a
+        // directive).
         let _ = self.eval_const_expr();
         None
     }
 
-    /// `#if expr` region dispatch (the reference `lex_if`).
+    /// `#if expr` region dispatch.
     fn directive_if_expr(&mut self) -> Option<Token> {
         self.in_if_expr = true;
         let value = self.eval_const_expr();
         let stop = self.eval_stop.take();
         self.in_if_expr = false;
-        // A failed expression counts as false (the reference's catch maps
-        // `LexExpression` failure to FALSE).
+        // A failed expression counts as false.
         let taken = value.is_some_and(ConstVal::truthy);
         match stop {
             Some(Stop::Eof) => Some(self.eof_token()),
             Some(Stop::Sentinel(k)) => {
-                // The sentinel terminated the expression (the reference
-                // dispatches on it; only a *true* expression dispatches —
-                // a false one enters the skip loop).
+                // The sentinel terminated the expression; only a *true*
+                // expression dispatches on it — a false one enters the
+                // skip loop.
                 self.drop_look();
                 if taken {
                     return match k {
@@ -1387,14 +1341,13 @@ impl Lexer {
         self.no_defines = true;
         let tok = self.scan();
         self.no_defines = false;
-        if tok.kind == TokenKind::Eof {
+        let name = if let TokenKind::Ident(name) = tok.kind {
+            name
+        } else {
+            // Non-identifier (or EOF): returned to the stream as-is.
             return Some(tok);
-        }
-        if tok.kind != TokenKind::Ident {
-            // Reference: the non-identifier token is returned to the stream.
-            return Some(tok);
-        }
-        let defined = self.is_defined(tok.ident_name());
+        };
+        let defined = self.is_defined(&name);
         if defined == ifdef {
             None // then-region active
         } else {
@@ -1414,15 +1367,15 @@ impl Lexer {
         if active { None } else { self.skip_region(1) }
     }
 
-    /// Stray `#else` in active context (reference `lex_else`): skip to the
+    /// Stray `#else` in active context: skip to the
     /// matching `#endif`, or to an `#else` at the same level.
     fn directive_else_skip(&mut self) -> Option<Token> {
         self.skip_region(1)
     }
 
-    /// The reference's raw skip loop (`Lex.HC` ~865–884): `#` is consumed
-    /// here and the following keyword is lexed as a plain identifier and
-    /// counted; nested directives are neither evaluated nor processed.
+    /// The raw skip loop: `#` is consumed here and the following keyword
+    /// is lexed as a plain identifier and counted; nested directives are
+    /// neither evaluated nor processed.
     ///
     /// `j` starts at 1 (or 2 when the false expression stopped at an
     /// if-family sentinel). Returns `None` when the region ends at `#endif`
@@ -1441,8 +1394,8 @@ impl Lexer {
                 if tok.kind == TokenKind::Eof {
                     return Some(tok);
                 }
-                if tok.kind == TokenKind::Ident
-                    && let Some((kw, _)) = keyword_from_name(tok.ident_name())
+                if let TokenKind::Ident(name) = &tok.kind
+                    && let Some(kw) = keyword_from_name(name)
                 {
                     match kw {
                         Keyword::If
@@ -1464,8 +1417,7 @@ impl Lexer {
 
     // ---- constant-expression evaluation (#if) --------------------------
     //
-    // The reference uses a shunting-yard over `cmp.binary_ops`; precedence
-    // climbing over the same table is structurally equivalent. Sentinels
+    // Precedence climbing over the operator table. Sentinels
     // and EOF stop the evaluation via `eval_stop`.
 
     /// Evaluates a constant expression; `None` on parse failure (errors
@@ -1656,8 +1608,8 @@ impl Lexer {
         Some(lhs)
     }
 
-    /// Assignment level (right-associative; the assign ops are in
-    /// `cmp.binary_ops`, so `#if x=1` compiles in the reference).
+    /// Assignment level (right-associative; assignment ops are part of the
+    /// expression grammar, so `#if x=1` is a valid condition).
     fn eval_assign(&mut self) -> Option<ConstVal> {
         let lhs = self.eval_unary()?;
         let op = matches!(
@@ -1702,7 +1654,7 @@ impl Lexer {
     /// Unary prefix operators and operands.
     fn eval_unary(&mut self) -> Option<ConstVal> {
         let tok = self.next_token();
-        match tok.kind {
+        match &tok.kind {
             // Sentinel/EOF stop the evaluation (handled by the caller).
             TokenKind::DirIf
             | TokenKind::DirIfDef
@@ -1711,7 +1663,7 @@ impl Lexer {
             | TokenKind::DirIfJit
             | TokenKind::DirElse
             | TokenKind::DirEndIf => {
-                self.eval_stop = Some(Stop::Sentinel(tok.kind));
+                self.eval_stop = Some(Stop::Sentinel(tok.kind.clone()));
                 None
             }
             TokenKind::Eof => {
@@ -1733,9 +1685,9 @@ impl Lexer {
                     ConstVal::Float(f) => ConstVal::Float(-f),
                 })
             }
-            // `*`/`&` on constants: the reference compiles them (deref /
-            // address-of) with no constant-fold meaning; `*` evaluates as
-            // identity, `&` as 0. No documented use exists (recorded).
+            // `*`/`&` on constants: deref/address-of have no constant-fold
+            // meaning; `*` evaluates as identity, `&` as 0. No documented
+            // use exists (recorded).
             TokenKind::Punct(Punct::Star) => Some(self.eval_unary()?),
             TokenKind::Punct(Punct::Amp) => {
                 let _ = self.eval_unary()?;
@@ -1758,12 +1710,11 @@ impl Lexer {
                 }
                 Some(v)
             }
-            TokenKind::Ident => {
-                let keyword = keyword_from_name(tok.ident_name());
-                match keyword {
-                    Some((Keyword::Defined, 43)) => self.eval_defined(),
-                    Some((Keyword::SizeOf, 13)) => self.eval_sizeof(),
-                    Some((Keyword::Offset, 26)) => {
+            TokenKind::Ident(name) => {
+                match keyword_from_name(name) {
+                    Some(Keyword::Defined) => self.eval_defined(),
+                    Some(Keyword::SizeOf) => self.eval_sizeof(),
+                    Some(Keyword::Offset) => {
                         self.c_error(DiagId::ConstOffsetUnsupported, &[]);
                         None
                     }
@@ -1775,12 +1726,12 @@ impl Lexer {
                     }
                 }
             }
-            TokenKind::I64 => Some(ConstVal::Int(tok.int)),
-            TokenKind::CharConst => Some(ConstVal::Int(tok.int)),
-            TokenKind::F64 => Some(ConstVal::Float(tok.float)),
-            TokenKind::Str => {
-                // String constants in `#if`: the reference compiles them to
-                // addresses; constant-fold to 0 (no documented use).
+            TokenKind::I64(v) => Some(ConstVal::Int(*v)),
+            TokenKind::CharConst(v) => Some(ConstVal::Int(*v as i64)),
+            TokenKind::F64(v) => Some(ConstVal::Float(*v)),
+            TokenKind::Str(_) => {
+                // String constants in `#if` have no constant-fold value;
+                // fold to 0 (no documented use).
                 Some(ConstVal::Int(0))
             }
             TokenKind::Punct(Punct::Dollar) => Some(ConstVal::Int(0)),
@@ -1791,12 +1742,11 @@ impl Lexer {
         }
     }
 
-    /// `defined` / `defined(X)` / `defined X` — transcribed from the
-    /// reference's paren-counting quirk (`PrsExp.HC` ~940–960): the token
-    /// after the name is consumed unconditionally, then one `)` per opening
-    /// paren is required. `defined(X)` with a single paren therefore raises
-    /// `Missing ')' at` in the reference too (no corpus usage exists;
-    /// recorded).
+    /// `defined` / `defined(X)` / `defined X` — follows the paren-counting
+    /// quirk of the language: the token after the name is consumed
+    /// unconditionally, then one `)` per opening paren is required.
+    /// `defined(X)` with a single paren therefore raises
+    /// `Missing ')' at` (no corpus usage exists; recorded).
     fn eval_defined(&mut self) -> Option<ConstVal> {
         let mut parens = 0;
         while self.peek_const_op() == Some(TokenKind::Punct(Punct::LParen)) {
@@ -1804,8 +1754,11 @@ impl Lexer {
             parens += 1;
         }
         let name_tok = self.next_token();
-        let defined = name_tok.kind == TokenKind::Ident && self.is_defined(name_tok.ident_name());
-        let _ = self.next_token(); // reference: `Lex(cc)` after the check
+        let defined = match &name_tok.kind {
+            TokenKind::Ident(name) => self.is_defined(name),
+            _ => false,
+        };
+        let _ = self.next_token(); // fetch the token following the check
         for _ in 0..parens {
             let c = self.next_token();
             if c.kind != TokenKind::Punct(Punct::RParen) {
@@ -1825,8 +1778,8 @@ impl Lexer {
             parens += 1;
         }
         let tok = self.next_token();
-        let mut size: i64 = match tok.kind {
-            TokenKind::Ident => match builtin_type_size(tok.ident_name()) {
+        let mut size: i64 = match &tok.kind {
+            TokenKind::Ident(name) => match builtin_type_size(name) {
                 Some(s) => i64::from(s),
                 None => {
                     self.lex_except(DiagId::NotAssignable, &[]);
@@ -1842,7 +1795,7 @@ impl Lexer {
             while self.peek_const_op() == Some(TokenKind::Punct(Punct::Star)) {
                 self.next_token();
             }
-            size = 8; // sizeof(U8 *) (reference: pointer size)
+            size = 8; // pointer size
         }
         for _ in 0..parens {
             let c = self.next_token();
@@ -1854,19 +1807,19 @@ impl Lexer {
         Some(ConstVal::Int(size))
     }
 
-    /// Peeks whether the next token is a binary operator in a constant
-    /// expression (the reference consults `cmp.binary_ops[token]`;
-    /// sentinels and non-operators terminate).
+    /// The binary operator token at the lookahead position of a constant
+    /// expression, if any; sentinels and non-operators terminate the
+    /// expression.
     fn peek_const_op(&mut self) -> Option<TokenKind> {
         // Once a stop is recorded the evaluation is over (the value
         // propagates up unchanged; the caller reads `eval_stop`).
         if self.eval_stop.is_some() {
             return None;
         }
-        let kind = self.peek_token().kind;
-        // Sentinel/EOF tokens stop the expression (the reference's
-        // shunting-yard consumes its stopping token; here the lookahead
-        // cache holds it and is discarded as "consumed by the evaluation").
+        let kind = &self.peek_token().kind;
+        // Sentinel/EOF tokens stop the expression; the lookahead cache
+        // holds the stopping token and is discarded as "consumed by the
+        // evaluation".
         let sentinel = match kind {
             TokenKind::DirIf
             | TokenKind::DirIfDef
@@ -1874,7 +1827,7 @@ impl Lexer {
             | TokenKind::DirIfAot
             | TokenKind::DirIfJit
             | TokenKind::DirElse
-            | TokenKind::DirEndIf => Some(Stop::Sentinel(kind)),
+            | TokenKind::DirEndIf => Some(Stop::Sentinel(kind.clone())),
             TokenKind::Eof => Some(Stop::Eof),
             _ => None,
         };
@@ -1919,12 +1872,12 @@ impl Lexer {
                     | Punct::ShrEqu
             )
         );
-        is_op.then_some(kind)
+        is_op.then(|| kind.clone())
     }
 }
 
-/// Helpers for `==`/`!=` kind sensitivity (Int vs Float comparison in the
-/// reference is driven by IC classes; mixed comparisons promote).
+/// Constant-expression arithmetic operators; mixed Int/Float operands
+/// promote to Float.
 #[derive(Clone, Copy)]
 enum ArithOp {
     Add,
@@ -1935,8 +1888,7 @@ enum ArithOp {
 }
 
 fn const_arith(a: ConstVal, b: ConstVal, op: ArithOp) -> Option<ConstVal> {
-    // Float promotion when either side is F64 (the reference's IC classes
-    // drive this; folding matches the promoted arithmetic).
+    // Float promotion when either side is F64.
     if matches!(a, ConstVal::Float(_)) || matches!(b, ConstVal::Float(_)) {
         let (x, y) = (a.as_f64(), b.as_f64());
         return Some(ConstVal::Float(match op {
@@ -1967,9 +1919,8 @@ fn const_arith(a: ConstVal, b: ConstVal, op: ArithOp) -> Option<ConstVal> {
     }))
 }
 
-/// Reference value computation: `mantissa * Pow10I64(exp)` in F64
-/// arithmetic (`Kernel/KMathB.HC`:26 — table powers, clamped: exp < -308 →
-/// factor 0.0; exp > 308 → infinite factor).
+/// Value computation: `mantissa * 10^exp` in F64 arithmetic (table
+/// powers, clamped: exp < -308 → factor 0.0; exp > 308 → infinite factor).
 fn pow10_mul(mantissa: i64, exp: i64) -> f64 {
     let factor = if exp < -308 {
         0.0
@@ -1982,34 +1933,33 @@ fn pow10_mul(mantissa: i64, exp: i64) -> f64 {
     (mantissa as f64) * factor
 }
 
-/// `char_bmp_alpha_numeric` (audited `Kernel/StrA.HC` ~330): digits, `@`,
-/// letters, bytes 128–255.
+/// The identifier character class: digits, `@`, letters, bytes 128–255.
 fn is_alpha_numeric(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'@' || b >= 0x80
 }
 
-/// `char_bmp_white_space` (HC-LEX-03): {9, 10, 13, 31, 32}.
+/// White space (HC-LEX-03): {9, 10, 13, 31, 32}.
 #[allow(dead_code)] // HC-LEX-03 conformance reference
 const fn is_white_space(b: u8) -> bool {
     matches!(b, 0x09 | 0x0a | 0x0d | 0x1f | 0x20)
 }
 
-/// `char_bmp_non_eol_white_space` (HC-LEX-04): {9, 31, 32}.
+/// Non-EOL white space (HC-LEX-04): {9, 31, 32}.
 const fn is_non_eol_white(b: u8) -> bool {
     matches!(b, 0x09 | 0x1f | 0x20)
 }
 
-/// `char_bmp_non_eol` (HC-LEX-05): everything except {0, 10, 13}.
+/// Non-EOL characters (HC-LEX-05): everything except {0, 10, 13}.
 const fn is_non_eol(b: u8) -> bool {
     b != 0 && b != 0x0a && b != 0x0d
 }
 
-/// `char_bmp_dec_numeric`: 0-9.
+/// Decimal digits: 0-9.
 const fn is_dec_numeric(b: u8) -> bool {
     b.is_ascii_digit()
 }
 
-/// `char_bmp_hex_numeric`: 0-9 a-f A-F.
+/// Hex digits: 0-9 a-f A-F.
 const fn is_hex_numeric(b: u8) -> bool {
     b.is_ascii_hexdigit()
 }
@@ -2059,75 +2009,91 @@ mod tests {
         assert!(!is_non_eol_white(0x0d));
     }
 
-    /// 0x1F is rewritten to 0x20 on every fetch (reference `lgc_done`):
+    /// 0x1F is rewritten to 0x20 on every fetch:
     /// observable inside string content.
     #[test]
     fn shift_space_rewrite() {
         let (toks, _) = lex_all("\x1f\"a\x1fb\"");
         // The leading 0x1F acts as white space; inside the string it is
         // rewritten to a space.
-        assert_eq!(toks[0].str_value(), "a b");
+        let TokenKind::Str(s) = &toks[0].kind else {
+            panic!("expected STR");
+        };
+        assert_eq!(&**s, "a b");
     }
 
     /// HC-LEX-11…14: integer literals.
     #[test]
     fn integers() {
         let (toks, _) = lex_all("0 42 0xFF 0b101 18446744073709551615");
-        assert_eq!(toks[0].int, 0);
-        assert_eq!(toks[1].int, 42);
-        assert_eq!(toks[2].int, 0xFF);
-        assert_eq!(toks[3].int, 0b101);
+        let vals: Vec<i64> = toks
+            .iter()
+            .map(|t| match &t.kind {
+                TokenKind::I64(v) => *v,
+                _ => panic!("expected I64"),
+            })
+            .collect();
         // Wrapping (HC-LEX-14: no narrowing, silent wrap).
-        assert_eq!(toks[4].int, -1);
+        assert_eq!(vals, [0, 42, 0xFF, 0b101, -1]);
     }
 
     /// HC-LEX-15: `1..5` lexes as I64, DOT_DOT, I64.
     #[test]
     fn dot_dot_range() {
         let (toks, _) = lex_all("1..5");
-        assert_eq!(toks[0].kind, TokenKind::I64);
+        assert_eq!(toks[0].kind, TokenKind::I64(1));
         assert_eq!(toks[1].kind, TokenKind::Punct(Punct::DotDot));
-        assert_eq!(toks[2].kind, TokenKind::I64);
-        assert_eq!(toks[2].int, 5);
+        assert_eq!(toks[2].kind, TokenKind::I64(5));
     }
 
     /// HC-LEX-16…18: float forms.
     #[test]
     fn floats() {
         let (toks, _) = lex_all("1. 1.5 .5 1e2 1.5e-10 1e+2");
-        assert_eq!(toks[0].kind, TokenKind::F64);
-        assert_eq!(toks[0].float, 1.0);
-        assert_eq!(toks[1].float, 1.5);
-        assert_eq!(toks[2].float, 0.5);
-        assert_eq!(toks[3].float, 100.0);
-        assert_eq!(toks[4].float, 1.5e-10);
+        assert_eq!(toks[0].kind, TokenKind::F64(1.0));
+        assert_eq!(toks[1].kind, TokenKind::F64(1.5));
+        assert_eq!(toks[2].kind, TokenKind::F64(0.5));
+        assert_eq!(toks[3].kind, TokenKind::F64(100.0));
+        assert_eq!(toks[4].kind, TokenKind::F64(1.5e-10));
         // `1e+2`: `+` is not an exponent sign (HC-LEX-17) — F64(1) then +2.
-        assert_eq!(toks[5].float, 1.0);
+        assert_eq!(toks[5].kind, TokenKind::F64(1.0));
         assert_eq!(toks[6].kind, TokenKind::Punct(Punct::Plus));
-        assert_eq!(toks[7].int, 2);
+        assert_eq!(toks[7].kind, TokenKind::I64(2));
     }
 
     /// HC-LEX-19/20: strings and escapes.
     #[test]
     fn strings() {
         let (toks, _) = lex_all(r#""hi\n" "" "a\x42b""#);
-        assert_eq!(toks[0].str_value(), "hi\n");
-        assert_eq!(toks[1].str_value(), "");
-        assert_eq!(toks[2].str_value(), "aBb"); // 0x42 = 'B'
+        let strs: Vec<&str> = toks
+            .iter()
+            .map(|t| match &t.kind {
+                TokenKind::Str(s) => &**s,
+                _ => panic!("expected STR"),
+            })
+            .collect();
+        assert_eq!(strs, ["hi\n", "", "aBb"]); // 0x42 = 'B'
     }
 
     /// HC-LEX-21…24: char constants.
     #[test]
     fn char_consts() {
         let (toks, _) = lex_all("'a' '' '\\n' 'abcd'");
-        assert_eq!(toks[0].int, i64::from(b'a'));
-        assert_eq!(toks[1].int, 0); // HC-LEX-22: empty is valid, value 0
-        assert_eq!(toks[2].int, i64::from(b'\n'));
+        let vals: Vec<u64> = toks
+            .iter()
+            .map(|t| match &t.kind {
+                TokenKind::CharConst(v) => *v,
+                _ => panic!("expected CHAR_CONST"),
+            })
+            .collect();
+        assert_eq!(vals[0], u64::from(b'a'));
+        assert_eq!(vals[1], 0); // HC-LEX-22: empty is valid, value 0
+        assert_eq!(vals[2], u64::from(b'\n'));
         let mut expect: u64 = 0;
         for (i, b) in b"abcd".iter().enumerate() {
             expect |= u64::from(*b) << (i * 8);
         }
-        assert_eq!(toks[3].int, expect as i64);
+        assert_eq!(vals[3], expect);
     }
 
     /// HC-LEX-06/06a: comments, nesting, silent unterminated EOF.
@@ -2157,8 +2123,7 @@ mod tests {
         let (toks, lx) = lex_all("#define X 42\nX;");
         assert!(lx.is_defined("X"));
         // The macro name produces no token — the body replaces it.
-        assert_eq!(toks[0].kind, TokenKind::I64);
-        assert_eq!(toks[0].int, 42);
+        assert_eq!(toks[0].kind, TokenKind::I64(42));
         assert_eq!(toks[1].kind, TokenKind::Punct(Punct::Semicolon));
         // #ifdef true/false regions.
         assert_eq!(
@@ -2182,7 +2147,7 @@ mod tests {
         lx.push_str_source("t.hc", "#ifaot\n1\n#endif\n#ifjit\n2\n#endif");
         let toks: Vec<Token> = lx.token_names().collect();
         assert_eq!(toks.len(), 1);
-        assert_eq!(toks[0].int, 1);
+        assert_eq!(toks[0].kind, TokenKind::I64(1));
         // ParseOnly mode: both false.
         let mut lx = Lexer::new(CompilerOptions::default());
         lx.push_str_source("t.hc", "#ifaot\n1\n#endif\n#ifjit\n2\n#endif");
@@ -2195,7 +2160,7 @@ mod tests {
     fn if_expr() {
         assert_eq!(kinds("#define A 1\n#if A+1 == 2\n9\n#endif"), ["I64"]);
         let (toks, _) = lex_all("#if 2*3 > 5\n7\n#endif");
-        assert_eq!(toks[0].int, 7);
+        assert_eq!(toks[0].kind, TokenKind::I64(7));
         assert_eq!(kinds("#if defined(NOPE)\n1\n#else\n2\n#endif"), ["I64"]);
         // False expression with a nested #if: skip with j=2 accounting.
         assert_eq!(kinds("#if 0\n#ifdef Q\n1\n#endif\n2\n#endif\n3"), ["I64"]);
@@ -2206,10 +2171,10 @@ mod tests {
     fn lookahead() {
         let mut lx = Lexer::new(CompilerOptions::default());
         lx.push_str_source("t.hc", "1 2");
-        assert_eq!(lx.peek_token().int, 1);
-        assert_eq!(lx.peek_token().int, 1);
-        assert_eq!(lx.next_token().int, 1);
-        assert_eq!(lx.next_token().int, 2);
+        assert!(matches!(lx.peek_token().kind, TokenKind::I64(1)));
+        assert!(matches!(lx.peek_token().kind, TokenKind::I64(1)));
+        assert!(matches!(lx.next_token().kind, TokenKind::I64(1)));
+        assert!(matches!(lx.next_token().kind, TokenKind::I64(2)));
     }
 
     /// Directive-then-token ordering: the directive is processed while the
@@ -2219,11 +2184,10 @@ mod tests {
         let mut lx = Lexer::new(CompilerOptions::default());
         lx.push_str_source("t.hc", "#define Y 9\nY");
         let t = lx.next_token();
-        assert_eq!(t.kind, TokenKind::I64);
-        assert_eq!(t.int, 9);
+        assert_eq!(t.kind, TokenKind::I64(9));
     }
 
-    /// Char-const limit diagnostic (HC-LEX-21 / catalog ID 2).
+    /// Char-const limit diagnostic (HC-LEX-21).
     #[test]
     fn char_const_limit() {
         let (_, lx) = lex_all("'abcdefghi'");
@@ -2231,7 +2195,7 @@ mod tests {
         assert_eq!(lx.diagnostics()[0].id, DiagId::CharConstTooLong);
     }
 
-    /// Ident limit diagnostic (HC-LEX-09 / catalog ID 1).
+    /// Ident limit diagnostic (HC-LEX-09).
     #[test]
     fn ident_limit() {
         let long = "x".repeat(STR_LEN + 1);
@@ -2265,37 +2229,35 @@ mod tests {
     #[test]
     fn script_byte_remap() {
         let (toks, _) = lex_all("\x01abc");
-        assert_eq!(toks[0].kind, TokenKind::Ident);
-        assert_eq!(toks[0].ident_name(), ">abc");
+        assert_eq!(toks[0].kind, TokenKind::Ident(">abc".into()));
     }
 
-    /// `@` starts an identifier (fall-through; CCF_KEEP_AT_SIGN is asm-mode).
+    /// `@` starts an identifier (fall-through; the `@` sign is an
+    /// asm-mode concern).
     #[test]
     fn at_sign_ident() {
         let (toks, _) = lex_all("@foo");
-        assert_eq!(toks[0].ident_name(), "@foo");
+        assert_eq!(toks[0].kind, TokenKind::Ident("@foo".into()));
     }
 
-    /// Hex digits are case-insensitive; binary digits are not (the reference
-    /// reads binary digits without ToUpper).
+    /// Hex digits are case-insensitive; binary digits are case-sensitive.
     #[test]
     fn hex_case_binary_case() {
         let (toks, _) = lex_all("0xAbCd 0b10 0b1a");
-        assert_eq!(toks[0].int, 0xABCD);
-        assert_eq!(toks[1].int, 0b10);
+        assert_eq!(toks[0].kind, TokenKind::I64(0xABCD));
+        assert_eq!(toks[1].kind, TokenKind::I64(0b10));
         // `0b1a`: stops at 'a' → I64(1) then ident "a".
-        assert_eq!(toks[2].int, 1);
-        assert_eq!(toks[3].kind, TokenKind::Ident);
+        assert_eq!(toks[2].kind, TokenKind::I64(1));
+        assert_eq!(toks[3].kind, TokenKind::Ident("a".into()));
     }
 
-    /// The hex terminator is pushed back **uppercased** (the reference
-    /// keeps `last_U16` after `ToUpper`): `0xFFg` continues with ident "G".
+    /// The hex terminator is pushed back **uppercased**: `0xFFg`
+    /// continues with ident "G".
     #[test]
     fn hex_pushback_uppercased() {
         let (toks, _) = lex_all("0xFFg");
-        assert_eq!(toks[0].int, 0xFF);
-        assert_eq!(toks[1].kind, TokenKind::Ident);
-        assert_eq!(toks[1].ident_name(), "G");
+        assert_eq!(toks[0].kind, TokenKind::I64(0xFF));
+        assert_eq!(toks[1].kind, TokenKind::Ident("G".into()));
     }
 
     /// ZC-DIFF-03: `decimal_only` swallows the prefix into a `0` token.
@@ -2309,10 +2271,8 @@ mod tests {
         let toks: Vec<Token> = lx.token_names().collect();
         // The prefix char is consumed by lookahead; the decimal loop sees
         // it, yields I64(0), pushes the raw char back → ident "xFF" follows.
-        assert_eq!(toks[0].kind, TokenKind::I64);
-        assert_eq!(toks[0].int, 0);
-        assert_eq!(toks[1].kind, TokenKind::Ident);
-        assert_eq!(toks[1].ident_name(), "xFF");
+        assert_eq!(toks[0].kind, TokenKind::I64(0));
+        assert_eq!(toks[1].kind, TokenKind::Ident("xFF".into()));
     }
 
     /// Division by zero in `#if` fails the expression (no panic); the
@@ -2348,8 +2308,8 @@ mod tests {
         let toks: Vec<Token> = lx.token_names().collect();
         // "inc" has no dot → "inc.HC"; "sub.HC" keeps its extension.
         assert_eq!(toks.len(), 2);
-        assert_eq!(toks[0].int, 77);
-        assert_eq!(toks[1].int, 88);
+        assert_eq!(toks[0].kind, TokenKind::I64(77));
+        assert_eq!(toks[1].kind, TokenKind::I64(88));
         assert_eq!(lx.error_count(), 0);
         // Unreadable target: C-class diagnostic HC-C001.
         let mut lx = Lexer::new(CompilerOptions::default());

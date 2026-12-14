@@ -10,8 +10,8 @@ pub struct FileId(pub u32);
 
 /// A 1-based line/column position.
 ///
-/// 1-based to match the reference compiler's human-readable diagnostics
-/// (`LexExcept` appends line/column context, `Compiler/Lex.HC`).
+/// 1-based to match human-readable diagnostics output (lines and columns
+/// as writers count them).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Position {
     /// 1-based line number.

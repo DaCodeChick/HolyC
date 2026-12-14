@@ -109,7 +109,7 @@ pub enum DiagId {
     InvalidArraySize,
     /// Pointer depth exceeds the dialect limit.
     PointerTooDeep,
-    /// `static union` declaration.
+    /// `static union` declaration (implementation limitation).
     StaticUnionUnsupported,
     /// Missing or unknown type name.
     ExpectedType,
@@ -340,9 +340,6 @@ diagnostics! {
     PointerTooDeep => code 32, class Language, severity Error,
         message "pointer has too many levels",
         condition "pointer depth exceeds the dialect limit";
-    StaticUnionUnsupported => code 33, class Language, severity Error,
-        message "static unions are not supported",
-        condition "static union declaration";
     ExpectedType => code 34, class Language, severity Error,
         message "expected a type name",
         condition "missing or unknown type name";
@@ -453,6 +450,14 @@ diagnostics! {
     ConstOffsetUnsupported => code 5, class Compiler, severity Error,
         message "offset() in a constant expression is not supported",
         condition "offset() inside a constant expression (implementation limitation)";
+    // Code 33 keeps its number from the original catalogue placement;
+    // the condition was never emitted, so no `HC-D033` code ever became
+    // externally visible. Static unions are a language construct this
+    // compiler does not implement yet — an implementation limitation,
+    // not a language restriction.
+    StaticUnionUnsupported => code 33, class Compiler, severity Error,
+        message "static unions are not supported by this compiler",
+        condition "static union declaration (implementation limitation)";
 }
 
 #[cfg(test)]
@@ -472,12 +477,19 @@ mod tests {
         let n = codes.len();
         codes.dedup();
         assert_eq!(codes.len(), n, "duplicate Language code");
-        // Dense from 1..=n.
-        assert_eq!(codes.first(), Some(&1));
-        assert_eq!(codes.last(), Some(&(n as u16)));
+        // Dense from 1, except deliberately reserved numbers: code 33
+        // moved to the Compiler class (`StaticUnionUnsupported` — an
+        // implementation limitation, not a language restriction) and its
+        // number stays unused in the Language class.
+        const RESERVED_LANGUAGE_CODES: &[u16] = &[33];
+        let max = *codes.last().expect("non-empty Language class");
+        let expected: Vec<u16> = (1..=max)
+            .filter(|c| !RESERVED_LANGUAGE_CODES.contains(c))
+            .collect();
+        assert_eq!(codes, expected, "Language codes are not dense");
         assert!(
-            n >= 64,
-            "expected at least 64 Language diagnostics, got {n}"
+            max >= 64,
+            "expected Language codes up to at least 64, got {max}"
         );
     }
 

@@ -1,18 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The injectable source-stream stack (architecture §13.1).
 //!
-//! Mirrors the reference include stack: `CLexFile` frames linked through
-//! `cc->lex_include_stk` (`Compiler/Lex.HC` `LexFilePush`/`LexFilePop`
-//! ~1–26, `LexIncludeStr` ~293–303). Frames are pushed for `#include`
-//! targets and — programmatically — for `#define` expansion bodies and the
-//! deferred `#exe` stream block, so embedders can inject source without
-//! touching the filesystem (`docs/01-architecture.md` §13.1).
+//! Frames are pushed for `#include` targets and — programmatically — for
+//! `#define` expansion bodies and the deferred `#exe` stream block, so
+//! embedders can inject source without touching the filesystem
+//! (`docs/01-architecture.md` §13.1).
 //!
-//! Every non-empty text input ends at a `0x00` byte or true end: the
-//! reference lexer treats byte `0x00` as EOF (`LexGetChar` returns 0 →
-//! `TK_EOF`, HC-LEX dispatch `case 0:`). Reading past the end of the top
-//! frame pops it (returning to the including file, like the reference); when
-//! no frames remain, reads yield `0x00` (EOF).
+//! Every non-empty text input ends at a `0x00` byte or true end: byte
+//! `0x00` terminates input. Reading past the end of the top frame pops it
+//! (returning to the including file); when no frames remain, reads yield
+//! `0x00` (EOF).
 
 use std::path::{Path, PathBuf};
 
@@ -24,8 +21,8 @@ pub struct SourceFile {
     /// Name as recorded for diagnostics (absolute path for real files,
     /// `<define NAME>` / `<inject>` style names for injected sources).
     pub name: String,
-    /// Full content. The reference's `LexGetChar` also synthesizes EOF from
-    /// a `0x00` byte; reads here stop at the first `0x00` *or* the end.
+    /// Full content. A `0x00` byte terminates input; reads stop at the
+    /// first `0x00` *or* the end.
     pub text: Vec<u8>,
 }
 
@@ -35,21 +32,19 @@ struct Frame {
     file: FileId,
     /// Byte cursor within the file content.
     cursor: usize,
-    /// 1-based line counter (matches the reference `line_num`).
+    /// 1-based line counter.
     line: u32,
     /// Byte offset where the current line starts (for columns).
     line_start: usize,
-    /// `LFSF_DEFINE`: this frame is a `#define` expansion body.
+    /// True when this frame is a `#define` expansion body.
     from_define: bool,
     /// Depth of the include chain that led here (for the depth guard).
     depth: usize,
     /// This frame's one-character pushback with its read position.
     ///
-    /// The reference keeps the pending character **per frame**
-    /// (`LexBackupLastChar` stores `cc->last_U16` into the frame being
-    /// pushed; the pop path restores it), so a frame's terminator survives
-    /// a nested `#include`/`#define` push and re-surfaces when the nested
-    /// frame is exhausted.
+    /// The pending character is kept **per frame**, so a frame's terminator
+    /// survives a nested `#include`/`#define` push and re-surfaces when the
+    /// nested frame is exhausted.
     pushback: Option<(u8, Position)>,
 }
 
@@ -79,9 +74,8 @@ impl SourceStack {
 
     /// Pushes a frame reading `file` from offset 0 (`#include` semantics).
     ///
-    /// A pending pushback belongs to the *previous* frame and stays with it
-    /// (reference `LexBackupLastChar`): it re-surfaces when this frame is
-    /// exhausted.
+    /// A pending pushback belongs to the *previous* frame and stays with
+    /// it: it re-surfaces when this frame is exhausted.
     pub fn push_frame(&mut self, file: FileId, from_define: bool, depth: usize) {
         self.frames.push(Frame {
             file,
@@ -119,17 +113,20 @@ impl SourceStack {
         self.frames.last().map_or(0, |f| f.depth)
     }
 
-    /// File ID and name of the top frame, if any.
+    /// File ID and name of the top frame; `None` when the stack is empty
+    /// or the top frame has no registered file.
     #[must_use]
     pub fn top_file(&self) -> Option<(FileId, &str)> {
-        self.frames.last().map(|f| {
-            (
-                f.file,
-                self.files[usize::try_from(f.file.0).unwrap_or(usize::MAX)]
-                    .name
-                    .as_str(),
-            )
-        })
+        self.frames
+            .last()
+            .and_then(|f| self.file_of(f.file).map(|sf| (f.file, sf.name.as_str())))
+    }
+
+    /// The registered file a frame refers to. Frames always reference a
+    /// registered file; a dangling id reads as "no file" rather than
+    /// panicking.
+    fn file_of(&self, id: FileId) -> Option<&SourceFile> {
+        usize::try_from(id.0).ok().and_then(|i| self.files.get(i))
     }
 
     /// Line number at the current read position of the top frame.
@@ -183,8 +180,8 @@ impl SourceStack {
     /// Reads the next byte, honoring pushback; `0x00` signals EOF (both the
     /// reference's byte-0 EOF and end-of-stack).
     ///
-    /// Pops frames when a file is exhausted, mirroring `LexFilePop` on
-    /// `#include` return; a fully drained stack yields `0x00`.
+    /// Pops frames when a file is exhausted, as on `#include` return; a
+    /// fully drained stack yields `0x00`.
     pub fn read_char(&mut self) -> u8 {
         loop {
             let Some(frame) = self.frames.last_mut() else {
@@ -193,20 +190,23 @@ impl SourceStack {
             if let Some((b, _)) = frame.pushback.take() {
                 return b;
             }
-            let file = &self.files[usize::try_from(frame.file.0).unwrap_or(usize::MAX)];
-            if frame.cursor >= file.text.len() || file.text[frame.cursor] == 0 {
-                // End of this file: pop back to the includer (the reference
-                // pops on `0x00` inside `LexGetChar`'s doc/file path; for
-                // plain text the `case 0:` dispatch ends the unit — but an
-                // `#include`d frame must return, so pop and retry; a single
-                // remaining frame also pops cleanly and yields EOF).
+            // Field-level lookup keeps the frame borrow disjoint from the
+            // files borrow; a frame whose file is not registered reads as
+            // exhausted.
+            let next: Option<u8> = usize::try_from(frame.file.0)
+                .ok()
+                .and_then(|i| self.files.get(i))
+                .filter(|f| frame.cursor < f.text.len() && f.text[frame.cursor] != 0)
+                .map(|f| f.text[frame.cursor]);
+            let Some(b) = next else {
+                // End of this file: pop back to the includer. A single
+                // remaining frame also pops cleanly and yields EOF.
                 self.frames.pop();
                 if self.frames.is_empty() {
                     return 0;
                 }
                 continue;
-            }
-            let b = file.text[frame.cursor];
+            };
             frame.cursor += 1;
             if b == b'\n' {
                 frame.line += 1;
@@ -216,12 +216,10 @@ impl SourceStack {
         }
     }
 
-    /// Pushes one byte back into the top frame (reference
-    /// `CCF_USE_LAST_U16` + `last_U16`).
+    /// Pushes one byte back into the top frame.
     ///
-    /// Only one byte of pushback exists in the reference; pushing twice
-    /// overwrites (matching the flag semantics). With no frames on the
-    /// stack the byte is dropped (nothing can re-read it).
+    /// Only one byte of pushback exists; pushing twice overwrites. With no
+    /// frames on the stack the byte is dropped (nothing can re-read it).
     pub fn pushback(&mut self, b: u8) {
         // The pushed-back character sits one position before the cursor;
         // record where it will be re-read from.
@@ -296,14 +294,12 @@ impl SourceStack {
     }
 }
 
-/// Applies the reference's `ExtDft` rule (`Kernel/BlkDev/DskStrA.HC`:212):
-/// append `.{ext}` when the file name has no extension dot.
+/// Appends `.{ext}` when the file name has no extension dot.
 ///
-/// Divergence `[P]`: the reference appends its literal default (`"HC.Z"` for
-/// `#include`, `Lex.HC`:702) — the `.Z` suffix is a TempleOS filesystem
-/// compression convention, not a language feature; this compiler appends the
-/// plain default extension from [`crate::dialect::DialectSpec`]. "Has an
-/// extension" = a `.` in the final path component (reference `FileExtDot`).
+/// Divergence `[P]`: the plain default extension from
+/// [`crate::dialect::DialectSpec`] is appended; a `.Z` compressed-volume
+/// suffix is a filesystem convention, not a language feature, and is never
+/// appended. "Has an extension" = a `.` in the final path component.
 #[must_use]
 pub fn ext_dft(name: &str, ext: &str) -> String {
     let basename = name.rsplit(['/']).next().unwrap_or(name);
@@ -358,7 +354,7 @@ mod tests {
         assert_eq!(s.read_char(), 0);
     }
 
-    /// ExtDft appends only when the basename has no dot.
+    /// `ext_dft` appends only when the basename has no dot.
     #[test]
     fn ext_default_rule() {
         assert_eq!(ext_dft("Foo", "HC"), "Foo.HC");

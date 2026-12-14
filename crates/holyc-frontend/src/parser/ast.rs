@@ -1,47 +1,43 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Spanned AST for the HolyC front-end (M1: parse-only).
 //!
-//! The node set mirrors the reference parser's structure
-//! (`Compiler/PrsStmt.HC`, `Compiler/PrsVar.HC`, `Compiler/PrsExp.HC`):
+//! Everything funnels through [`Stmt`] — including declarations — because
+//! top-level *and* in-function statements share one dispatch path.
+//! Top-level statements outside functions are collected and executed in
+//! order on start-up (there is no `main()`; execution begins with the
+//! first top-level statement).
 //!
-//! - Everything funnels through [`Stmt`] — including declarations — because
-//!   the reference dispatches top-level *and* in-function statements through
-//!   the single `PrsStmt()` entry (`Compiler/PrsStmt.HC`:904). Top-level
-//!   statements outside functions are collected and executed on start-up in
-//!   order (there is no `main()`; `Doc/Glossary.DD`).
-//! - Function-vs-variable disambiguation is the reference's: after the type
-//!   and name, `(` means function ([`Stmt::FunDecl`]), anything else is a
-//!   variable declarator ([`Stmt::VarDecl`], `PrsGlblVarLst`,
-//!   `Compiler/PrsStmt.HC`:209–290).
+//! - Function-vs-variable disambiguation: after the type and name, `(`
+//!   means function ([`Stmt::FunDecl`]); anything else is a variable
+//!   declarator ([`Stmt::VarDecl`]).
 //! - Semantic resolution (symbol tables, class layouts, lval checks) is
 //!   **not** represented — M1 is parse-only; M2 adds the symbol table and
 //!   the checks that consult it.
 //!
-//! Quirks deliberately representable here (documented in
+//! Language quirks deliberately representable here (documented in
 //! `research/notes/m1-implementation.md`):
 //!
 //! - Null `case:` labels ([`SwitchItem::NullCase`]) and `...` case ranges
-//!   ([`SwitchItem::Case`], `TK_ELLIPSIS` only — the reference does *not*
-//!   accept `..` between case values, `Compiler/PrsStmt.HC`:698–716).
+//!   ([`SwitchItem::Case`] — the `...` ellipsis spelling only; `..` is
+//!   *not* accepted between case values).
 //! - `start:`/`end:` sub-switch groups ([`SwitchItem::Start`]/[`SwitchItem::End`]).
-//! - Unbound `switch [expr]` ([`Switch::nobound`]).
+//! - Unbound `switch [expr]` headers ([`Switch::nobound`]).
 //! - Non-trailing default args and empty argument slots
 //!   ([`Param::init`], [`Arg::expr`] is `None`, `Test(,3);`).
 //! - Variadic `...` parameters ([`FunSig::variadic`]).
 //! - Class-member `$$=` offsets ([`ClassMember::Offset`]).
-//! - Postfix typecasts ([`Expr::Cast`]) — prefix `(Type)x` is rejected by
-//!   the parser with `"Use TempleOS postfix typecasting at "` (catalog ID
-//!   10), never parsed as a cast.
+//! - Postfix typecasts ([`Expr::Cast`]) — the prefix `(Type)x` shape is
+//!   rejected with [`crate::diag::DiagId::PrefixCast`], never parsed as
+//!   a cast.
 //! - Implicit `Print`/`PutChars` calls from statement-led string/char-const
 //!   literals: captured as [`Expr::ImplicitCall`] (format + comma args);
-//!   the `Print` vs `PutChars` choice is M2 sema (reference
-//!   `PrsFunCall(cc,NULL,...)`, `Compiler/PrsStmt.HC`:1201–1203).
+//!   the `Print` vs `PutChars` choice is M2 sema.
 
 use crate::diag::Span;
 use crate::lexer::Token;
 
 /// One parsed compilation unit: the collected top-level statements
-/// (executed in order on start-up; `Doc/Glossary.DD`).
+/// (executed in order on start-up).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Unit {
     /// Top-level statements and declarations, in source order.
@@ -57,8 +53,8 @@ pub struct Ident {
     pub span: Span,
 }
 
-/// Where a declaration came from (reference `PRS0_*` binding modes;
-/// `Compiler/PrsStmt.HC`:996–1065).
+/// Binding mode of a declaration: the `extern`-family keywords and the
+/// plain form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BindKind {
     /// Plain declaration (no `extern`-family keyword).
@@ -75,8 +71,7 @@ pub enum BindKind {
     Intern,
 }
 
-/// One array dimension (`[n]` or bare `[]`; `CArrayDim`,
-/// `Compiler/PrsVar.HC` `PrsArrayDims`).
+/// One array dimension (`[n]` or bare `[]`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArrayDim {
     /// Element count expression; `None` is the unspecified `[]` form.
@@ -85,30 +80,29 @@ pub struct ArrayDim {
     pub span: Span,
 }
 
-/// Register placement of a local var (`reg`/`noreg`, `Doc/HolyC.DD`:
-/// "`reg` or `noreg` can be placed before a function local var name").
+/// Register placement of a local variable: a `reg`/`noreg` prefix placed
+/// before the local name (repeats allowed; the last prefix wins).
+///
+/// The enum makes the invalid combinations — a register name without
+/// `reg`, or `noreg` with a name — unrepresentable.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct RegSpec {
-    /// `true` for `noreg`; `Option::None` means no keyword.
-    pub kind: Option<RegKeyword>,
-    /// Optional register name after `reg` (e.g. `reg R15`).
-    pub reg: Option<Ident>,
-}
-
-/// The `reg`/`noreg` keyword.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RegKeyword {
-    /// `reg` (optionally naming a register).
-    Reg,
+pub enum RegSpec {
+    /// No `reg`/`noreg` prefix.
+    #[default]
+    None,
     /// `noreg`.
     NoReg,
+    /// `reg` — the register is chosen by the compiler.
+    Reg,
+    /// `reg NAME` — an explicitly named register (e.g. `reg R15`).
+    RegNamed(Ident),
 }
 
 /// A type expression: base type with pointer stars and array dims.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ty {
-    /// Pointer-star count (reference `PTR_STARS_NUM` limit: HolyC 4,
-    /// ZealC 3 — checked in `PrsType`, `Compiler/PrsVar.HC`:305–312).
+    /// Pointer-star count (dialect limit: HolyC 4, ZealC 3 — enforced
+    /// at parse time).
     pub stars: u8,
     /// The base type.
     pub base: TyBase,
@@ -122,8 +116,7 @@ pub enum TyBase {
     /// Named type: built-in (`I64`, `F64`, …) or class name. M1 does not
     /// resolve class names (parse-only; M2 sema).
     Named(Ident),
-    /// Function-pointer type `(*)(params)` with its own star count
-    /// (`PrsType`, `Compiler/PrsVar.HC`:322–334).
+    /// Function-pointer type `(*)(params)` with its own star count.
     FunPtr(Box<FunSig>),
 }
 
@@ -137,8 +130,8 @@ pub struct FunSig {
     pub ret: Box<Ty>,
     /// Parameters, in declaration order.
     pub params: Vec<Param>,
-    /// `...` variadic terminator (`PrsDotDotDot`, `Compiler/PrsVar.HC`:
-    /// 381–410 synthesizes `argc`/`argv[]` members; M2 materializes them).
+    /// `...` variadic terminator — synthesizes the `argc`/`argv[]`
+    /// member pair; M2 materializes them.
     pub variadic: bool,
     /// Source span (from `(` to `)`).
     pub span: Span,
@@ -146,36 +139,33 @@ pub struct FunSig {
 
 /// One declarator: parameter, class member, or variable.
 ///
-/// A single type covers all three list contexts because the reference
-/// parses them with one routine (`PrsVarLst`, `Compiler/PrsVar.HC`:413):
-/// parameters forbid array dims (ID 31), variables and members carry
-/// them, and the `=expr` tail serves both as a parameter default
-/// (`Doc/HolyC.DD`: "Default args don't have to be on the end") and a
-/// variable initializer.
+/// A single type covers all three list contexts: parameters forbid
+/// array dims, variables and members carry them, and the `=expr` tail
+/// serves both as a parameter default (defaults need not be trailing)
+/// and a variable initializer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Param {
     /// Declared type (includes stars).
     pub ty: Ty,
-    /// Name; `None` is the reference's `_anon_` slot (empty
-    /// default-arg position or anonymous member).
+    /// Name; `None` is an empty default-arg position or an anonymous
+    /// member slot.
     pub name: Option<Ident>,
-    /// Array dimensions (empty for parameters — ID 31 — and scalars).
+    /// Array dimensions (empty for parameters and scalars).
     pub dims: Vec<ArrayDim>,
     /// `=expr` tail: initializer for variables/members, default argument
     /// for parameters.
     pub init: Option<Expr>,
     /// Register placement.
     pub reg: RegSpec,
-    /// `static` local-variable flag (`PRS1B_STATIC_LOCAL_VAR`,
-    /// `Compiler/PrsVar.HC`:503–507); false for parameters, members and
+    /// `static` local-variable flag; false for parameters, members and
     /// non-static variables.
     pub static_: bool,
     /// Source span.
     pub span: Span,
 }
 
-/// Function declaration flags (reference `FSF_*`,
-/// `Compiler/PrsStmt.HC`:1067–1088, `Doc/HolyC.DD` function flags).
+/// Function declaration flags — the leading flag keywords before a
+/// declaration; each is an independent bit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FunFlags {
     /// `public`.
@@ -237,18 +227,17 @@ pub struct FunDecl {
 /// One class/union member.
 ///
 /// Function members use the fun-pointer member form
-/// (`U0 (*derive)(CMathODE *o,...)`, `Kernel/KernelA.HH`:281) — there is
-/// no separate member-function declaration in the reference grammar, so a
-/// function member is [`ClassMember::Var`] whose [`Param::ty`] base is
-/// [`TyBase::FunPtr`].
+/// (`U0 (*derive)(CMathODE *o,...)`) — there is no separate
+/// member-function declaration syntax, so a function member is
+/// [`ClassMember::Var`] whose [`Param::ty`] base is [`TyBase::FunPtr`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClassMember {
     /// Variable member (or fun-pointer member — see above).
     Var(Param),
-    /// `$$=expr;` explicit member offset (`Compiler/PrsVar.HC`:430–448).
+    /// `$$=expr;` explicit member offset.
     Offset(Expr),
-    /// Anonymous nested union member (`Compiler/PrsVar.HC`:530–533 — the
-    /// union shares the enclosing class's offset base).
+    /// Anonymous nested union member (the union shares the enclosing
+    /// class's offset base).
     Union(Vec<ClassMember>),
 }
 
@@ -261,8 +250,7 @@ pub enum ClassKind {
     Union,
 }
 
-/// A class or union declaration (`PrsClass`, dispatched from
-/// `Compiler/PrsStmt.HC`:1143–1156).
+/// A class or union declaration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClassDecl {
     /// `class` or `union`.
@@ -272,19 +260,16 @@ pub struct ClassDecl {
     /// Members in declaration order.
     pub members: Vec<ClassMember>,
     /// Variables of this class declared right after the body
-    /// (`class Foo {...} a, b;` — the reference continues into
-    /// `PrsGlblVarLst`, `Compiler/PrsStmt.HC`:1148–1153).
+    /// (`class Foo {...} a, b;`).
     pub tail_vars: Vec<Param>,
     /// Source span.
     pub span: Span,
 }
 
-/// A statement or declaration — the single funnel, mirroring the
-/// reference's `PrsStmt` dispatch (`Compiler/PrsStmt.HC`:904–1230).
+/// A statement or declaration — the single dispatch funnel.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
-    /// `{ stmts }` (trailing `,` continues the statement list, the
-    /// reference's block loop).
+    /// `{ stmts }` (a trailing `,` continues the statement list).
     Block(Block),
     /// Expression statement.
     Expr {
@@ -293,8 +278,7 @@ pub enum Stmt {
         /// Source span.
         span: Span,
     },
-    /// `if (expr) stmt [else stmt]` — no `else if` sugar exists
-    /// (`Doc/HolyC.DD`).
+    /// `if (expr) stmt [else stmt]` — no `else if` sugar exists.
     If {
         /// Condition.
         cond: Expr,
@@ -314,8 +298,7 @@ pub enum Stmt {
         /// Source span.
         span: Span,
     },
-    /// `do stmt while (expr);` — trailing `;` required
-    /// (`Compiler/PrsStmt.HC`:526).
+    /// `do stmt while (expr);` — trailing `;` required.
     DoWhile {
         /// Body (single statement).
         body: Box<Stmt>,
@@ -324,9 +307,8 @@ pub enum Stmt {
         /// Source span.
         span: Span,
     },
-    /// `for (init; cond; update) stmt` — init/update are *statements*
-    /// (`PrsFor`, `Compiler/PrsStmt.HC`:529–577); `cond` is an expression
-    /// that may be empty (`for (;;)`).
+    /// `for (init; cond; update) stmt` — init/update are *statements*;
+    /// `cond` is an expression that may be empty (`for (;;)`).
     For {
         /// Initialization statement (consumes its `;`).
         init: Option<Box<Stmt>>,
@@ -360,15 +342,14 @@ pub enum Stmt {
         /// Source span.
         span: Span,
     },
-    /// `lock stmt` — a *single* statement, braces not required
-    /// (`Compiler/PrsStmt.HC`:965–968).
+    /// `lock stmt` — a *single* statement, braces not required.
     Lock {
         /// Locked statement.
         body: Box<Stmt>,
         /// Source span.
         span: Span,
     },
-    /// `try stmt catch stmt` (`PrsTryBlk`).
+    /// `try stmt catch stmt`.
     Try {
         /// Try body (single statement).
         body: Box<Stmt>,
@@ -388,17 +369,11 @@ pub enum Stmt {
         /// Source span.
         span: Span,
     },
-    /// `label:` or `label: stmt` (unknown-identifier label path,
-    /// `Compiler/PrsStmt.HC`:1190–1210; a following `:` is required for
-    /// the label reading — otherwise `"Undefined identifier at "`). The
-    /// reference records the label and continues the statement loop
-    /// (flat, not nested), so [`Self::Label::stmt`] is always `None` at
-    /// M1; the field is reserved for M2 desugaring of `goto` targets.
+    /// `label:` — labels are recorded flat, not nested; `goto` target
+    /// resolution is M2 sema.
     Label {
         /// Label name.
         label: Ident,
-        /// Labeled statement; `None` when the label stands alone.
-        stmt: Option<Box<Stmt>>,
         /// Source span.
         span: Span,
     },
@@ -419,8 +394,7 @@ pub enum Stmt {
 pub struct ExternDecl {
     /// Binding keyword.
     pub kind: BindKind,
-    /// System sym for `_extern`/`_import` (must start with `_`;
-    /// `Compiler/PrsStmt.HC`:1001/1015).
+    /// System sym for `_extern`/`_import` (must start with `_`).
     pub target: Option<Ident>,
     /// `_intern` opcode expression.
     pub opcode: Option<Expr>,
@@ -437,8 +411,8 @@ pub enum ExternItem {
     Fun(FunDecl),
     /// Variable binding.
     Var(Param),
-    /// `extern class Foo {...};` forward/extern class form
-    /// (`Compiler/PrsStmt.HC`:1030–1035 — no var list follows).
+    /// `extern class Foo {...};` forward/extern class form (no var list
+    /// follows).
     Class(Box<ClassDecl>),
 }
 
@@ -454,10 +428,10 @@ pub struct Block {
 /// A `switch` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Switch {
-    /// The switch value: `Some` for `switch (expr)`, `None` for the
-    /// unbound `switch [expr]` form (`Compiler/PrsStmt.HC`:584–591).
+    /// The switch value expression — present in both header forms.
     pub value: Expr,
-    /// `true` for the unbound `switch [expr]` form (no range check).
+    /// `true` for the unbound `switch [expr]` header (no range check);
+    /// `false` for the bound `switch (expr)` header.
     pub nobound: bool,
     /// Items in source order.
     pub items: Vec<SwitchItem>,
@@ -476,9 +450,9 @@ pub enum SwitchItem {
         /// Source span.
         span: Span,
     },
-    /// `case value:` or `case lo...hi:` (the range form uses `TK_ELLIPSIS`
-    /// only — `..` is *not* accepted between case values,
-    /// `Compiler/PrsStmt.HC`:698–716).
+    /// `case value:` or `case lo...hi:` (the range form uses the `...`
+    /// ellipsis spelling only — `..` is *not* accepted between case
+    /// values).
     Case {
         /// Lower bound (or the single value).
         lo: Expr,
@@ -490,22 +464,21 @@ pub enum SwitchItem {
         span: Span,
     },
     /// `case:` — the null case: "next higher int case" / one plus the
-    /// previous value (`Demo/NullCase.HC`); the counter semantics are M2.
+    /// previous value; the counter semantics are M2.
     NullCase {
         /// Statements until the next label/`}`.
         stmts: Vec<Stmt>,
         /// Source span.
         span: Span,
     },
-    /// `default:` (keyword spelling `default`; `dft` is not accepted —
-    /// ZealC-audit U5).
+    /// `default:` (the `dft` spelling is not accepted).
     Default {
         /// Statements until the next label/`}`.
         stmts: Vec<Stmt>,
         /// Source span.
         span: Span,
     },
-    /// `start:` front-porch group (`Demo/SubSwitch.HC`).
+    /// `start:` front-porch group.
     Start {
         /// Statements in the group.
         stmts: Vec<Stmt>,
@@ -537,16 +510,15 @@ pub enum Expr {
     Lit(ExprLit),
     /// Identifier / function reference.
     Ident(Ident),
-    /// `$$` — instruction address in expressions, member offset in class
-    /// definitions (`Compiler/PrsExp.HC`:705–720).
+    /// `$$` — instruction address in expressions, member offset in
+    /// class definitions.
     Dollar {
         /// Source span.
         span: Span,
     },
-    /// `defined(X)` / `defined X` — the reference consumes all consecutive
-    /// `(`, then *exactly one* token (non-identifier subjects fold to
-    /// FALSE without error), then one `)` per `(`
-    /// (`Compiler/PrsExp.HC`:936–955).
+    /// `defined(X)` / `defined X` — all consecutive `(` are consumed,
+    /// then *exactly one* token (non-identifier subjects fold to FALSE
+    /// without error), then one `)` per `(`.
     Defined {
         /// Subject name; `None` when the subject token was not an
         /// identifier (folds to FALSE in M2).
@@ -555,9 +527,8 @@ pub enum Expr {
         span: Span,
     },
     /// `sizeof X` / `sizeof(X)` / `sizeof X.y*` — the operand is a
-    /// type/member *path* (`PrsSizeOf`, `Compiler/PrsExp.HC`:303–350:
-    /// identifier, optional `.member` chain, optional trailing `*`s);
-    /// arbitrary expressions are not accepted.
+    /// type/member *path*: identifier, optional `.member` chain,
+    /// optional trailing `*`s; arbitrary expressions are not accepted.
     SizeOf {
         /// Operand path (rooted at an [`Expr::Ident`], extended with
         /// [`Expr::Member`] links).
@@ -567,9 +538,8 @@ pub enum Expr {
         /// Source span.
         span: Span,
     },
-    /// `offset(X.y.z)` — member path offset (`PrsOffsetOf`,
-    /// `Compiler/PrsExp.HC`:353–380: identifier, then at least one
-    /// `.member` link; M2 resolves the offset).
+    /// `offset(X.y.z)` — member path offset: identifier, then at least
+    /// one `.member` link; M2 resolves the offset.
     Offset {
         /// Operand path (rooted at an [`Expr::Ident`]).
         target: Box<Expr>,
@@ -585,8 +555,8 @@ pub enum Expr {
         /// Source span.
         span: Span,
     },
-    /// Binary operation (precedence per the reference table,
-    /// `Compiler/CInit.HC`:287–312).
+    /// Binary operation (precedence per the language ladder — see the
+    /// `parser` module docs).
     Binary {
         /// Operator.
         op: BinOp,
@@ -619,18 +589,14 @@ pub enum Expr {
         span: Span,
     },
     /// Implicit `Print`/`PutChars` call — a statement-led string or
-    /// char-const head (`"fmt", a, b;`, `'\n';`). The reference parses a
-    /// statement-led `TK_STR`/`TK_CHAR_CONST` through
-    /// `PrsFunCall(cc, NULL, …)` (`Compiler/PrsStmt.HC`:1201–1203;
-    /// `Compiler/PrsExp.HC`:393–411): the head is the format (the first
-    /// argument), the rest form a comma-separated list terminated by `;`
-    /// (`needs_right_paren=FALSE`, the `is_print` variadic loop at
-    /// `PrsExp.HC`:492–510). An **empty-string head** is the variable-format
-    /// marker (`if (!*cc->cur_str) Lex(cc);`, `PrsExp.HC`:404–406): it is
-    /// consumed and the *next* expression is the format (`"" print_str,*q;`
-    /// — note the absent comma between `""` and `print_str`). M1 resolves
-    /// that marker into `ImplicitCall::fmt` so the argument list is
-    /// uniform; whether the call becomes `Print` or `PutChars` is M2 sema.
+    /// char-const head (`"fmt", a, b;`, `'\n';`). The head is the format
+    /// (the first argument); the rest form a comma-separated list
+    /// terminated by `;` (no parentheses). An **empty-string head** is
+    /// the variable-format marker: it is consumed and the *next*
+    /// expression is the format (`"" print_str,*q;` — note the absent
+    /// comma between `""` and `print_str`), resolved here into
+    /// [`Expr::ImplicitCall::fmt`] so the argument list is uniform.
+    /// Whether the call becomes `Print` or `PutChars` is M2 sema.
     ImplicitCall {
         /// The format expression: the string/char literal, or (for the
         /// empty-string marker) the variable format that followed it.
@@ -644,9 +610,8 @@ pub enum Expr {
     /// Brace-enclosed aggregate initializer (`= { a, b, { c } }`). M1
     /// parses the structure only — each item is an expression or a nested
     /// list; type-driven element layout, string-into-char-array init and
-    /// IR emission are M2 (the reference's `PrsVarInit2`,
-    /// `Compiler/PrsVar.HC`:123–205). Only appears in declaration
-    /// initializer position, never as a standalone expression.
+    /// IR emission are M2. Only appears in declaration initializer
+    /// position, never as a standalone expression.
     InitList {
         /// Initializer items (expressions or nested [`Expr::InitList`]).
         items: Vec<Expr>,
@@ -682,10 +647,9 @@ pub enum Expr {
         /// Source span.
         span: Span,
     },
-    /// Postfix typecast `expr(T)` — the *only* cast form
-    /// (`Doc/HolyC.DD`: "Type casting is postfix"; the prefix form raises
-    /// catalog ID 10, `"Use TempleOS postfix typecasting at "`,
-    /// `Compiler/PrsExp.HC`:728–731).
+    /// Postfix typecast `expr(T)` — the *only* cast form; the prefix
+    /// `(Type)x` shape is rejected with
+    /// [`crate::diag::DiagId::PrefixCast`], never parsed as a cast.
     Cast {
         /// Operand.
         expr: Box<Expr>,
@@ -718,8 +682,7 @@ pub struct Arg {
     pub span: Span,
 }
 
-/// Prefix unary operators (`Compiler/PrsExp.HC`:593–660; `+` is accepted
-/// as a no-op at `Compiler/PrsExp.HC`:745).
+/// Prefix unary operators; `+` is accepted as a no-op.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UnOp {
     /// `!`
@@ -740,8 +703,7 @@ pub enum UnOp {
     PreDec,
 }
 
-/// Binary operators (`Compiler/CInit.HC` `binary_ops`; precedence in
-/// `parser::expr`).
+/// Binary operators (precedence in the `parser` module docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BinOp {
     /// `|`
@@ -770,7 +732,8 @@ pub enum BinOp {
     Shl,
     /// `>>`
     Shr,
-    /// `` ` `` power (right-associative, shares PREC_EXP with shifts).
+    /// `` ` `` power (right-associative, shares the tightest level with
+    /// shifts).
     Pow,
     /// `+`
     Add,
@@ -786,7 +749,7 @@ pub enum BinOp {
     BitAnd,
 }
 
-/// Assignment operators (right-associative, PREC_ASSIGN).
+/// Assignment operators (right-associative; the loosest level).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AssignOp {
     /// `=`

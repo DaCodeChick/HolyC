@@ -14,8 +14,8 @@
 //! - **No HolyC compiler dependencies.** This crate depends on nothing in
 //!   the workspace (enforced by
 //!   `crates/holyc/tests/workspace_boundaries.rs`). It assembles the
-//!   documented HolyC asm *language* (corpus `holyc/10`, `Doc/Asm.DD`
-//!   semantics) but knows nothing about the compiler that may drive it.
+//!   documented HolyC asm *language* (corpus `holyc/10` semantics) but
+//!   knows nothing about the compiler that may drive it.
 //! - **Standalone CLI is possible.** Nothing in the design requires a
 //!   compiler embedder; a future `holy-asm` binary (asm source in, object
 //!   or raw bytes out) would sit on top of this library. Whether to build
@@ -38,10 +38,9 @@
 //!
 //! # Fidelity requirement
 //!
-//! The HolyC asm language is non-standard *by design* ("They're not
-//! standard. Some invalid insts are not flagged and some valid insts are
-//! not implemented" — `Doc/Asm.DD`, Verified). Permissiveness — silently
-//! accepting invalid forms where the reference does — is a fidelity
+//! The HolyC asm language is non-standard *by design*: some invalid forms
+//! are silently accepted, and some valid forms are not implemented.
+//! Permissiveness — silently accepting invalid forms — is a fidelity
 //! requirement of this library, not an oversight to fix. Documented
 //! encoder quirks (U3 MOVHLPS/MOVLHPS `XMM128` kludge, U10 REX
 //! from-register-number without clamping) are part of the contract until

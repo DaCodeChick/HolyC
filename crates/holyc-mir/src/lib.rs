@@ -32,9 +32,8 @@
 //!    `docs/01` §5.5).
 //!
 //! 2. **Physical flag state — architecture-specific lowering only.** The
-//!    `_intern` builtins `Carry`/`GetRFlags`/`SetRFlags` (F24) and the
-//!    reference optimizer's flag-branch fusion (`IC_BR_CARRY`,
-//!    `OptLib.HC`:260–268) observe the *machine condition codes* produced
+//!    `_intern` builtins `Carry`/`GetRFlags`/`SetRFlags` (F24) and
+//!    flag-branch fusion observe the *machine condition codes* produced
 //!    by a *specific* preceding instruction. No portable MIR value can
 //!    capture "the flags as they exist right now on this CPU"; these
 //!    lower exclusively through architecture-specific mechanisms — on

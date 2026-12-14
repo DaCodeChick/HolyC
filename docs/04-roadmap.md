@@ -48,8 +48,9 @@ both pipelines); M8 last.
    for each condition's stable code (`HC-D###` language / `HC-C###`
    compiler), governance class, severity, and original message — replacing the
    historical verbatim-message catalog, the `original_message` escape hatch,
-   and hand-maintained numeric constants. 69 conditions are catalogued (64
-   language + 5 compiler); conformance asserts diagnostic
+   and hand-maintained numeric constants. 69 conditions are catalogued (63
+   language + 6 compiler; static unions reclassified as an implementation
+   limitation, `HC-C033`); conformance asserts diagnostic
    identity/condition/severity/span, never reference wording. Each rejection
    is classified as a language restriction or an implementation limitation.
    Remaining runtime messages land with M2 sema. See

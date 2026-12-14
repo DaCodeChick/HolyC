@@ -1,52 +1,33 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Token representations mirroring the reference `TK_*` table.
+//! Token representation: payloads inside kinds, source spans, golden dumps.
 //!
-//! The reference token codes live in `Kernel/KernelA.HH` ~2079–2122
-//! (`TK_EOF` 0x000 … `TK_TKS_NUM` 0x127) and are enumerated in
-//! `research/holyc/appendices/tokens-keywords.md`. Single-character
-//! punctuation is passed through as the character itself; multi-character
-//! operators come from the dual-token tables `cmp.dual_U16_tokens1/2/3`
-//! (`Compiler/CInit.HC` ~258–296).
+//! A [`Token`] is a [`TokenKind`] plus the byte [`Span`] it was lexed from.
+//! Literal payloads — identifier names, string-literal content, integer,
+//! floating-point, and character-constant values — live *inside* the kind,
+//! so a token's kind fully determines its payload: an [`TokenKind::Ident`]
+//! always carries its name and an [`TokenKind::I64`] always its value, and
+//! mismatched reads are not representable.
 //!
-//! Doc-mode-only tokens (`TK_SUPERSCRIPT`, `TK_SUBSCRIPT`,
-//! `TK_NORMALSCRIPT`, `TK_INS_BIN`, `TK_INS_BIN_SIZE`) exist in the table
-//! but are **not produced** by this plain-text lexer: DolDoc source input
-//! (HC-LEX-01/02) is deferred (M1 record, Limitations). They are kept here
-//! only where the reference remaps them (script tokens re-enter identifier
-//! scanning as `>`/`<`/`=`).
+//! [`Token::dump`] renders the canonical one-line form used by the golden
+//! token-stream conformance tests (HC-LEX-01…31). The kind names in that
+//! rendering (`IDENT`, `STR`, `I64`, `F64`, `CHAR_CONST`, `PUNCT`, …) are a
+//! stable conformance artifact.
 
 use crate::diag::{Position, Span};
 
-/// A lexical token: kind + payload + source span.
-///
-/// Payloads live beside the kind (string/integer/float/char-const tokens);
-/// the AST and snapshots read them through the accessors below.
+/// A lexical token: its kind (with any literal payload) and source span.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Token {
-    /// Token kind.
+    /// Token kind; literal payloads live inside the kind.
     pub kind: TokenKind,
     /// Byte span in the defining file (start inclusive, end exclusive).
     pub span: Span,
-    /// String/identifier payload (identifier name, string-literal content
-    /// after escape processing, `#include` file name).
-    pub text: Option<Box<str>>,
-    /// `TK_I64` value and `TK_CHAR_CONST` packed value (reference packs up
-    /// to 8 bytes into a U64-shaped union, `Compiler/Lex.HC` ~631–684).
-    pub int: i64,
-    /// `TK_F64` value.
-    pub float: f64,
 }
 
 impl Token {
-    /// Creates a payload-less token.
+    /// Creates a token from a kind and span.
     pub(crate) fn new(kind: TokenKind, span: Span) -> Self {
-        Self {
-            kind,
-            span,
-            text: None,
-            int: 0,
-            float: 0.0,
-        }
+        Self { kind, span }
     }
 
     /// Whether this is the end-of-input token.
@@ -55,26 +36,13 @@ impl Token {
         self.kind == TokenKind::Eof
     }
 
-    /// Identifier payload (empty when the token is not an identifier).
-    #[must_use]
-    pub fn ident_name(&self) -> &str {
-        self.text.as_deref().unwrap_or("")
-    }
-
-    /// String-literal content (empty when the token is not a string).
-    #[must_use]
-    pub fn str_value(&self) -> &str {
-        self.text.as_deref().unwrap_or("")
-    }
-
-    /// Canonical one-line golden-stream rendering (see
-    /// `research/holyc/conformance/README.md` golden format).
+    /// Canonical one-line golden-stream rendering.
     ///
-    /// Format: `<line>:<col> <KIND>[payload]` where the payload is the
-    /// identifier/name in parentheses for `IDENT`/`STR`/include names, the
-    /// decimal value for `I64`, the shortest round-tripping decimal for
-    /// `F64`, the packed bytes as `\xNN` escapes for `CHAR_CONST`, and the
-    /// character itself for single-character punctuation.
+    /// Format: `<line>:<col> <KIND>[payload]` — the name in parentheses for
+    /// `IDENT`, the escaped content in parentheses for `STR`, the decimal
+    /// value for `I64`, the shortest round-tripping decimal for `F64`, the
+    /// packed value with its non-zero bytes as `\xNN` escapes for
+    /// `CHAR_CONST`, and the operator text in parentheses for `PUNCT`.
     #[must_use]
     pub fn dump(&self) -> String {
         let mut out = format!(
@@ -83,15 +51,15 @@ impl Token {
             self.span.start.col,
             self.kind.dump_name()
         );
-        match self.kind {
-            TokenKind::Ident => {
+        match &self.kind {
+            TokenKind::Ident(name) => {
                 out.push('(');
-                out.push_str(self.ident_name());
+                out.push_str(name);
                 out.push(')');
             }
-            TokenKind::Str => {
+            TokenKind::Str(text) => {
                 out.push_str("(\"");
-                for &b in self.str_value().as_bytes() {
+                for &b in text.as_bytes() {
                     match b {
                         b'"' => out.push_str("\\\""),
                         b'\\' => out.push_str("\\\\"),
@@ -107,19 +75,19 @@ impl Token {
                 }
                 out.push_str("\")");
             }
-            TokenKind::I64 => {
+            TokenKind::I64(v) => {
                 use std::fmt::Write;
-                let _ = write!(out, "({})", self.int);
+                let _ = write!(out, "({v})");
             }
-            TokenKind::F64 => {
+            TokenKind::F64(v) => {
                 use std::fmt::Write;
-                let _ = write!(out, "({})", self.float);
+                let _ = write!(out, "({v})");
             }
-            TokenKind::CharConst => {
+            TokenKind::CharConst(v) => {
                 use std::fmt::Write;
-                let _ = write!(out, "(0x{:x}", self.int as u64);
+                let _ = write!(out, "(0x{v:x}");
                 for i in 0..8 {
-                    let b = ((self.int as u64) >> (i * 8)) & 0xff;
+                    let b = (*v >> (i * 8)) & 0xff;
                     if b == 0 {
                         break;
                     }
@@ -138,58 +106,63 @@ impl Token {
     }
 }
 
-/// Token kinds — the reference `TK_*` table minus doc-mode synthesis and
-/// plus structured punctuation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Token kinds. Literal payloads are carried *inside* the kind, so the kind
+/// alone determines what a token can hold.
+///
+/// The dump names produced by [`TokenKind::dump_name`] are part of the
+/// golden token-stream conformance format and are stable.
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum TokenKind {
-    /// `TK_EOF` (0x000): end of the whole input stack (all frames drained).
+    /// End of the whole input stack (all source frames drained).
     Eof,
-    /// `TK_IDENT` (0x100).
-    Ident,
-    /// `TK_STR` (0x101).
-    Str,
-    /// `TK_I64` (0x102).
-    I64,
-    /// `TK_CHAR_CONST` (0x103).
-    CharConst,
-    /// `TK_F64` (0x104).
-    F64,
-    /// Single-character punctuation; the reference passes the character
-    /// through as its own token value.
+    /// Identifier — also the carrier for a word before directive dispatch
+    /// and for `#define` expansion results.
+    Ident(Box<str>),
+    /// String literal; the payload is the content after escape processing.
+    Str(Box<str>),
+    /// Integer literal (decimal/hex/binary; values wrap silently at 64
+    /// bits, per the language contract).
+    I64(i64),
+    /// Character constant: up to 8 bytes packed little-endian into the
+    /// value (`'ABC'` = 0x434241 left-to-right, `''` = 0).
+    CharConst(u64),
+    /// Floating-point literal.
+    F64(f64),
+    /// Punctuation or operator.
     Punct(Punct),
-    /// `TK_ELSE` (0x121) — directive sentinel, only observable while a
-    /// `#if`-family condition expression is being evaluated.
+    /// `else` directive sentinel — only observable while an `#if`-family
+    /// condition expression is being evaluated.
     DirElse,
-    /// `TK_IF` (0x11B) — directive sentinel (see [`TokenKind::DirElse`]).
+    /// `if` directive sentinel (see [`TokenKind::DirElse`]).
     DirIf,
-    /// `TK_IFDEF` (0x11C) — directive sentinel.
+    /// `ifdef` directive sentinel.
     DirIfDef,
-    /// `TK_IFNDEF` (0x11D) — directive sentinel.
+    /// `ifndef` directive sentinel.
     DirIfNDef,
-    /// `TK_IFAOT` (0x11E) — directive sentinel.
+    /// `ifaot` directive sentinel.
     DirIfAot,
-    /// `TK_IFJIT` (0x11F) — directive sentinel.
+    /// `ifjit` directive sentinel.
     DirIfJit,
-    /// `TK_ENDIF` (0x120) — directive sentinel.
+    /// `endif` directive sentinel.
     DirEndIf,
-    /// Newline token; produced only when the reference's
-    /// `CCF_KEEP_NEW_LINES` mode is active (never at M1 — recorded for the
-    /// deferred asm-expressions path).
+    /// Newline token; produced only when newline-preserving mode is active
+    /// (never in plain-text mode — recorded for the deferred asm-expressions
+    /// path).
     Newline,
 }
 
 impl TokenKind {
     /// Stable name used in golden dumps.
     #[must_use]
-    pub const fn dump_name(self) -> &'static str {
+    pub const fn dump_name(&self) -> &'static str {
         match self {
             Self::Eof => "EOF",
-            Self::Ident => "IDENT",
-            Self::Str => "STR",
-            Self::I64 => "I64",
-            Self::CharConst => "CHAR_CONST",
-            Self::F64 => "F64",
+            Self::Ident(_) => "IDENT",
+            Self::Str(_) => "STR",
+            Self::I64(_) => "I64",
+            Self::CharConst(_) => "CHAR_CONST",
+            Self::F64(_) => "F64",
             Self::Punct(_) => "PUNCT",
             Self::DirElse => "DIR_ELSE",
             Self::DirIf => "DIR_IF",
@@ -203,10 +176,7 @@ impl TokenKind {
     }
 }
 
-/// Single-character punctuation tokens.
-///
-/// Names follow the reference spellings; the reference token *value* for
-/// these is the character itself.
+/// Punctuation and operator tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Punct {
@@ -261,63 +231,64 @@ pub enum Punct {
     /// `` ` `` (power operator)
     Power,
     /// `$` — produced by the `$$` escape; in expressions it denotes the
-    /// instruction address / class offset (HC-LEX-25, `Doc/HolyC.DD`:222).
+    /// instruction address / class offset (HC-LEX-25).
     Dollar,
-    /// `++` (`TK_PLUS_PLUS` 0x105)
+    /// `++`
     PlusPlus,
-    /// `--` (`TK_MINUS_MINUS` 0x106)
+    /// `--`
     MinusMinus,
-    /// `->` (`TK_DEREFERENCE` 0x107)
+    /// `->`
     Arrow,
-    /// `::` (`TK_DBL_COLON` 0x108)
+    /// `::`
     DoubleColon,
-    /// `<<` (`TK_SHL` 0x109)
+    /// `<<`
     Shl,
-    /// `>>` (`TK_SHR` 0x10A)
+    /// `>>`
     Shr,
-    /// `==` (`TK_EQU_EQU` 0x10B)
+    /// `==`
     EquEqu,
-    /// `!=` (`TK_NOT_EQU` 0x10C)
+    /// `!=`
     NotEqu,
-    /// `<=` (`TK_LESS_EQU` 0x10D)
+    /// `<=`
     LessEqu,
-    /// `>=` (`TK_GREATER_EQU` 0x10E)
+    /// `>=`
     GreaterEqu,
-    /// `&&` (`TK_AND_AND` 0x10F)
+    /// `&&`
     AndAnd,
-    /// `||` (`TK_OR_OR` 0x110)
+    /// `||`
     OrOr,
-    /// `^^` (`TK_XOR_XOR` 0x111)
+    /// `^^`
     XorXor,
-    /// `<<=` (`TK_SHL_EQU` 0x112)
+    /// `<<=`
     ShlEqu,
-    /// `>>=` (`TK_SHR_EQU` 0x113)
+    /// `>>=`
     ShrEqu,
-    /// `*=` (`TK_MUL_EQU` 0x114)
+    /// `*=`
     MulEqu,
-    /// `/=` (`TK_DIV_EQU` 0x115)
+    /// `/=`
     DivEqu,
-    /// `&=` (`TK_AND_EQU` 0x116)
+    /// `&=`
     AndEqu,
-    /// `|=` (`TK_OR_EQU` 0x117)
+    /// `|=`
     OrEqu,
-    /// `^=` (`TK_XOR_EQU` 0x118)
+    /// `^=`
     XorEqu,
-    /// `+=` (`TK_ADD_EQU` 0x119)
+    /// `+=`
     AddEqu,
-    /// `-=` (`TK_SUB_EQU` 0x11A)
+    /// `-=`
     SubEqu,
-    /// `%=` (`TK_MOD_EQU` 0x122)
+    /// `%=`
     ModEqu,
-    /// `..` (`TK_DOT_DOT` 0x123)
+    /// `..`
     DotDot,
-    /// `...` (`TK_ELLIPSIS` 0x124)
+    /// `...`
     Ellipsis,
 }
 
 impl Punct {
-    /// The character that starts this token (first character for
-    /// multi-character tokens); used by the dual-token tables.
+    /// The character that starts this token (the first character for
+    /// multi-character operators); used to group candidate operators while
+    /// scanning.
     #[must_use]
     pub const fn lead(self) -> u8 {
         match self {
@@ -412,8 +383,8 @@ impl Punct {
 
     /// Maps a raw byte to its single-character punctuation token, if any.
     ///
-    /// Multi-character operators are resolved by the dual-token tables in
-    /// the scanner, not here.
+    /// Multi-character operators are resolved by the scanner's
+    /// longest-match logic, not here.
     #[must_use]
     pub const fn from_byte(b: u8) -> Option<Self> {
         Some(match b {
@@ -447,74 +418,68 @@ impl Punct {
     }
 }
 
-/// Language keyword codes — the reference `KW_*` table (`CompilerA.HH`
-/// ~239–312, `Compiler/OpCodes.DD` ~140–187). IDs are part of the language
-/// surface (keyword identity), not project numbering: they match the
-/// reference so diagnostics and dumps can cite them.
+/// Language keywords recognized by the lexer.
+///
+/// Directive keywords are listed without their `#` — the `#` is consumed
+/// before the keyword lookup, so `include` (not `#include`) is the lookup
+/// spelling. Keyword identity is by spelling alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u16)]
+// The variant names *are* the keyword spellings; per-variant docs would add
+// nothing. `enum_variant_names` fires on the `_`-prefixed (`Underscore*`)
+// family, which mirrors the source spellings `_extern`/`_import`/`_intern`.
 #[allow(missing_docs, clippy::enum_variant_names)]
 pub enum Keyword {
-    Include = 0,
-    Define = 1,
-    Union = 2,
-    Catch = 3,
-    Class = 4,
-    Try = 5,
-    If = 6,
-    Else = 7,
-    For = 8,
-    While = 9,
-    Extern = 10,
-    UnderscoreExtern = 11,
-    Return = 12,
-    SizeOf = 13,
-    UnderscoreIntern = 14,
-    Do = 15,
-    Asm = 16,
-    Goto = 17,
-    Exe = 18,
-    Break = 19,
-    Switch = 20,
-    Start = 21,
-    End = 22,
-    Case = 23,
-    Default = 24,
-    Public = 25,
-    Offset = 26,
-    Import = 27,
-    UnderscoreImport = 28,
-    IfDef = 29,
-    IfNDef = 30,
-    IfAot = 31,
-    IfJit = 32,
-    EndIf = 33,
-    Assert = 34,
-    Reg = 35,
-    NoReg = 36,
-    LastClass = 37,
-    NoWarn = 38,
-    HelpIndex = 39,
-    HelpFile = 40,
-    Static = 41,
-    Lock = 42,
-    Defined = 43,
-    Interrupt = 44,
-    HasErrCode = 45,
-    ArgPop = 46,
-    NoArgPop = 47,
+    Include,
+    Define,
+    Union,
+    Catch,
+    Class,
+    Try,
+    If,
+    Else,
+    For,
+    While,
+    Extern,
+    UnderscoreExtern,
+    Return,
+    SizeOf,
+    UnderscoreIntern,
+    Do,
+    Asm,
+    Goto,
+    Exe,
+    Break,
+    Switch,
+    Start,
+    End,
+    Case,
+    Default,
+    Public,
+    Offset,
+    Import,
+    UnderscoreImport,
+    IfDef,
+    IfNDef,
+    IfAot,
+    IfJit,
+    EndIf,
+    Assert,
+    Reg,
+    NoReg,
+    LastClass,
+    NoWarn,
+    HelpIndex,
+    HelpFile,
+    Static,
+    Lock,
+    Defined,
+    Interrupt,
+    HasErrCode,
+    ArgPop,
+    NoArgPop,
 }
 
-/// Number of language keywords (`KW_KWS_NUM` is 89 in the reference because
-/// the table is sparse up to the asm-keyword namespace at 64).
-pub const KEYWORD_COUNT: u16 = 48;
-
-/// All language keywords in code order.
-///
-/// Spellings are the *lookup* names: directive keywords carry no `#`
-/// (the reference registers them from `Compiler/OpCodes.DD` as bare names —
-/// `KEYWORD include 0;` — and the `#` is consumed before the keyword
-/// lookup, `Compiler/Lex.HC` `case '#':`).
+/// All language keywords, in table order.
 pub const KEYWORDS: &[(Keyword, &str)] = &[
     (Keyword::Include, "include"),
     (Keyword::Define, "define"),
@@ -566,25 +531,19 @@ pub const KEYWORDS: &[(Keyword, &str)] = &[
     (Keyword::NoArgPop, "noargpop"),
 ];
 
-/// Resolves an identifier's bytes to a keyword.
+/// Resolves an identifier's text to a keyword, if it spells one.
 ///
-/// The reference resolves through the keyword hash table
-/// (`PrsKeyWord`, `Compiler/PrsLib.HC`:31); a linear scan over the 48-entry
-/// table is equivalent and avoids hash-order dependencies.
+/// A linear scan over the keyword table; keyword identity is by spelling.
 #[must_use]
-pub fn keyword_from_name(name: &str) -> Option<(Keyword, u16)> {
-    KEYWORDS
-        .iter()
-        .position(|(_, n)| *n == name)
-        .map(|i| (KEYWORDS[i].0, KEYWORDS[i].0 as u16))
+pub fn keyword_from_name(name: &str) -> Option<Keyword> {
+    KEYWORDS.iter().find(|(_, n)| *n == name).map(|(k, _)| *k)
 }
 
 /// Builds the source position for a byte offset within `text`.
 ///
-/// Columns count characters (1-based); the reference tracks U16 columns,
-/// which coincide with byte columns for ASCII source. Multi-byte input
-/// occurs only inside string/identifier bytes 128–255; column counts there
-/// are byte counts (recorded divergence, benign for ASCII conformance).
+/// Lines and columns are 1-based. Columns count bytes; multi-byte input
+/// occurs only inside string/identifier bytes 128–255, where column counts
+/// are byte counts (a recorded, benign divergence for ASCII conformance).
 #[must_use]
 pub fn position_of(text: &[u8], offset: usize) -> Position {
     let offset = offset.min(text.len());
@@ -603,18 +562,49 @@ pub fn position_of(text: &[u8], offset: usize) -> Position {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diag::FileId;
 
-    /// Keyword table matches the reference codes (spot checks across the
-    /// range plus the count).
+    fn tok(kind: TokenKind) -> Token {
+        Token {
+            kind,
+            span: Span {
+                file: FileId(0),
+                start: Position { line: 1, col: 1 },
+                end: Position { line: 1, col: 2 },
+            },
+        }
+    }
+
+    /// Keyword resolution is by spelling; the table covers 48 keywords.
     #[test]
-    fn keyword_codes_match_reference() {
-        assert_eq!(keyword_from_name("include"), Some((Keyword::Include, 0)));
-        assert_eq!(keyword_from_name("default"), Some((Keyword::Default, 24)));
-        assert_eq!(keyword_from_name("lock"), Some((Keyword::Lock, 42)));
-        assert_eq!(keyword_from_name("noargpop"), Some((Keyword::NoArgPop, 47)));
-        assert_eq!(keyword_from_name("else"), Some((Keyword::Else, 7)));
-        assert_eq!(KEYWORDS.len(), usize::from(KEYWORD_COUNT));
-        assert_eq!(keyword_from_name("if"), Some((Keyword::If, 6)));
+    fn keyword_resolution() {
+        assert_eq!(keyword_from_name("include"), Some(Keyword::Include));
+        assert_eq!(keyword_from_name("default"), Some(Keyword::Default));
+        assert_eq!(keyword_from_name("lock"), Some(Keyword::Lock));
+        assert_eq!(keyword_from_name("noargpop"), Some(Keyword::NoArgPop));
+        assert_eq!(keyword_from_name("else"), Some(Keyword::Else));
+        assert_eq!(keyword_from_name("if"), Some(Keyword::If));
+        assert_eq!(keyword_from_name("notakeyword"), None);
+        assert_eq!(KEYWORDS.len(), 48);
+    }
+
+    /// The golden dump format is `<line>:<col> <KIND>[payload]`.
+    #[test]
+    fn dump_formats() {
+        assert_eq!(tok(TokenKind::Eof).dump(), "1:1 EOF");
+        assert_eq!(tok(TokenKind::Ident("foo".into())).dump(), "1:1 IDENT(foo)");
+        assert_eq!(
+            tok(TokenKind::Str("a\"b\\c\n".into())).dump(),
+            "1:1 STR(\"a\\\"b\\\\c\\n\")"
+        );
+        assert_eq!(tok(TokenKind::I64(-5)).dump(), "1:1 I64(-5)");
+        assert_eq!(tok(TokenKind::F64(1.5)).dump(), "1:1 F64(1.5)");
+        assert_eq!(
+            tok(TokenKind::CharConst(0x434241)).dump(),
+            "1:1 CHAR_CONST(0x434241\\x41\\x42\\x43)"
+        );
+        assert_eq!(tok(TokenKind::CharConst(0)).dump(), "1:1 CHAR_CONST(0x0)");
+        assert_eq!(tok(TokenKind::Punct(Punct::Shl)).dump(), "1:1 PUNCT(<<)");
     }
 
     /// Position counting: lines 1-based, columns 1-based.

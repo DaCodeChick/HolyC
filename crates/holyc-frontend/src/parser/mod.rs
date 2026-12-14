@@ -119,47 +119,46 @@ enum DeclOut {
     Class(Box<ClassDecl>),
 }
 
-/// Declarator-list context (reference `PRS1B_*` modes).
+/// Declarator-list context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ListMode {
-    /// Global variables (`PrsGlblVarLst`).
+    /// Global variables.
     Globals,
-    /// Function locals (`PrsVarLst` `PRS1B_LOCAL_VAR`/`PRS1B_STATIC_LOCAL_VAR`).
+    /// Function-local variables.
     Locals,
-    /// Function parameters (`PRS1B_FUN_ARG`).
+    /// Function parameters.
     Params,
-    /// Class members (`PRS1B_CLASS`).
+    /// Class members.
     ClassMembers,
 }
 
 /// The recursive-descent parser.
 ///
-/// One parser drives one [`Lexer`]; the lexer handles directives, defines
-/// and include frames, the parser handles grammar. A small replay buffer
-/// over the lexer's one-slot lookahead provides the two/three-token
-/// decisions the reference makes with symbol-table knowledge (declaration
+/// One parser drives one [`Lexer`]: the lexer handles directives, defines
+/// and include frames; the parser handles grammar. A small replay buffer
+/// over the lexer's one-slot lookahead provides two- and three-token
+/// lookahead for decisions that need type knowledge (declaration
 /// heuristics, cast-vs-call).
 pub struct Parser<'a> {
     /// The token source.
     lx: &'a mut Lexer,
     /// Parser-level pushback (front = next token) over the lexer.
     replay: VecDeque<Token>,
-    /// `cc->htc.fun != NULL` — inside a function body.
+    /// Inside a function body.
     in_fun: bool,
     /// First error recorded; all parse levels unwind while set.
     failed: bool,
     /// Enclosing loop/switch count for `break` (presence check only;
     /// HolyC has no `continue`).
     loop_depth: usize,
-    /// `FSF_ASM` set by a top-level `asm {}` statement; applies to the
-    /// next function declaration (`Compiler/PrsStmt.HC`:960).
+    /// Set by a top-level `asm {}` statement; applies to the next function
+    /// declaration.
     pending_asm: bool,
-    /// Most recently consumed token (span bookkeeping).
-    last: Token,
-    /// Class/union names declared so far in this unit. M1's stand-in for
-    /// the reference's `HTT_CLASS|HTT_INTERNAL_TYPE` symbol lookup when
-    /// disambiguating `Ident * ...` (pointer declaration vs.
-    /// multiplication); see [`Parser::is_type_name`].
+    /// Span of the most recently consumed token (span bookkeeping).
+    last_span: Span,
+    /// Class/union names declared so far in this unit. Used to
+    /// disambiguate `Ident * ...` (pointer declaration vs. multiplication)
+    /// until cross-unit type resolution lands; see [`Parser::is_type_name`].
     declared_types: Vec<Box<str>>,
 }
 
@@ -175,23 +174,8 @@ impl<'a> Parser<'a> {
             failed: false,
             loop_depth: 0,
             pending_asm: false,
-            last: Self::eof_token(),
+            last_span: Span::point(FileId(0), Position { line: 1, col: 1 }),
             declared_types: Vec::new(),
-        }
-    }
-
-    /// Synthetic EOF token for the `last` field's initial value.
-    fn eof_token() -> Token {
-        Token {
-            kind: TokenKind::Eof,
-            span: Span {
-                file: FileId(0),
-                start: Position { line: 1, col: 1 },
-                end: Position { line: 1, col: 1 },
-            },
-            text: None,
-            int: 0,
-            float: 0.0,
         }
     }
 
@@ -222,12 +206,14 @@ impl<'a> Parser<'a> {
     // Token helpers (replay buffer over the lexer's one-slot lookahead)
     // ------------------------------------------------------------------
 
-    /// Peeks the next unconsumed token without consuming.
-    fn peek(&mut self) -> Token {
+    /// Peeks the next unconsumed token without consuming. The reference
+    /// is never cloned: callers read kind/span/payload through the borrow
+    /// and drop it before mutating.
+    fn peek_ref(&mut self) -> &Token {
         if let Some(t) = self.replay.front() {
-            return t.clone();
+            return t;
         }
-        self.lx.peek_token().clone()
+        self.lx.peek_token()
     }
 
     /// Consumes and returns the next token.
@@ -237,7 +223,7 @@ impl<'a> Parser<'a> {
         } else {
             self.lx.next_token()
         };
-        self.last = t.clone();
+        self.last_span = t.span;
         t
     }
 
@@ -246,35 +232,14 @@ impl<'a> Parser<'a> {
         self.replay.push_front(t);
     }
 
-    /// Two-token lookahead: peeks the next two tokens without consuming
-    /// (the lexer's one-slot cache is bridged by the replay buffer).
-    fn peek2(&mut self) -> (Token, Token) {
-        let t1 = self.tok();
-        let t2 = self.tok();
-        self.push_back(t2.clone());
-        self.push_back(t1.clone());
-        (t1, t2)
-    }
-
-    /// Three-token lookahead without consuming.
-    fn peek3(&mut self) -> (Token, Token, Token) {
-        let t1 = self.tok();
-        let t2 = self.tok();
-        let t3 = self.tok();
-        self.push_back(t3.clone());
-        self.push_back(t2.clone());
-        self.push_back(t1.clone());
-        (t1, t2, t3)
-    }
-
     /// Whether the stream is exhausted (replay-aware).
     fn at_eof(&mut self) -> bool {
-        self.peek().kind == TokenKind::Eof
+        self.peek_ref().kind == TokenKind::Eof
     }
 
     /// Current-position point span for diagnostics.
     fn point(&mut self) -> Span {
-        let s = self.peek().span;
+        let s = self.peek_ref().span;
         Span {
             file: s.file,
             start: s.start,
@@ -295,7 +260,7 @@ impl<'a> Parser<'a> {
 
     /// Current token is the given punctuation (not yet consumed).
     fn at_p(&mut self, p: Punct) -> bool {
-        matches!(self.peek().kind, TokenKind::Punct(q) if q == p)
+        self.peek_ref().kind == TokenKind::Punct(p)
     }
 
     /// Consumes the token if it is the given punctuation.
@@ -321,30 +286,36 @@ impl<'a> Parser<'a> {
     /// The next token's keyword, if it is an identifier spelling a
     /// language keyword.
     fn peek_kw(&mut self) -> Option<Keyword> {
-        let t = self.peek();
-        if t.kind != TokenKind::Ident {
-            return None;
+        match &self.peek_ref().kind {
+            TokenKind::Ident(name) => keyword_from_name(name),
+            _ => None,
         }
-        keyword_from_name(t.ident_name()).map(|(k, _)| k)
     }
 
-    /// Consumes the current token as an identifier, erroring (ID 47) when
-    /// it is not one.
+    /// Consumes the current token as an identifier, recording
+    /// [`DiagId::ExpectedIdentifier`] when it is not one.
     fn ident_tok(&mut self) -> Option<Token> {
         let t = self.tok();
-        if t.kind != TokenKind::Ident {
+        if !matches!(t.kind, TokenKind::Ident(_)) {
             self.err(DiagId::ExpectedIdentifier);
             return None;
         }
         Some(t)
     }
 
-    /// Builds an [`Ident`] from an identifier token.
-    fn ident_from(t: &Token) -> Ident {
-        Ident {
-            name: t.ident_name().into(),
+    /// Builds an [`Ident`] from an identifier token, or `None` when `t`
+    /// is not an identifier. Every call site gates on
+    /// [`TokenKind::Ident`] before calling, so `None` is unreachable on
+    /// parsed paths; returning an `Option` keeps the extraction total
+    /// without panicking on malformed input.
+    fn ident_from(t: &Token) -> Option<Ident> {
+        let TokenKind::Ident(name) = &t.kind else {
+            return None;
+        };
+        Some(Ident {
+            name: name.clone(),
             span: t.span,
-        }
+        })
     }
 
     /// Consumes `;` or records ID 44 (`Missing ';' at`).
@@ -367,12 +338,12 @@ impl<'a> Parser<'a> {
         Span {
             file: start.span.file,
             start: start.span.start,
-            end: self.last.span.end,
+            end: self.last_span.end,
         }
     }
 
     // ------------------------------------------------------------------
-    // Statement funnel (PrsStmt, Compiler/PrsStmt.HC:904–1230)
+    // Statement funnel
     // ------------------------------------------------------------------
 
     /// Parses statements until EOF/error. One call may produce several
@@ -385,23 +356,21 @@ impl<'a> Parser<'a> {
             if self.failed {
                 return None;
             }
-            // Leading `;` and stray `,` are skipped (`PrsStmt`:907–918;
-            // HolyC has no comma operator, so `,` between statements is
-            // legal filler).
+            // Leading `;` and stray `,` are skipped — HolyC has no comma
+            // operator, so `,` between statements is legal filler.
             if self.eat_p(Punct::Semicolon) || self.eat_p(Punct::Comma) {
                 continue;
             }
             if self.at_eof() {
                 break;
             }
-            // Flag keywords accumulate; the reference re-dispatches with
-            // the accumulated `fsp_flags` (`PrsStmt`:1067–1090).
+            // Flag keywords accumulate; dispatch restarts with the
+            // accumulated flags.
             if let Some(k) = self.peek_kw().filter(|k| Self::is_flag_keyword(*k)) {
                 self.apply_flag(k, &mut flags);
                 continue;
             }
-            let t = self.peek();
-            match self.parse_one(t, flags)? {
+            match self.parse_one(flags)? {
                 One(s) => out.push(*s),
                 Many(mut v) => out.append(&mut v),
             }
@@ -413,8 +382,7 @@ impl<'a> Parser<'a> {
         Some(out)
     }
 
-    /// Whether the keyword is one of the declaration-flag keywords
-    /// (`PrsStmt`:1067–1088).
+    /// Whether the keyword is one of the declaration-flag keywords.
     const fn is_flag_keyword(k: Keyword) -> bool {
         matches!(
             k,
@@ -428,7 +396,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Consumes one flag keyword and records it (`interrupt` implies
-    /// `noargpop`, `PrsStmt`:1073–1075).
+    /// `noargpop`).
     fn apply_flag(&mut self, k: Keyword, flags: &mut FlagAcc) {
         match k {
             Keyword::Public => flags.public = true,
@@ -443,13 +411,19 @@ impl<'a> Parser<'a> {
     }
 
     /// Dispatches one statement given its first (already peeked) token.
-    fn parse_one(&mut self, t: Token, flags: FlagAcc) -> Option<StmtOrVec> {
-        // `{` block (`PrsStmt`:919–928).
-        if matches!(t.kind, TokenKind::Punct(Punct::LBrace)) {
+    fn parse_one(&mut self, flags: FlagAcc) -> Option<StmtOrVec> {
+        // `{` block.
+        if matches!(self.peek_ref().kind, TokenKind::Punct(Punct::LBrace)) {
             return self.parse_block().map(|b| One(Box::new(Stmt::Block(b))));
         }
-        if t.kind == TokenKind::Ident {
-            if let Some((kw, _)) = keyword_from_name(t.ident_name()) {
+        if matches!(self.peek_ref().kind, TokenKind::Ident(_)) {
+            // Keyword dispatch happens before the declaration heuristic,
+            // so `sizeof ...;` is an expression statement.
+            let kw = match &self.peek_ref().kind {
+                TokenKind::Ident(name) => keyword_from_name(name),
+                _ => None,
+            };
+            if let Some(kw) = kw {
                 return match kw {
                     Keyword::If => self.parse_if().map(|s| One(Box::new(s))),
                     Keyword::While => self.parse_while().map(|s| One(Box::new(s))),
@@ -480,14 +454,11 @@ impl<'a> Parser<'a> {
                         .parse_extern(BindKind::UnderscoreImport, flags)
                         .map(|s| One(Box::new(s))),
                     Keyword::UnderscoreIntern => self.parse_intern(flags).map(|s| One(Box::new(s))),
-                    // Expression keywords: the reference dispatches
-                    // keywords before the declaration heuristic, so
-                    // `sizeof ...;` is an expression statement.
+                    // `sizeof`/`offset`/`defined` lead expression statements.
                     Keyword::SizeOf | Keyword::Offset | Keyword::Defined => {
                         self.parse_expr_stmt().map(|s| One(Box::new(s)))
                     }
-                    // Keywords not valid here are "just a symbol"
-                    // (`sm_not_keyword_afterall`, `PrsStmt`:944): fall
+                    // Keywords not valid here are "just a symbol": fall
                     // through to the identifier path.
                     _ => self.parse_ident_stmt(flags),
                 };
@@ -495,41 +466,47 @@ impl<'a> Parser<'a> {
             return self.parse_ident_stmt(flags);
         }
         // String/char-const/literal/expression statement. The implicit
-        // Print/PutChars call for bare strings is M2 sema
-        // (`PrsFunCall(cc,NULL,...)`, `PrsStmt`:1202–1204); M1 parses the
+        // Print/PutChars call for bare strings is M2 sema; M1 parses the
         // literal as the expression.
         self.parse_expr_stmt().map(|s| One(Box::new(s)))
     }
 
-    /// True when `t` names a builtin type or a class/union declared
-    /// earlier in this unit — the M1 approximation of the reference's
-    /// `HTT_CLASS|HTT_INTERNAL_TYPE` symbol check (`PrsStmt`:944).
-    /// Types declared in *other* units (extern classes) are not visible
-    /// at M1; `Foo *p;` for such a type parses as a multiplication
-    /// expression (documented M1 limitation).
+    /// True when `t` names a type usable in a declaration at this point:
+    /// a builtin type name, or a class/union declared earlier in this
+    /// unit.
+    ///
+    /// Types declared in *other* units (e.g. `_extern` classes) are not
+    /// visible until cross-unit resolution lands, so `Foo *p;` for such a
+    /// type parses as a multiplication expression (documented limitation).
     fn is_type_name(&self, t: &Token) -> bool {
         // Builtin type names: the 17 intrinsic spellings of
-        // `BUILTIN_TYPE_SIZES` plus the six plain kernel-union spellings
-        // (`I16`/`U16`/`I32`/`U32`/`I64`/`U64` — `Kernel/KernelA.HH`:67–105,
-        // types for declaration purposes but not `builtin_type_size`
-        // intrinsics).
+        // `BUILTIN_TYPE_SIZES` plus the six fixed-width integer spellings,
+        // which are types for declaration purposes but not
+        // `builtin_type_size` intrinsics.
         const PLAIN_KERNEL_TYPES: &[&str] = &["I16", "U16", "I32", "U32", "I64", "U64"];
-        let name = t.ident_name();
+        let TokenKind::Ident(raw) = &t.kind else {
+            return false;
+        };
+        let name: &str = raw;
         BUILTIN_TYPE_SIZES.iter().any(|&(n, _)| n == name)
             || PLAIN_KERNEL_TYPES.contains(&name)
             || self.declared_types.iter().any(|n| &**n == name)
     }
 
-    /// Rejects the type names the reference leaves permanently
-    /// unimplemented: `RT_F32`/`RT_UF32` `//Not implemented` and
-    /// `RT_UF64` `//Fictitious` (`Kernel/KernelA.HH`:1575–1578). They
-    /// never enter the symbol table, so the reference raises "Expecting
-    /// type at " (ID 35) for them in type position (HC-TYP-03). A
-    /// unit-local `class F32 {...}` shadows the rejection — the name then
-    /// exists in the hash table exactly as in the reference.
+    /// Rejects the type names `F32`, `UF32`, and `UF64` in type position
+    /// with [`DiagId::ExpectedType`] (HC-TYP-03).
+    ///
+    /// These are **language restrictions**, not implementation
+    /// limitations: the documented language contract states there is no
+    /// F32 float, and these spellings never denote a type. A unit-local
+    /// `class F32 { ... }` shadows the rejection — the name is then a
+    /// user-declared class.
     fn reject_unimplemented_type(&mut self, t: &Token) -> bool {
         const NAMES: &[&str] = &["F32", "UF32", "UF64"];
-        let name = t.ident_name();
+        let TokenKind::Ident(raw) = &t.kind else {
+            return true; // non-identifier: the type parser handles it
+        };
+        let name: &str = raw;
         if NAMES.contains(&name) && !self.is_type_name(t) {
             self.err(DiagId::ExpectedType);
             return false;
@@ -542,43 +519,44 @@ impl<'a> Parser<'a> {
     fn parse_ident_stmt(&mut self, flags: FlagAcc) -> Option<StmtOrVec> {
         // Declaration heuristic: an identifier followed by another
         // identifier, `*`, or `(` `*` can only begin a declaration — no
-        // valid expression has two adjacent identifiers (the reference
-        // requires `HTT_CLASS|HTT_INTERNAL_TYPE` on token #1, which M1
-        // approximates syntactically; see module docs).
-        let (t1, t2) = self.peek2();
-        // A keyword-led statement is never a declaration (the reference
-        // dispatches keywords before the `HTT_CLASS|HTT_INTERNAL_TYPE`
-        // declaration check, `PrsStmt`:944, 1150).
-        let is_decl = t1.kind == TokenKind::Ident
-            && keyword_from_name(t1.ident_name()).is_none()
-            && match t2.kind {
-                // Two adjacent identifiers never form an expression, so
-                // this is always a declaration (`Foo bar;`).
-                TokenKind::Ident => true,
-                // `Ident * ...` is ambiguous: pointer declaration
-                // (`Foo *p;`) vs. multiplication (`a*b;`). The reference
-                // resolves it with the symbol table (`PrsStmt`:944 —
-                // token #1 must carry `HTT_CLASS|HTT_INTERNAL_TYPE`);
-                // M1 approximates with builtin type names plus classes
-                // declared earlier in the same unit.
-                TokenKind::Punct(Punct::Star) => self.is_type_name(&t1),
-                TokenKind::Punct(Punct::LParen) => {
-                    let (_, _, t3) = self.peek3();
-                    matches!(t3.kind, TokenKind::Punct(Punct::Star)) && self.is_type_name(&t1)
+        // valid expression has two adjacent identifiers. `Ident * ...` is
+        // ambiguous (pointer declaration `Foo *p;` vs. multiplication
+        // `a*b;`) and is decided by whether the identifier names a known
+        // type ([`Parser::is_type_name`]). A keyword-led statement is
+        // never a declaration.
+        let t1 = self.tok();
+        let is_decl = match &t1.kind {
+            TokenKind::Ident(name) if keyword_from_name(name).is_none() => {
+                match &self.peek_ref().kind {
+                    // Two adjacent identifiers never form an expression,
+                    // so this is always a declaration (`Foo bar;`).
+                    TokenKind::Ident(_) => true,
+                    TokenKind::Punct(Punct::Star) => self.is_type_name(&t1),
+                    TokenKind::Punct(Punct::LParen) => {
+                        // `Ident (*name)(params)` — function-pointer
+                        // declarator: the token after `(` must be `*`.
+                        let open = self.tok();
+                        let is_fp = matches!(self.peek_ref().kind, TokenKind::Punct(Punct::Star));
+                        self.push_back(open);
+                        is_fp && self.is_type_name(&t1)
+                    }
+                    _ => false,
                 }
-                _ => false,
-            };
+            }
+            _ => false,
+        };
+        // Label: `ident:` — the colon follows `t1`, so check it while
+        // `t1` is still consumed. Label/target resolution is M2 sema;
+        // M1 defers unknown-identifier errors.
+        let is_label = matches!(t1.kind, TokenKind::Ident(_))
+            && matches!(self.peek_ref().kind, TokenKind::Punct(Punct::Colon));
+        self.push_back(t1);
         if is_decl {
             return Some(Many(Self::decl_to_stmts(
                 self.parse_decl(BindKind::Plain, flags)?,
             )));
         }
-        // Label: `ident:` (`PrsStmt`:1190–1210). The reference creates the
-        // goto label first and errors `"Undefined identifier at "` when
-        // `:` is missing; M1 has no symbol table, so the label reading is
-        // chosen by the colon alone and unknown-expression-identifier
-        // errors are deferred to M2 sema.
-        if matches!(t2.kind, TokenKind::Punct(Punct::Colon)) {
+        if is_label {
             let name_tok = self.tok();
             let _ = self.tok(); // ':'
             if !self.in_fun {
@@ -586,8 +564,7 @@ impl<'a> Parser<'a> {
                 return None;
             }
             return Some(One(Box::new(Stmt::Label {
-                label: Self::ident_from(&name_tok),
-                stmt: None,
+                label: Self::ident_from(&name_tok)?,
                 span: name_tok.span,
             })));
         }
@@ -598,21 +575,20 @@ impl<'a> Parser<'a> {
     /// Parses an expression statement (current position: expression
     /// start).
     fn parse_expr_stmt(&mut self) -> Option<Stmt> {
-        let start = self.peek().span;
+        let start = self.peek_ref().span;
         // Statement-led string/char-const: an implicit `Print`/`PutChars`
-        // call (`PrsStmt`:1201–1203 → `PrsFunCall(cc,NULL,…)`,
-        // `PrsExp.HC`:393–411). The literal is the first argument (the
-        // format string / char); any further comma-separated expressions
-        // are the remaining arguments (no parentheses —
-        // `needs_right_paren=FALSE`). The `Print` vs `PutChars` choice and
+        // call. The literal is the first argument (the format string /
+        // char); any further comma-separated expressions are the remaining
+        // arguments (no parentheses). The `Print` vs `PutChars` choice and
         // the empty-format/char variable form are M2 sema; M1 captures the
         // head and arguments syntactically.
-        let expr = if matches!(self.peek().kind, TokenKind::Str | TokenKind::CharConst) {
-            let head_start = self.peek().span;
+        let expr = if matches!(
+            self.peek_ref().kind,
+            TokenKind::Str(_) | TokenKind::CharConst(_)
+        ) {
+            let head_start = self.peek_ref().span;
             let mut fmt = self.parse_expr()?; // the string/char literal
-            // Empty-string / empty-char variable-format marker
-            // (`PrsExp.HC`:396–406 — `if (!*cc->cur_str) Lex(cc);` for
-            // strings, `if (!cc->cur_i64) Lex(cc);` for chars): the empty
+            // Empty-string / empty-char variable-format marker: the empty
             // literal is consumed and the next expression is the format
             // variable (`"" print_str,*q;`, `'' CH_SPACE;` — note the
             // absent comma between the marker and the format).
@@ -620,7 +596,7 @@ impl<'a> Parser<'a> {
                 || matches!(&fmt, Expr::Lit(ExprLit::Char(0)));
             if is_marker
                 && !matches!(
-                    self.peek().kind,
+                    self.peek_ref().kind,
                     TokenKind::Punct(Punct::Semicolon | Punct::Comma)
                 )
             {
@@ -628,14 +604,14 @@ impl<'a> Parser<'a> {
             }
             let mut args = Vec::new();
             while self.eat_p(Punct::Comma) {
-                let astart = self.last.span;
+                let astart = self.last_span;
                 let e = self.parse_expr()?;
                 args.push(Arg {
                     expr: Some(e),
                     span: self.last_span_of(&astart),
                 });
             }
-            let end = self.last.span;
+            let end = self.last_span;
             Expr::ImplicitCall {
                 fmt: Box::new(fmt),
                 args,
@@ -648,7 +624,7 @@ impl<'a> Parser<'a> {
         } else {
             self.parse_expr()?
         };
-        let end = self.last.span;
+        let end = self.last_span;
         self.require_semi()?;
         Some(Stmt::Expr {
             expr,
@@ -695,7 +671,7 @@ impl<'a> Parser<'a> {
             self.err(DiagId::MissingExpression);
             return None;
         }
-        let start = self.peek().span;
+        let start = self.peek_ref().span;
         match self.parse_stmts()? {
             v if v.len() == 1 => v.into_iter().next(),
             v => Some(Stmt::Block(Block {
@@ -703,7 +679,7 @@ impl<'a> Parser<'a> {
                 span: Span {
                     file: start.file,
                     start: start.start,
-                    end: self.last.span.end,
+                    end: self.last_span.end,
                 },
             })),
         }
@@ -713,8 +689,7 @@ impl<'a> Parser<'a> {
     // Control flow and single statements
     // ------------------------------------------------------------------
 
-    /// `if (expr) stmt [else stmt]` — no `else if` sugar exists
-    /// (`PrsIf`, `Compiler/PrsStmt.HC`:459–486).
+    /// `if (expr) stmt [else stmt]` — no `else if` sugar exists.
     fn parse_if(&mut self) -> Option<Stmt> {
         let start = self.tok(); // 'if'
         self.expect_p(Punct::LParen, DiagId::ExpectedLParen)?;
@@ -734,7 +709,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `while (expr) stmt` (`PrsWhile`, `Compiler/PrsStmt.HC`:488–506).
+    /// `while (expr) stmt`.
     fn parse_while(&mut self) -> Option<Stmt> {
         let start = self.tok(); // 'while'
         self.expect_p(Punct::LParen, DiagId::ExpectedLParen)?;
@@ -750,8 +725,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `do stmt while (expr);` — trailing `;` required
-    /// (`PrsDoWhile`, `Compiler/PrsStmt.HC`:508–528).
+    /// `do stmt while (expr);` — trailing `;` required.
     fn parse_do_while(&mut self) -> Option<Stmt> {
         let start = self.tok(); // 'do'
         self.loop_depth += 1;
@@ -773,9 +747,9 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `for (init; cond; update) stmt` — init/update are *statements*
-    /// (`PrsFor`, `Compiler/PrsStmt.HC`:530–577); `cond` may be empty
-    /// (`for (;;)`); update is parsed without a trailing `;`.
+    /// `for (init; cond; update) stmt` — init/update are *statements*;
+    /// `cond` may be empty (`for (;;)`); update is parsed without a
+    /// trailing `;`.
     fn parse_for(&mut self) -> Option<Stmt> {
         let start = self.tok(); // 'for'
         self.expect_p(Punct::LParen, DiagId::ExpectedLParen)?;
@@ -792,8 +766,7 @@ impl<'a> Parser<'a> {
             Some(self.parse_expr()?)
         };
         self.expect_p(Punct::Semicolon, DiagId::MissingSemi)?;
-        // Update: parsed only when not `)`; no trailing `;`
-        // (`Compiler/PrsStmt.HC`:565–568).
+        // Update: parsed only when not `)`; no trailing `;`.
         let update = if self.at_p(Punct::RParen) {
             None
         } else {
@@ -812,7 +785,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `break;` — context-checked (`PrsStmt`:1134–1138).
+    /// `break;` — context-checked.
     fn parse_break(&mut self) -> Option<Stmt> {
         let start = self.tok(); // 'break'
         if self.loop_depth == 0 {
@@ -823,19 +796,18 @@ impl<'a> Parser<'a> {
         Some(Stmt::Break { span: start.span })
     }
 
-    /// `goto label;` (`PrsStmt`:1112–1122; label resolution is M2).
+    /// `goto label;` — label resolution is M2.
     fn parse_goto(&mut self) -> Option<Stmt> {
         let start = self.tok(); // 'goto'
         let name = self.ident_tok()?;
         self.require_semi()?;
         Some(Stmt::Goto {
-            label: Self::ident_from(&name),
+            label: Self::ident_from(&name)?,
             span: start.span,
         })
     }
 
-    /// `return [expr];` — outside a function this is an error
-    /// (`PrsStmt`:1090–1093).
+    /// `return [expr];` — outside a function this is an error.
     fn parse_return(&mut self) -> Option<Stmt> {
         let start = self.tok(); // 'return'
         if !self.in_fun {
@@ -854,8 +826,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `lock stmt` — a *single* statement, braces not required
-    /// (`PrsStmt`:965–969).
+    /// `lock stmt` — a *single* statement, braces not required.
     fn parse_lock(&mut self) -> Option<Stmt> {
         let start = self.tok(); // 'lock'
         let body = Box::new(self.parse_one_stmt()?);
@@ -865,8 +836,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `try stmt catch stmt` (`PrsTryBlk`, `Compiler/PrsStmt.HC`:843–
-    /// 900; SysTry/SysUntry header checks are M2 sema).
+    /// `try stmt catch stmt` — SysTry/SysUntry header checks are M2 sema.
     fn parse_try(&mut self) -> Option<Stmt> {
         let start = self.tok(); // 'try'
         let body = Box::new(self.parse_one_stmt()?);
@@ -884,9 +854,9 @@ impl<'a> Parser<'a> {
     }
 
     /// `asm { ... }` — parse-only raw token capture with brace-depth
-    /// counting. Top level also sets `FSF_ASM` for the *next* function
-    /// declaration (`PrsStmt`:946–961); inside a function the block is a
-    /// plain asm statement.
+    /// counting. Top level also marks the *next* function declaration
+    /// with the asm flag; inside a function the block is a plain asm
+    /// statement.
     fn parse_asm(&mut self) -> Option<Stmt> {
         let start = self.tok(); // 'asm'
         self.expect_p(Punct::LBrace, DiagId::ExpectedLBrace)?;
@@ -929,19 +899,18 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// `no_warn a, b, ...;` (`PrsNoWarn`, `Compiler/PrsStmt.HC`:791–830;
-    /// local-var existence is M2 sema).
+    /// `no_warn a, b, ...;` — suppresses warnings for the named locals;
+    /// existence checking is M2 sema.
     fn parse_no_warn(&mut self) -> Option<Stmt> {
         let start = self.tok(); // 'no_warn'
         let mut names = Vec::new();
         loop {
-            let t = self.peek();
-            if t.kind != TokenKind::Ident {
+            if !matches!(self.peek_ref().kind, TokenKind::Ident(_)) {
                 self.err(DiagId::ExpectedComma);
                 return None;
             }
             let name = self.tok();
-            names.push(Self::ident_from(&name));
+            names.push(Self::ident_from(&name)?);
             if self.eat_p(Punct::Comma) {
                 continue;
             }
@@ -954,13 +923,11 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `for` update clause: an expression statement with the `;` optional
-    /// (the reference's update `PrsStmt` runs without `CMPF_PRS_SEMICOLON`,
-    /// `Compiler/PrsStmt.HC`:565–568).
+    /// `for` update clause: an expression statement with the `;` optional.
     fn parse_update_stmt(&mut self) -> Option<Stmt> {
-        let start = self.peek().span;
+        let start = self.peek_ref().span;
         let expr = self.parse_expr()?;
-        let end = self.last.span;
+        let end = self.last_span;
         self.eat_p(Punct::Semicolon); // tolerated, not required
         Some(Stmt::Expr {
             expr,
@@ -976,9 +943,9 @@ impl<'a> Parser<'a> {
     // switch
     // ------------------------------------------------------------------
 
-    /// `switch (expr) { ... }` or unbound `switch [expr] { ... }`
-    /// (`PrsSwitch`, `Compiler/PrsStmt.HC`:578–790). Case-value range and
-    /// duplicate-case checks need constant folding + the case table — M2.
+    /// `switch (expr) { ... }` or unbound `switch [expr] { ... }`.
+    /// Case-value range and duplicate-case checks need constant folding
+    /// + the case table — M2.
     fn parse_switch(&mut self) -> Option<Stmt> {
         let start = self.tok(); // 'switch'
         // Header: `(` bound / `[` unbound / error.
@@ -993,12 +960,11 @@ impl<'a> Parser<'a> {
         let value = self.parse_expr()?;
         self.expect_p(close_punct, DiagId::MissingRBrack)?;
         self.expect_p(Punct::LBrace, DiagId::ExpectedLBrace)?;
-        // The switch body is a `break`-target scope: the reference rejects
-        // `break` only "outside a loop or switch" (`Compiler/PrsStmt.HC`:1136),
-        // so `break` in a case body (corpus T8/T9/T23) must parse. Which
-        // construct a `break` exits is M2's resolution. Error paths unwind via
-        // the `failed` latch (parsing stops at the first D-class error), so the
-        // matching decrement is only taken on the success path.
+        // The switch body is a `break`-target scope: `break` in a case
+        // body (corpus T8/T9/T23) must parse; which construct a `break`
+        // exits is M2's resolution. Error paths unwind via the `failed`
+        // latch (parsing stops at the first error), so the matching
+        // decrement is only taken on the success path.
         self.loop_depth += 1;
         let mut items: Vec<SwitchItem> = Vec::new();
         let mut start_depth = 0usize;
@@ -1022,9 +988,8 @@ impl<'a> Parser<'a> {
                 Some(Keyword::Case) => {
                     self.tok(); // 'case'
                     if self.at_p(Punct::Colon) {
-                        // Null case: `case:` — "next higher int case"
-                        // (`Demo/NullCase.HC`; counter semantics M2,
-                        // `Compiler/PrsStmt.HC`:681–686).
+                        // Null case: `case:` — "next higher int case";
+                        // counter semantics are M2.
                         self.tok(); // ':'
                         let (stmts, span) = self.collect_switch_body()?;
                         items.push(SwitchItem::NullCase { stmts, span });
@@ -1082,7 +1047,7 @@ impl<'a> Parser<'a> {
             span: Span {
                 file: start.span.file,
                 start: start.span.start,
-                end: self.last.span.end,
+                end: self.last_span.end,
             },
         }))
     }
@@ -1090,7 +1055,7 @@ impl<'a> Parser<'a> {
     /// Collects statements until the next switch label keyword or `}`.
     /// Returns the statements and their span.
     fn collect_switch_body(&mut self) -> Option<(Vec<Stmt>, Span)> {
-        let start = self.peek().span;
+        let start = self.peek_ref().span;
         let mut stmts = Vec::new();
         loop {
             if self.failed {
@@ -1118,7 +1083,7 @@ impl<'a> Parser<'a> {
             Span {
                 file: start.file,
                 start: start.start,
-                end: self.last.span.end,
+                end: self.last_span.end,
             },
         ))
     }
@@ -1130,11 +1095,10 @@ impl<'a> Parser<'a> {
     /// Parses a declaration group starting at the type-name identifier
     /// (current position). Handles functions (`(` after name), variable
     /// lists, function-pointer declarators and inline `class`/`union`
-    /// retypes (`PrsType`, `Compiler/PrsVar.HC`:285–380; `PrsGlblVarLst`,
-    /// `Compiler/PrsStmt.HC`:209–290).
+    /// retypes.
     fn parse_decl(&mut self, bind: BindKind, flags: FlagAcc) -> Option<DeclOut> {
         // In-function declarations use the locals list semantics (`}`
-        // terminates without `;`, `Compiler/PrsVar.HC`:700–711).
+        // terminates without `;`).
         let list_mode = if self.in_fun {
             ListMode::Locals
         } else {
@@ -1145,14 +1109,14 @@ impl<'a> Parser<'a> {
         if !self.reject_unimplemented_type(&type_tok) {
             return None;
         }
-        let mut base = Self::ident_from(&type_tok);
+        let mut base = Self::ident_from(&type_tok)?;
         let mut out: Vec<Param> = Vec::new();
         let base_span = type_tok.span;
         loop {
-            // `reg`/`noreg` prefix (`PrsVar.HC`:476–490).
+            // `reg`/`noreg` prefix.
             let reg = self.parse_reg_prefix()?;
-            // Per-declarator stars (`PrsType`:299–306 — stars repeat each
-            // list iteration: `I64 *a, *b;`).
+            // Per-declarator stars — stars repeat each list iteration:
+            // `I64 *a, *b;`.
             let mut stars = 0u8;
             while self.eat_p(Punct::Star) {
                 stars += 1;
@@ -1161,9 +1125,9 @@ impl<'a> Parser<'a> {
                     return None;
                 }
             }
-            // Inline class/union retype (`PrsType`:313–320 — the class
-            // replaces the base; M1 drops the inline class declaration
-            // itself, recorded divergence).
+            // Inline class/union retype — the class replaces the base;
+            // M1 drops the inline class declaration itself (recorded
+            // divergence).
             if matches!(self.peek_kw(), Some(Keyword::Union) | Some(Keyword::Class)) {
                 if let DeclOut::Class(cd) = self.parse_class()? {
                     base = cd.name.clone();
@@ -1185,8 +1149,8 @@ impl<'a> Parser<'a> {
                         return None;
                     }
                 }
-                let name = match self.peek().kind {
-                    TokenKind::Ident => Some(Self::ident_from(&self.tok())),
+                let name = match &self.peek_ref().kind {
+                    TokenKind::Ident(_) => Some(Self::ident_from(&self.tok())?),
                     TokenKind::Punct(
                         Punct::Comma | Punct::Semicolon | Punct::RParen | Punct::RBrace,
                     ) => None, // `_anon_` slot
@@ -1234,8 +1198,8 @@ impl<'a> Parser<'a> {
                 continue;
             }
             // Name (required for global variables).
-            let name = match self.peek().kind {
-                TokenKind::Ident => Some(Self::ident_from(&self.tok())),
+            let name = match &self.peek_ref().kind {
+                TokenKind::Ident(_) => Some(Self::ident_from(&self.tok())?),
                 _ => {
                     self.err(DiagId::ExpectedIdentifier);
                     return None;
@@ -1243,16 +1207,15 @@ impl<'a> Parser<'a> {
             };
             // Function declaration: `(` after name+type.
             if self.at_p(Punct::LParen) {
-                self.tok(); // '(' (PrsDotParams consumes it)
+                self.tok(); // '('
                 let (params, variadic, _psig) = self.parse_param_list()?;
                 let ret = Ty {
                     stars,
                     base: TyBase::Named(base.clone()),
                     span: base_span,
                 };
-                // Body: `{` block, `;` declaration-only, or a single
-                // statement (the reference's post-params `PrsStmt` accepts
-                // any statement; non-block bodies are wrapped).
+                // Body: `{` block, `;` declaration-only, or any single
+                // statement (non-block bodies are wrapped).
                 let body = if self.eat_p(Punct::Semicolon) {
                     None
                 } else {
@@ -1324,7 +1287,7 @@ impl<'a> Parser<'a> {
         Span {
             file: start.file,
             start: start.start,
-            end: self.last.span.end,
+            end: self.last_span.end,
         }
     }
 
@@ -1348,7 +1311,7 @@ impl<'a> Parser<'a> {
                     return Some(false);
                 }
                 if self.at_p(Punct::RBrace) {
-                    self.tok(); // consumed (`PrsVar.HC`:700–703)
+                    self.tok(); // consumed
                     return Some(false);
                 }
                 self.err(DiagId::MissingSemi);
@@ -1356,7 +1319,7 @@ impl<'a> Parser<'a> {
             }
             ListMode::Params | ListMode::ClassMembers => {
                 if self.eat_p(Punct::Semicolon) {
-                    // `;` continues the list (`PrsVar.HC`:704–711).
+                    // `;` continues the list.
                     return Some(true);
                 }
                 if self.at_p(Punct::RBrace) || self.at_p(Punct::RParen) {
@@ -1369,8 +1332,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Array dimensions: `[expr]` / `[]` repeated (`PrsArrayDims`).
-    /// Parameters reject dims with ID 31 (`PrsVar.HC`:257).
+    /// Array dimensions: `[expr]` / `[]` repeated. Parameters reject
+    /// dims with [`DiagId::ArrayParameter`].
     fn parse_dims(&mut self, mode: ListMode) -> Option<Vec<ArrayDim>> {
         let mut dims = Vec::new();
         while self.at_p(Punct::LBrack) {
@@ -1393,28 +1356,34 @@ impl<'a> Parser<'a> {
         Some(dims)
     }
 
-    /// `reg`/`noreg` prefix (repeats; `reg <name>` records a register
-    /// name from `ST_U64_REGS`, `Compiler/CInit.HC`:222–223 — M1 records
-    /// without validating).
+    /// `reg`/`noreg` prefix (repeats; the last prefix wins). `reg NAME`
+    /// records a register name only for the known x86-64 register names
+    /// — M1 records without validating.
     fn parse_reg_prefix(&mut self) -> Option<RegSpec> {
-        let mut spec = RegSpec::default();
+        let mut spec = RegSpec::None;
         loop {
             match self.peek_kw() {
                 Some(Keyword::Reg) => {
                     self.tok();
-                    spec.kind = Some(RegKeyword::Reg);
                     // Consume a register name only when it is one of the
-                    // 15 `ST_U64_REGS` names (the reference's DefineMatch
-                    // gate, `Compiler/PrsVar.HC`:483–490).
-                    let t = self.peek();
-                    if t.kind == TokenKind::Ident && REG_NAMES.contains(&t.ident_name()) {
+                    // x86-64 register names.
+                    let named = match &self.peek_ref().kind {
+                        TokenKind::Ident(name) => {
+                            let n: &str = name;
+                            REG_NAMES.contains(&n)
+                        }
+                        _ => false,
+                    };
+                    spec = if named {
                         let r = self.tok();
-                        spec.reg = Some(Self::ident_from(&r));
-                    }
+                        RegSpec::RegNamed(Self::ident_from(&r)?)
+                    } else {
+                        RegSpec::Reg
+                    };
                 }
                 Some(Keyword::NoReg) => {
                     self.tok();
-                    spec.kind = Some(RegKeyword::NoReg);
+                    spec = RegSpec::NoReg;
                 }
                 _ => break,
             }
@@ -1425,7 +1394,7 @@ impl<'a> Parser<'a> {
     /// Parses `( params )` including both parens; returns the parameter
     /// list, the variadic flag, and the signature span.
     fn parse_param_list(&mut self) -> Option<(Vec<Param>, bool, Span)> {
-        let open = self.last.clone(); // '(' just consumed by caller
+        let open_span = self.last_span; // '(' just consumed by caller
         let mut params = Vec::new();
         let mut variadic = false;
         loop {
@@ -1445,7 +1414,7 @@ impl<'a> Parser<'a> {
             if self.at_p(Punct::Ellipsis) {
                 self.tok();
                 variadic = true;
-                self.eat_p(Punct::RParen); // optional close (PrsDotDotDot)
+                self.eat_p(Punct::RParen); // optional close
                 break;
             }
             let reg = self.parse_reg_prefix()?;
@@ -1460,14 +1429,13 @@ impl<'a> Parser<'a> {
             self.err(DiagId::MissingSemi);
             return None;
         }
-        Some((params, variadic, self.last_span_of(&open.span)))
+        Some((params, variadic, self.last_span_of(&open_span)))
     }
 
     /// One parameter: type, stars, optional fun-pointer form, optional
     /// name (`_anon_`), default argument.
     fn parse_param_one(&mut self, reg: RegSpec) -> Option<Param> {
-        let t = self.peek();
-        if t.kind != TokenKind::Ident {
+        if !matches!(self.peek_ref().kind, TokenKind::Ident(_)) {
             self.err(DiagId::ExpectedType);
             return None;
         }
@@ -1475,7 +1443,7 @@ impl<'a> Parser<'a> {
         if !self.reject_unimplemented_type(&type_tok) {
             return None;
         }
-        let base = Self::ident_from(&type_tok);
+        let base = Self::ident_from(&type_tok)?;
         let base_span = type_tok.span;
         let mut stars = 0u8;
         while self.eat_p(Punct::Star) {
@@ -1500,8 +1468,8 @@ impl<'a> Parser<'a> {
                     return None;
                 }
             }
-            let name = match self.peek().kind {
-                TokenKind::Ident => Some(Self::ident_from(&self.tok())),
+            let name = match &self.peek_ref().kind {
+                TokenKind::Ident(_) => Some(Self::ident_from(&self.tok())?),
                 TokenKind::Punct(
                     Punct::Comma | Punct::Semicolon | Punct::RParen | Punct::RBrace,
                 ) => None,
@@ -1538,18 +1506,18 @@ impl<'a> Parser<'a> {
                 span: base_span,
             });
         }
-        let name = match self.peek().kind {
-            TokenKind::Ident => Some(Self::ident_from(&self.tok())),
+        let name = match &self.peek_ref().kind {
+            TokenKind::Ident(_) => Some(Self::ident_from(&self.tok())?),
             TokenKind::Punct(Punct::Comma | Punct::Semicolon | Punct::RParen | Punct::RBrace) => {
                 None
-            } // `_anon_` slot (`PrsVar.HC`:340–347)
+            } // anonymous slot
             _ => {
                 self.err(DiagId::ExpectedIdentifier);
                 return None;
             }
         };
-        // Arrays are rejected in fun args ("No arrays allowed in fun args
-        // ", ID 31 — `PrsVar.HC`:257 via `parse_dims` ListMode::Params).
+        // Arrays are rejected in function parameters
+        // ([`DiagId::ArrayParameter`]).
         let dims = self.parse_dims(ListMode::Params)?;
         let init = self.parse_default_arg()?;
         Some(Param {
@@ -1567,24 +1535,23 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `= default` for a parameter: `lastclass` keyword or expression
-    /// (`PrsVar.HC`:630–655; constant folding is M2).
+    /// `= default` for a parameter: the `lastclass` keyword or an
+    /// expression; constant folding is M2.
     fn parse_default_arg(&mut self) -> Option<Option<Expr>> {
         if !self.eat_p(Punct::Equ) {
             return Some(None);
         }
         if self.peek_kw() == Some(Keyword::LastClass) {
             let t = self.tok();
-            return Some(Some(Expr::Ident(Self::ident_from(&t))));
+            return Some(Some(Expr::Ident(Self::ident_from(&t)?)));
         }
         Some(Some(self.parse_expr()?))
     }
 
     /// A declaration initializer: `= expr` or `= { item, … }` (aggregate).
     /// The brace form parses recursively — each item is an expression or a
-    /// nested list (trailing commas and the empty `{}` are accepted, as in
-    /// the reference's `while (cc->token!='}')` loop,
-    /// `Compiler/PrsVar.HC`:154–197). Type-driven layout and IR emission
+    /// nested list (trailing commas and the empty `{}` are accepted).
+    /// Type-driven layout and IR emission
     /// are M2; M1 captures the structure as [`Expr::InitList`]. The `=` is
     /// *not* consumed (callers gate on it).
     fn parse_init(&mut self) -> Option<Expr> {
@@ -1612,7 +1579,7 @@ impl<'a> Parser<'a> {
             self.expect_p(Punct::RBrace, DiagId::MissingRBrace)?;
             break;
         }
-        let end = self.last.span;
+        let end = self.last_span;
         Some(Expr::InitList {
             items,
             span: Span {
@@ -1627,30 +1594,26 @@ impl<'a> Parser<'a> {
     // class / union, extern family, _intern
     // ------------------------------------------------------------------
 
-    /// `class|union Name [: Base] { members } [vars];`
-    /// (`PrsClass`, `Compiler/PrsStmt.HC`:1–61; member list via
-    /// `PrsVarLst` `PRS1B_CLASS`). No braces around the member list are
-    /// required by the reference beyond the conventional `{`/`}` (the
-    /// list entry skips one `(`/`{` and terminates at `}`);
-    /// `Compiler/PrsVar.HC`:455–459.
+    /// `class|union Name [: Base] { members } [vars];` — the member list
+    /// may be introduced by `{` or `(` and terminates at `}`.
     fn parse_class(&mut self) -> Option<DeclOut> {
         let start = self.tok(); // 'class' | 'union'
-        let kind = match keyword_from_name(start.ident_name()).map(|(k, _)| k) {
-            Some(Keyword::Union) => ClassKind::Union,
+        let kind = match &start.kind {
+            TokenKind::Ident(name) if matches!(keyword_from_name(name), Some(Keyword::Union)) => {
+                ClassKind::Union
+            }
             _ => ClassKind::Class,
         };
-        let name_tok = self.ident_tok()?; // ID 47 (`PrsClass`:3–4)
-        let name = Self::ident_from(&name_tok);
+        let name_tok = self.ident_tok()?;
+        let name = Self::ident_from(&name_tok)?;
         // The class name becomes visible to the declaration heuristic for
-        // the rest of the unit (single-pass order sensitivity matches the
-        // reference's JIT symbol table).
+        // the rest of the unit (single-pass order sensitivity).
         if !self.declared_types.iter().any(|n| **n == *name.name) {
             self.declared_types.push(name.name.clone());
         }
-        // Optional single base class (`PrsClass`:48–55).
+        // Optional single base class.
         if self.eat_p(Punct::Colon) {
-            let b = self.peek();
-            if b.kind != TokenKind::Ident {
+            if !matches!(self.peek_ref().kind, TokenKind::Ident(_)) {
                 self.err(DiagId::SizeOfOperandNotType);
                 return None;
             }
@@ -1660,16 +1623,14 @@ impl<'a> Parser<'a> {
                 return None;
             }
         }
-        // Member list: the list entry skips one `(`/`{` and runs to `}`
-        // (`PrsVar.HC`:455–459, 700–703).
+        // Member list: the list entry skips one `(`/`{` and runs to `}`.
         if self.at_p(Punct::LBrace) || self.at_p(Punct::LParen) {
             self.tok();
         }
         let members = self.parse_class_members()?;
-        // Trailing var list of the class type (`PrsStmt`:1148–1152);
-        // otherwise `;` (`sm_semicolon`).
+        // Trailing var list of the class type; otherwise `;`.
         let mut tail_vars = Vec::new();
-        if !self.at_p(Punct::Semicolon) && self.peek().kind == TokenKind::Ident {
+        if !self.at_p(Punct::Semicolon) && matches!(self.peek_ref().kind, TokenKind::Ident(_)) {
             tail_vars = self.parse_class_tail_vars(&name)?;
         } else if !self.eat_p(Punct::Semicolon) {
             self.err(DiagId::MissingSemi);
@@ -1684,9 +1645,8 @@ impl<'a> Parser<'a> {
         })))
     }
 
-    /// Trailing variables after a class body (`class Foo {...} a, b;`):
-    /// the reference continues into `PrsGlblVarLst` with the class type
-    /// (`Compiler/PrsStmt.HC`:1149–1152).
+    /// Trailing variables after a class body (`class Foo {...} a, b;`),
+    /// declared with the class type.
     fn parse_class_tail_vars(&mut self, class_name: &Ident) -> Option<Vec<Param>> {
         let mut out = Vec::new();
         loop {
@@ -1698,8 +1658,8 @@ impl<'a> Parser<'a> {
                     return None;
                 }
             }
-            let name = match self.peek().kind {
-                TokenKind::Ident => Some(Self::ident_from(&self.tok())),
+            let name = match &self.peek_ref().kind {
+                TokenKind::Ident(_) => Some(Self::ident_from(&self.tok())?),
                 _ => {
                     self.err(DiagId::ExpectedIdentifier);
                     return None;
@@ -1731,8 +1691,7 @@ impl<'a> Parser<'a> {
         Some(out)
     }
 
-    /// Class/union member list (`PrsVarLst` `PRS1B_CLASS`,
-    /// `Compiler/PrsVar.HC`:452–716): `;`-skipping, `$$=expr;` offsets,
+    /// Class/union member list: `;`-skipping, `$$=expr;` offsets,
     /// anonymous nested unions, declarators with member metadata, `,`/`;`
     /// separated, terminated by `}` (consumed).
     fn parse_class_members(&mut self) -> Option<Vec<ClassMember>> {
@@ -1741,24 +1700,24 @@ impl<'a> Parser<'a> {
             if self.failed {
                 return None;
             }
-            // `;` entries are skipped at the list top (`PrsVar.HC`:429–430).
+            // `;` entries are skipped at the list top.
             while self.eat_p(Punct::Semicolon) {}
-            // `$$=expr;` explicit member offset (`PrsVar.HC`:431–445).
+            // `$$=expr;` explicit member offset.
             while self.eat_p(Punct::Dollar) {
                 self.expect_p(Punct::Equ, DiagId::ExpectedEquals)?;
                 let e = self.parse_expr()?;
                 self.require_semi()?;
                 members.push(ClassMember::Offset(e));
             }
-            // The list ends at the delimiter that opened it
-            // (`PrsVar.HC`:446–449 — both `)` and `}` terminate).
+            // The list ends at the delimiter that opened it (both `)`
+            // and `}` terminate).
             if self.at_p(Punct::RBrace) || self.at_p(Punct::RParen) {
                 self.tok();
                 break;
             }
-            // `reg`/`noreg` member register specs (`PrsVar.HC`:451–466).
+            // `reg`/`noreg` member register specs.
             let reg = self.parse_reg_prefix()?;
-            // Anonymous nested union (`PrsVar.HC`:479–484).
+            // Anonymous nested union.
             if self.peek_kw() == Some(Keyword::Union) {
                 self.tok(); // 'union'
                 if self.at_p(Punct::LBrace) || self.at_p(Punct::LParen) {
@@ -1769,12 +1728,10 @@ impl<'a> Parser<'a> {
                 continue;
             }
             // Declarator with the class's shared type per member: the
-            // type is read once per comma group (`I64 a, b, *c;` —
-            // `PrsVar.HC` member lists keep the type across `,`). EOF
-            // reaches the type check and raises "Expecting type at "
-            // (ID 35), matching the reference's TK_IDENT gate.
-            let t = self.peek();
-            if t.kind != TokenKind::Ident {
+            // type is read once per comma group (`I64 a, b, *c;` — the
+            // type carries across `,`). EOF reaches the type check and
+            // raises [`DiagId::ExpectedType`].
+            if !matches!(self.peek_ref().kind, TokenKind::Ident(_)) {
                 self.err(DiagId::ExpectedType);
                 return None;
             }
@@ -1782,7 +1739,7 @@ impl<'a> Parser<'a> {
             if !self.reject_unimplemented_type(&type_tok) {
                 return None;
             }
-            let base = Self::ident_from(&type_tok);
+            let base = Self::ident_from(&type_tok)?;
             let base_span = type_tok.span;
             loop {
                 let mut stars = 0u8;
@@ -1794,8 +1751,8 @@ impl<'a> Parser<'a> {
                     }
                 }
                 let param = if self.at_p(Punct::LParen) {
-                    // Fun-pointer member: `U0 (*derive)(...)` — the class's
-                    // method form (`Kernel/KernelA.HH`:281).
+                    // Fun-pointer member: `U0 (*derive)(...)` — the
+                    // class's method form.
                     self.tok(); // '('
                     if !self.eat_p(Punct::Star) {
                         self.err(DiagId::ExpectedStar);
@@ -1809,8 +1766,8 @@ impl<'a> Parser<'a> {
                             return None;
                         }
                     }
-                    let name = match self.peek().kind {
-                        TokenKind::Ident => Some(Self::ident_from(&self.tok())),
+                    let name = match &self.peek_ref().kind {
+                        TokenKind::Ident(_) => Some(Self::ident_from(&self.tok())?),
                         TokenKind::Punct(
                             Punct::Comma | Punct::Semicolon | Punct::RParen | Punct::RBrace,
                         ) => None,
@@ -1846,8 +1803,8 @@ impl<'a> Parser<'a> {
                         span: base_span,
                     }
                 } else {
-                    let name = match self.peek().kind {
-                        TokenKind::Ident => Some(Self::ident_from(&self.tok())),
+                    let name = match &self.peek_ref().kind {
+                        TokenKind::Ident(_) => Some(Self::ident_from(&self.tok())?),
                         TokenKind::Punct(
                             Punct::Comma | Punct::Semicolon | Punct::RParen | Punct::RBrace,
                         ) => None,
@@ -1872,11 +1829,11 @@ impl<'a> Parser<'a> {
                     }
                 };
                 members.push(ClassMember::Var(param));
-                // Member metadata: `while (TK_IDENT) { name [string|expr] }`
-                // (`PrsVar.HC`:660–676) — parsed and dropped (M2 records).
-                while self.peek().kind == TokenKind::Ident {
+                // Member metadata: trailing `name [string|expr]` items —
+                // parsed and dropped (M2 records them).
+                while matches!(self.peek_ref().kind, TokenKind::Ident(_)) {
                     let _ = self.tok();
-                    if self.peek().kind == TokenKind::Str {
+                    if matches!(self.peek_ref().kind, TokenKind::Str(_)) {
                         let _ = self.tok();
                     } else {
                         let _ = self.parse_expr()?;
@@ -1902,9 +1859,9 @@ impl<'a> Parser<'a> {
     }
 
     /// `extern`/`import`/`_extern`/`_import`/`_intern` binding
-    /// declarations (`PrsStmt`:993–1064). Sys-sym validation for the
-    /// `_`-family targets is M2 (M1 checks identifier presence only);
-    /// `import not needed at ` (ID 17) is an AOT-mode check — deferred.
+    /// declarations. Sys-sym validation for the `_`-family targets is M2
+    /// (M1 checks identifier presence only); the "import not needed"
+    /// check is an AOT-mode concern — deferred.
     fn parse_extern(&mut self, kind: BindKind, flags: FlagAcc) -> Option<Stmt> {
         let start = self.tok(); // keyword
         if self.in_fun {
@@ -1914,16 +1871,15 @@ impl<'a> Parser<'a> {
         // `_extern`/`_import`: leading system-sym identifier.
         let target = match kind {
             BindKind::UnderscoreExtern | BindKind::UnderscoreImport => {
-                let t = self.peek();
-                if t.kind != TokenKind::Ident {
+                if !matches!(self.peek_ref().kind, TokenKind::Ident(_)) {
                     self.err(DiagId::ExpectedSystemSymbol);
                     return None;
                 }
-                Some(Self::ident_from(&self.tok()))
+                Some(Self::ident_from(&self.tok())?)
             }
             _ => None,
         };
-        // `_intern`: opcode expression first (`PrsStmt`:1057).
+        // `_intern`: opcode expression first.
         let opcode = if kind == BindKind::Intern {
             Some(self.parse_expr()?)
         } else {
@@ -1947,15 +1903,14 @@ impl<'a> Parser<'a> {
         opcode: Option<Expr>,
         flags: FlagAcc,
     ) -> Option<Vec<ExternItem>> {
-        // `extern class Foo {...};` forward form (`PrsStmt`:1030–1035).
+        // `extern class Foo {...};` forward form.
         if matches!(self.peek_kw(), Some(Keyword::Class) | Some(Keyword::Union))
             && let DeclOut::Class(cd) = self.parse_class()?
         {
             return Some(vec![ExternItem::Class(cd)]);
         }
         // Type-name token, then the shared declaration machinery.
-        let t = self.peek();
-        if t.kind != TokenKind::Ident {
+        if !matches!(self.peek_ref().kind, TokenKind::Ident(_)) {
             self.err(DiagId::ExpectedType);
             return None;
         }
@@ -1970,7 +1925,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// `_intern opcode Type decls;` (`PrsStmt`:1056–1063).
+    /// `_intern opcode Type decls;`.
     fn parse_intern(&mut self, flags: FlagAcc) -> Option<Stmt> {
         self.parse_extern(BindKind::Intern, flags)
     }
@@ -2006,17 +1961,17 @@ impl<'a> Parser<'a> {
         Span {
             file: s0.file,
             start: s0.start,
-            end: self.last.span.end,
+            end: self.last_span.end,
         }
     }
 
-    /// Assignment (`=` family): right-associative, loosest of all
-    /// (PREC_ASSIGN 0x3C).
+    /// Assignment (`=` family): right-associative, the loosest binary
+    /// level.
     fn parse_assign(&mut self) -> Option<Expr> {
-        let s0 = self.peek().span;
+        let s0 = self.peek_ref().span;
         let lhs = self.parse_or_or()?;
-        let op = match self.peek().kind {
-            TokenKind::Punct(p) => match Self::assign_op(p) {
+        let op = match &self.peek_ref().kind {
+            TokenKind::Punct(p) => match Self::assign_op(*p) {
                 Some(op) => op,
                 None => return Some(lhs),
             },
@@ -2117,16 +2072,16 @@ impl<'a> Parser<'a> {
         )
     }
 
-    /// `<<`/`>>`/`` ` `` (PREC_EXP — *tightest* binary level; `` ` `` is
-    /// right-associative, shifts left).
+    /// `<<`/`>>`/`` ` `` — the *tightest* binary level; `` ` `` is
+    /// right-associative, shifts are left-associative.
     fn parse_shift(&mut self) -> Option<Expr> {
-        let s0 = self.peek().span;
+        let s0 = self.peek_ref().span;
         let mut lhs = self.parse_unary()?;
         loop {
             if self.failed {
                 return None;
             }
-            let node = match self.peek().kind {
+            let node = match &self.peek_ref().kind {
                 TokenKind::Punct(Punct::Shl) => {
                     let _ = self.tok();
                     let rhs = self.parse_unary()?;
@@ -2174,14 +2129,14 @@ impl<'a> Parser<'a> {
         binop: BinOp,
         next: fn(&mut Self) -> Option<Expr>,
     ) -> Option<Expr> {
-        let s0 = self.peek().span;
+        let s0 = self.peek_ref().span;
         let mut lhs = next(self)?;
         loop {
             if self.failed {
                 return None;
             }
-            let p = match self.peek().kind {
-                TokenKind::Punct(p) if ops.contains(&p) => p,
+            let p = match &self.peek_ref().kind {
+                TokenKind::Punct(p) if ops.contains(p) => *p,
                 _ => break,
             };
             let _ = self.tok();
@@ -2223,11 +2178,10 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Prefix unary operators (PREC_UNARY_PRE); `+` is a no-op
-    /// (`Compiler/PrsExp.HC`:745).
+    /// Prefix unary operators; `+` is a no-op.
     fn parse_unary(&mut self) -> Option<Expr> {
-        let s0 = self.peek().span;
-        let op = match self.peek().kind {
+        let s0 = self.peek_ref().span;
+        let op = match &self.peek_ref().kind {
             TokenKind::Punct(Punct::Not) => UnOp::Not,
             TokenKind::Punct(Punct::Tilde) => UnOp::BCompl,
             TokenKind::Punct(Punct::Minus) => UnOp::Neg,
@@ -2255,8 +2209,8 @@ impl<'a> Parser<'a> {
             if self.failed {
                 return None;
             }
-            let s0 = self.peek().span;
-            match self.peek().kind {
+            let s0 = self.peek_ref().span;
+            match &self.peek_ref().kind {
                 TokenKind::Punct(Punct::LParen) => {
                     // Cast vs call: syntactic in M1 (module docs).
                     if let Some(ty) = self.try_cast() {
@@ -2289,7 +2243,7 @@ impl<'a> Parser<'a> {
                     let name = self.ident_tok()?;
                     e = Expr::Member {
                         base: Box::new(e),
-                        name: Self::ident_from(&name),
+                        name: Self::ident_from(&name)?,
                         arrow: false,
                         span: self.expr_span(s0),
                     };
@@ -2299,7 +2253,7 @@ impl<'a> Parser<'a> {
                     let name = self.ident_tok()?;
                     e = Expr::Member {
                         base: Box::new(e),
-                        name: Self::ident_from(&name),
+                        name: Self::ident_from(&name)?,
                         arrow: true,
                         span: self.expr_span(s0),
                     };
@@ -2329,20 +2283,24 @@ impl<'a> Parser<'a> {
     /// Postfix cast probe: the current token is `(`. When its content is
     /// a built-in intrinsic type name (optionally with stars) followed by
     /// `)`, consumes the cast and returns the type; otherwise rewinds
-    /// completely and returns `None` (the caller parses a call). M1 is
-    /// syntactic — the reference decides from the callee's symbol type
-    /// (module docs).
+    /// completely and returns `None` (the caller parses a call). The
+    /// decision is purely syntactic — the callee's actual type is not
+    /// consulted at M1.
     fn try_cast(&mut self) -> Option<Ty> {
         let mut consumed: Vec<Token> = Vec::new();
         consumed.push(self.tok()); // '('
-        let t = self.tok();
-        consumed.push(t.clone());
-        let is_builtin = t.kind == TokenKind::Ident && builtin_type_size(t.ident_name()).is_some();
-        if !is_builtin {
+        // Gate without consuming: the token after `(` must be a built-in
+        // intrinsic type name. Function-call arguments fail this gate
+        // and are never consumed or cloned.
+        if !matches!(
+            &self.peek_ref().kind,
+            TokenKind::Ident(name) if builtin_type_size(name).is_some()
+        ) {
             Self::rewind(consumed, self);
             return None;
         }
-        let name = Self::ident_from(&t);
+        let t = self.tok();
+        let name = Self::ident_from(&t)?;
         let mut stars = 0u8;
         while self.at_p(Punct::Star) {
             consumed.push(self.tok());
@@ -2357,7 +2315,10 @@ impl<'a> Parser<'a> {
                 span,
             });
         }
+        // Failure: rewind the stars and `(`, then put `t` back ahead of
+        // them so the stream order is restored exactly.
         Self::rewind(consumed, self);
+        self.push_back(t);
         None
     }
 
@@ -2401,93 +2362,83 @@ impl<'a> Parser<'a> {
     /// Primary expressions: literals, identifiers, `$$`, parenthesized
     /// groups, and the `sizeof`/`offset`/`defined` keywords.
     fn parse_primary(&mut self) -> Option<Expr> {
-        let s0 = self.peek().span;
-        let t = self.peek();
+        let s0 = self.peek_ref().span;
+        // Admission check first: a malformed primary leaves the offending
+        // token unconsumed for error recovery.
+        if !matches!(
+            &self.peek_ref().kind,
+            TokenKind::I64(_)
+                | TokenKind::F64(_)
+                | TokenKind::Str(_)
+                | TokenKind::CharConst(_)
+                | TokenKind::Punct(Punct::Dollar | Punct::LParen)
+                | TokenKind::Ident(_)
+        ) {
+            self.err(DiagId::MissingExpression);
+            return None;
+        }
+        let t = self.tok();
         match t.kind {
-            TokenKind::I64 => {
-                let _ = self.tok();
-                Some(Expr::Lit(ExprLit::Int(t.int)))
-            }
-            TokenKind::F64 => {
-                let _ = self.tok();
-                Some(Expr::Lit(ExprLit::Float(t.float)))
-            }
-            TokenKind::Str => {
-                let _ = self.tok();
-                let mut s: String = t.str_value().to_owned();
-                // Adjacent string literals concatenate into one token
-                // (`LexExtStr`, `Compiler/LexLib.HC`:248–273 —
-                // `while (cc->token==TK_STR)` joins with `len1+len2-1`,
-                // dropping the first string's NUL terminator; the token
-                // values carry no terminator, so a plain append matches).
-                // The lexer still emits each `"…"` as its own token (the
-                // golden stream is unaffected); the join happens here where
-                // the reference's expression parser calls `LexExtStr`.
-                while self.peek().kind == TokenKind::Str {
-                    let next = self.tok();
-                    s.push_str(next.str_value());
+            TokenKind::I64(v) => Some(Expr::Lit(ExprLit::Int(v))),
+            TokenKind::F64(v) => Some(Expr::Lit(ExprLit::Float(v))),
+            TokenKind::Str(s) => {
+                // Adjacent string literals concatenate into one value.
+                // The lexer emits each `"…"` as its own token (the golden
+                // stream is unaffected); the join happens here.
+                let mut joined: String = s.into();
+                while matches!(self.peek_ref().kind, TokenKind::Str(_)) {
+                    let TokenKind::Str(next) = self.tok().kind else {
+                        continue; // admission check above admits strings only
+                    };
+                    joined.push_str(&next);
                 }
-                Some(Expr::Lit(ExprLit::Str(s.into())))
+                Some(Expr::Lit(ExprLit::Str(joined.into())))
             }
-            TokenKind::CharConst => {
-                let _ = self.tok();
-                Some(Expr::Lit(ExprLit::Char(t.int)))
-            }
-            TokenKind::Punct(Punct::Dollar) => {
-                let _ = self.tok();
-                Some(Expr::Dollar { span: s0 })
-            }
+            TokenKind::CharConst(v) => Some(Expr::Lit(ExprLit::Char(v as i64))),
+            TokenKind::Punct(Punct::Dollar) => Some(Expr::Dollar { span: s0 }),
             TokenKind::Punct(Punct::LParen) => {
-                // Prefix typecast rejection (`PrsExp.HC`:728–731): `(`
-                // followed by a type identifier is the forbidden prefix
-                // cast form. M1 recognizes built-in intrinsic names (the
-                // reference checks `HTT_CLASS|HTT_INTERNAL_TYPE`).
-                let (_, t2) = self.peek2();
-                if t2.kind == TokenKind::Ident && builtin_type_size(t2.ident_name()).is_some() {
+                // Prefix typecast rejection: `(` followed by a built-in
+                // intrinsic type name is the forbidden prefix-cast form.
+                let t2 = self.tok();
+                let is_type = matches!(&t2.kind, TokenKind::Ident(name)
+                    if builtin_type_size(name).is_some());
+                self.push_back(t2);
+                if is_type {
                     self.err(DiagId::PrefixCast);
                     return None;
                 }
-                let _ = self.tok(); // '('
                 let e = self.parse_expr()?;
                 self.expect_p(Punct::RParen, DiagId::MissingRParen)?;
                 Some(e)
             }
-            TokenKind::Ident => {
-                if let Some((kw, _)) = keyword_from_name(t.ident_name()) {
+            TokenKind::Ident(name) => {
+                if let Some(kw) = keyword_from_name(&name) {
                     return match kw {
                         Keyword::SizeOf => self.parse_sizeof(s0),
                         Keyword::Offset => self.parse_offsetof(s0),
                         Keyword::Defined => self.parse_defined(s0),
-                        _ => {
-                            let _ = self.tok();
-                            Some(Expr::Ident(Self::ident_from(&t)))
-                        }
+                        _ => Some(Expr::Ident(Ident { name, span: t.span })),
                     };
                 }
-                let _ = self.tok();
-                Some(Expr::Ident(Self::ident_from(&t)))
+                Some(Expr::Ident(Ident { name, span: t.span }))
             }
-            _ => {
-                self.err(DiagId::MissingExpression);
-                None
-            }
+            _ => None, // excluded by the admission check above
         }
     }
 
     /// `sizeof` operand: consecutive `(`, identifier, `.member` chain,
-    /// `*` stars, then one `)` per `(` (`PrsSizeOf`,
-    /// `Compiler/PrsExp.HC`:303–350, 909–921).
+    /// `*` stars, then one `)` per `(`. The keyword token itself is
+    /// consumed by the caller.
     fn parse_sizeof(&mut self, s0: Span) -> Option<Expr> {
-        let _ = self.tok(); // 'sizeof'
         let mut j = 0u32;
         while self.eat_p(Punct::LParen) {
             j += 1;
         }
         let mut target = self.path_operand()?;
-        // `.member` chain (`PrsSizeOf`:326–338).
+        // `.member` chain.
         while self.eat_p(Punct::Dot) {
-            let m = match self.peek().kind {
-                TokenKind::Ident => self.tok(),
+            let m = match &self.peek_ref().kind {
+                TokenKind::Ident(_) => self.tok(),
                 _ => {
                     self.err(DiagId::SizeOfMemberMissing);
                     return None;
@@ -2495,7 +2446,7 @@ impl<'a> Parser<'a> {
             };
             target = Expr::Member {
                 base: Box::new(target),
-                name: Self::ident_from(&m),
+                name: Self::ident_from(&m)?,
                 arrow: false,
                 span: self.expr_span(s0),
             };
@@ -2514,10 +2465,9 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `offset` operand: identifier, then at least one `.member` link
-    /// (`PrsOffsetOf`, `Compiler/PrsExp.HC`:353–380, 923–935).
+    /// `offset` operand: identifier, then at least one `.member` link.
+    /// The keyword token itself is consumed by the caller.
     fn parse_offsetof(&mut self, s0: Span) -> Option<Expr> {
-        let _ = self.tok(); // 'offset'
         let mut j = 0u32;
         while self.eat_p(Punct::LParen) {
             j += 1;
@@ -2531,7 +2481,7 @@ impl<'a> Parser<'a> {
             let m = self.ident_tok()?;
             target = Expr::Member {
                 base: Box::new(target),
-                name: Self::ident_from(&m),
+                name: Self::ident_from(&m)?,
                 arrow: false,
                 span: self.expr_span(s0),
             };
@@ -2548,31 +2498,29 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Shared `sizeof`/`offset` path root: identifier or ID 63.
+    /// Shared `sizeof`/`offset` path root: a single identifier, or
+    /// [`DiagId::SizeOfOperandNotType`].
     fn path_operand(&mut self) -> Option<Expr> {
-        let t = self.peek();
-        if t.kind != TokenKind::Ident {
+        if !matches!(self.peek_ref().kind, TokenKind::Ident(_)) {
             self.err(DiagId::SizeOfOperandNotType);
             return None;
         }
-        let _ = self.tok();
-        Some(Expr::Ident(Self::ident_from(&t)))
+        let t = self.tok();
+        Some(Expr::Ident(Self::ident_from(&t)?))
     }
 
     /// `defined` subject: consecutive `(`, then *exactly one* token (a
     /// non-identifier folds to FALSE without error), then one `)` per
-    /// `(` (`Compiler/PrsExp.HC`:936–955).
+    /// `(`. The keyword token itself is consumed by the caller.
     fn parse_defined(&mut self, s0: Span) -> Option<Expr> {
-        let _ = self.tok(); // 'defined'
         let mut j = 0u32;
         while self.eat_p(Punct::LParen) {
             j += 1;
         }
         let t = self.tok(); // exactly one token, consumed unconditionally
-        let name = if t.kind == TokenKind::Ident {
-            Some(Self::ident_from(&t))
-        } else {
-            None
+        let name = match &t.kind {
+            TokenKind::Ident(_) => Self::ident_from(&t),
+            _ => None,
         };
         for _ in 0..j {
             self.expect_p(Punct::RParen, DiagId::MissingRParen)?;
@@ -2906,9 +2854,12 @@ mod tests {
     fn reg_prefix_and_register_name() {
         let u = unit_of("U0 F(reg I64 a, noreg I64 b, reg R15 c) { }");
         let Stmt::FunDecl(f) = one(&u) else { panic!() };
-        assert_eq!(f.params[0].reg.kind, Some(RegKeyword::Reg));
-        assert_eq!(f.params[1].reg.kind, Some(RegKeyword::NoReg));
-        assert_eq!(&*f.params[2].reg.reg.as_ref().unwrap().name, "R15");
+        assert_eq!(f.params[0].reg, RegSpec::Reg);
+        assert_eq!(f.params[1].reg, RegSpec::NoReg);
+        let RegSpec::RegNamed(id) = &f.params[2].reg else {
+            panic!()
+        };
+        assert_eq!(&*id.name, "R15");
     }
 
     #[test]
@@ -3043,7 +2994,10 @@ mod tests {
         let names: Vec<String> = a
             .tokens
             .iter()
-            .map(|t| t.ident_name().to_string())
+            .filter_map(|t| match &t.kind {
+                TokenKind::Ident(name) => Some(name.to_string()),
+                _ => None,
+            })
             .collect();
         assert!(names.contains(&"MOV".to_string()));
         assert!(names.contains(&"x".to_string()));
@@ -3146,11 +3100,11 @@ mod tests {
 
     #[test]
     fn prefix_cast_rejected() {
-        // The reference rejects `(` + internal-type-name as a prefix cast
-        // (`PrsExp.HC`:728–731). M1 recognizes the built-in intrinsic
-        // spellings; bare `I64`/`U64`/... are source-level unions, not
-        // internal types, so `(I64)x` parses as a grouped expression at
-        // M1 (recorded divergence — M2 re-derives this from symbols).
+        // A `(` followed by a type name is the forbidden prefix-cast
+        // form. M1 recognizes the built-in intrinsic spellings; bare
+        // `I64`/`U64`/... are source-level unions, not intrinsic type
+        // names, so `(I64)x` parses as a grouped expression at M1
+        // (recorded divergence — M2 re-derives this from symbols).
         assert!(errs_of("(U0)x;").contains(&DiagId::PrefixCast));
         assert!(errs_of("(I64i)x;").contains(&DiagId::PrefixCast));
         // `(I64)x` is a group followed by an identifier: the reference
