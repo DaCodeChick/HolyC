@@ -8,3 +8,7 @@ status = "active"
 source = "fixtures/t11-do-nosemi.hc"
 expect_exit = 1
 expect_diag = ["HC-D044"]
+# Span assertion (F8): the fixture omits both the do-body `;` and the
+# trailing `;`; the first — the do-body terminator — is reported at the
+# `while` keyword, line 7, column 10.
+expect_diag_spans = ["7:10"]

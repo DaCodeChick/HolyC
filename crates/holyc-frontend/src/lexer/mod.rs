@@ -47,6 +47,7 @@ mod token;
 pub use source::{SourceStack, ext_dft};
 pub use token::{KEYWORDS, Keyword, Punct, Token, TokenKind, keyword_from_name, position_of};
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -201,6 +202,13 @@ pub struct Lexer {
     last_was_dot: bool,
     /// One-token lookahead cache for the public facade.
     look: Option<Token>,
+    /// Live recursion depth of the guarded recursive paths (conditional
+    /// directive dispatch, constant-expression evaluation). Incremented on
+    /// entry and decremented on every exit by the [`Lexer::nest_leave`]
+    /// wrapper, so the count unwinds correctly on all return paths; exceeding
+    /// [`CompilerOptions::max_nesting_depth`] raises a C-class diagnostic
+    /// instead of overflowing the stack.
+    nest: Cell<usize>,
     help: HelpMetadata,
     /// Span bookkeeping: start of the token being scanned.
     tok_start: Option<(FileId, Position)>,
@@ -244,6 +252,7 @@ impl Lexer {
             eval_stop: None,
             last_was_dot: false,
             look: None,
+            nest: Cell::new(0),
             help: HelpMetadata::default(),
             tok_start: None,
             tok_char_pos: Position { line: 1, col: 1 },
@@ -459,7 +468,7 @@ impl Lexer {
             return self.lex_ident(first);
         }
         let tok = match ch {
-            0 => self.finish(TokenKind::Eof),
+            0 => self.eof_token(),
             b'0'..=b'9' => self.lex_number(ch),
             b'"' => self.lex_string(),
             b'\'' => self.lex_char_const(),
@@ -473,11 +482,23 @@ impl Lexer {
 
     /// Reads one character with span bookkeeping.
     ///
+    /// The recorded position is the character's *true* source position, taken
+    /// from the source stack *after* the read: a pushback-served character
+    /// reports the pushback's recorded position (the current read position
+    /// would be past it), a newline reports its own line (the read already
+    /// advanced the line counter), and a character read after a frame pop
+    /// reports where it was actually read from. This is what keeps the token
+    /// that *starts* with a pushed-back character — the overwhelmingly common
+    /// case, since every token terminator is pushed back — at its correct
+    /// span.
+    ///
     /// Every fetch rewrites 0x1F (shift-space) to 0x20 (space), so 0x1F
     /// bytes inside string/char-const content surface as 0x20.
     fn gc(&mut self) -> u8 {
-        self.tok_char_pos = self.src.position_pos();
         let b = self.src.read_char();
+        if let Some(p) = self.src.last_read_pos() {
+            self.tok_char_pos = p;
+        }
         if b == 0x1f { 0x20 } else { b }
     }
 
@@ -487,17 +508,34 @@ impl Lexer {
     }
 
     /// Builds the final token for the current span.
+    ///
+    /// The exclusive end is normally the pushback/current position. When the
+    /// token's terminating character was read from an outer frame (the
+    /// token's own frame — an `#include` target or a `#define` body — was
+    /// popped mid-scan), the end is the popped frame's recorded end, so the
+    /// span stays inside the file that holds the token's text.
     fn finish(&mut self, kind: TokenKind) -> Token {
         let (file, start) = self
             .tok_start
             .unwrap_or((self.src.current_file(), self.tok_char_pos));
-        let end = self.src.peek_pos();
+        let end = if self.src.current_file() != file {
+            self.src
+                .last_pop_end(file)
+                .unwrap_or_else(|| self.src.peek_pos())
+        } else {
+            self.src.peek_pos()
+        };
         Token::new(kind, Span { file, start, end })
     }
 
+    /// The EOF token: spans the drained end position (or the current top
+    /// frame position while frames remain) in the drained file.
     fn eof_token(&mut self) -> Token {
-        let pos = self.src.position_pos();
-        self.tok_start = Some((self.src.current_file(), pos));
+        let (file, pos) = self
+            .src
+            .drained_location()
+            .unwrap_or((self.src.current_file(), self.src.position_pos()));
+        self.tok_start = Some((file, pos));
         self.finish(TokenKind::Eof)
     }
 
@@ -712,18 +750,11 @@ impl Lexer {
                         }
                         buf.push(j);
                     }
-                    b'$' => {
-                        // `\$`: appends '$' and swallows an immediately
-                        // following second '$' (plain-text behavior).
-                        buf.push(b'$');
-                        let c = self.gc();
-                        if c != b'$' && c != 0 {
-                            self.unget(c);
-                        }
-                    }
                     _ => {
-                        // Unknown escape: literal backslash; the escaped
-                        // character is rescanned as ordinary content.
+                        // Unknown escape (this includes `\$`, which is not
+                        // a language escape): literal backslash preserved;
+                        // the escaped character is rescanned as ordinary
+                        // content.
                         buf.push(b'\\');
                         if e != 0 {
                             self.unget(e);
@@ -1000,7 +1031,7 @@ impl Lexer {
     }
 
     /// `//` comment skip (HC-LEX-06): to (and consuming) the first byte in
-    /// {0x00, LF, CR} — `LexSkipEol` semantics.
+    /// {0x00, LF, CR}.
     fn skip_line_comment(&mut self) {
         loop {
             let ch = self.gc();
@@ -1031,6 +1062,20 @@ impl Lexer {
         self.warning_count += 1;
     }
 
+    /// Emits a language (D-class) error at an explicit span.
+    ///
+    /// Used where the offending token's own span is known (constant
+    /// expressions), so the diagnostic covers the offending text exactly
+    /// instead of pointing at the scanner's current position.
+    fn lex_except_spanned(&mut self, id: DiagId, args: &[Arg], span: Span) {
+        self.diagnostics
+            .push(Diagnostic::new(id, Some(span), args.to_vec()));
+        self.error_count += 1;
+        if !self.recoverable {
+            self.aborted = true;
+        }
+    }
+
     /// Emits a compiler-original (C-class) diagnostic and aborts.
     fn c_error(&mut self, id: DiagId, args: &[Arg]) {
         let span = self.current_point_span();
@@ -1040,16 +1085,20 @@ impl Lexer {
         self.aborted = true;
     }
 
-    /// Point span at the current read position (diagnostic location).
+    /// Point span at the most recently read character (diagnostic location).
+    ///
+    /// The last read character's recorded position is exact (pushback and
+    /// newline aware); the current-read-position fallback keeps the point on
+    /// the current line when nothing has been read yet.
     fn current_point_span(&self) -> Span {
-        let (line, col) = self.src.position();
-        Span::point(
-            self.src.current_file(),
+        let pos = self.src.last_read_pos().unwrap_or_else(|| {
+            let (line, col) = self.src.position();
             Position {
                 line,
                 col: col.saturating_sub(1).max(1),
-            },
-        )
+            }
+        });
+        Span::point(self.src.current_file(), pos)
     }
 
     /// The `#`-directive handler. Returns `None` to
@@ -1145,6 +1194,21 @@ impl Lexer {
             return None; // non-identifier subject: swallowed
         };
         let name = name.to_string();
+        // Function-macro rejection (project decision [P], docs/01 §7.1).
+        // The function-like form is `name(` — the `(` must be **adjacent**
+        // to the name in the original source: `#define SQ(x) …` is the
+        // forbidden function macro, while `#define P (x+1)` is an ordinary
+        // value macro whose replacement body happens to be parenthesized.
+        // Adjacency is decided from the raw character right after the name
+        // token's span — never from the (whitespace-trimmed) replacement
+        // text, which cannot distinguish the two forms. Emitted here, before
+        // the body is scanned, so the diagnostic points at the adjacent `(`
+        // (the name token's scan just pushed it back).
+        let mut function_like = false;
+        if self.src.char_at(tok.span.file, tok.span.end) == Some(b'(') {
+            self.lex_except(DiagId::FunctionMacroDefine, &[]);
+            function_like = true;
+        }
         // Skip space between name and body (non-EOL white space).
         let mut ch = self.gc_non_eol_ws();
         let mut body: Vec<u8> = Vec::new();
@@ -1199,17 +1263,13 @@ impl Lexer {
             }
             ch = self.gc();
         }
-        // Function-macro rejection (project decision [P], docs/01 §7.1).
-        let trimmed: Vec<u8> = body
-            .iter()
-            .copied()
-            .skip_while(|b| is_non_eol_white(*b))
-            .collect();
-        if trimmed.first() == Some(&b'(') {
-            self.lex_except(DiagId::FunctionMacroDefine, &[]);
+        // Rejection means rejection: a function-like `#define` records the
+        // diagnostic but does **not** define the macro, so the forbidden
+        // form never participates in expansion.
+        if !function_like {
+            self.defines
+                .insert(name, String::from_utf8_lossy(&body).into_owned());
         }
-        self.defines
-            .insert(name, String::from_utf8_lossy(&body).into_owned());
         None
     }
 
@@ -1231,10 +1291,16 @@ impl Lexer {
     }
 
     /// `#help_index "..."` (HC-LEX-30).
+    ///
+    /// Continuation rule: after the first string, a following string is
+    /// concatenated only when a `\` separates them. The `\` consumes the
+    /// next *token* (full scan, white space and newlines skipped): a string
+    /// is concatenated and the check repeats (chains allowed); any other
+    /// token returns to the stream ahead of everything else — it is never
+    /// dropped. A non-string, non-`\` character ends the metadata and is
+    /// pushed back untouched.
     fn directive_help_index(&mut self) -> Option<Token> {
         let tok = self.scan();
-        // A following string is concatenated only when a `\` follows the
-        // first one.
         let mut value = if let TokenKind::Str(text) = tok.kind {
             text.to_string()
         } else {
@@ -1242,15 +1308,23 @@ impl Lexer {
         };
         loop {
             let c = self.gc();
-            if c == b'\\' {
-                let n = self.scan();
-                if let TokenKind::Str(s) = &n.kind {
-                    value.push_str(s);
-                    continue;
+            if c != b'\\' {
+                if c != 0 {
+                    self.unget(c);
                 }
+                break;
             }
-            if c != 0 {
-                self.unget(c);
+            // `\` continuation: fetch the next token with full scanning
+            // semantics; strings concatenate, anything else re-enters the
+            // stream through the lookahead slot (the scanned token is the
+            // stream's next token, so it must not be lost).
+            let n = self.scan();
+            if let TokenKind::Str(s) = &n.kind {
+                value.push_str(s);
+                continue;
+            }
+            if !n.is_eof() {
+                self.look = Some(n);
             }
             break;
         }
@@ -1289,8 +1363,48 @@ impl Lexer {
         None
     }
 
-    /// `#if expr` region dispatch.
+    /// Enters one level of guarded recursion. Returns `false` when the
+    /// implementation nesting limit is reached (a C-class diagnostic is
+    /// recorded and the compile aborts); the caller must not continue.
+    ///
+    /// Every [`Lexer::nest_enter`] call has a matching [`Lexer::nest_leave`]
+    /// in a wrapper that contains no early returns between the two, so the
+    /// depth unwinds on every return path.
+    fn nest_enter(&mut self, context: &str) -> bool {
+        let limit = self.opts.max_nesting_depth;
+        if self.nest.get() >= limit {
+            self.c_error(
+                DiagId::NestingTooDeep,
+                &[
+                    Arg::Text(context.to_string()),
+                    Arg::Int(i64::try_from(limit).unwrap_or(i64::MAX)),
+                ],
+            );
+            return false;
+        }
+        self.nest.set(self.nest.get() + 1);
+        true
+    }
+
+    /// Exits one level of guarded recursion (the unwind counterpart of
+    /// [`Lexer::nest_enter`]).
+    fn nest_leave(&mut self) {
+        self.nest.set(self.nest.get() - 1);
+    }
+
+    /// `#if expr` region dispatch (nesting-guarded: nested conditionals
+    /// recurse through the sentinel dispatch).
     fn directive_if_expr(&mut self) -> Option<Token> {
+        if !self.nest_enter("conditional") {
+            return None;
+        }
+        let r = self.directive_if_expr_inner();
+        self.nest_leave();
+        r
+    }
+
+    /// The unguarded region dispatch body.
+    fn directive_if_expr_inner(&mut self) -> Option<Token> {
         self.in_if_expr = true;
         let value = self.eval_const_expr();
         let stop = self.eval_stop.take();
@@ -1553,7 +1667,18 @@ impl Lexer {
     }
 
     /// Shift/power level — `` ` `` is right-associative, `<<`/`>>` left.
+    /// Nesting-guarded (the power recursion is unbounded in source depth).
     fn eval_shift(&mut self) -> Option<ConstVal> {
+        if !self.nest_enter("expression") {
+            return None;
+        }
+        let r = self.eval_shift_inner();
+        self.nest_leave();
+        r
+    }
+
+    /// The unguarded shift/power-level body.
+    fn eval_shift_inner(&mut self) -> Option<ConstVal> {
         let mut lhs = self.eval_and()?;
         loop {
             let op = match self.peek_const_op() {
@@ -1615,8 +1740,19 @@ impl Lexer {
     }
 
     /// Assignment level (right-associative; assignment ops are part of the
-    /// expression grammar, so `#if x=1` is a valid condition).
+    /// expression grammar, so `#if x=1` is a valid condition). Nesting-guarded
+    /// (the RHS recursion is unbounded in source depth).
     fn eval_assign(&mut self) -> Option<ConstVal> {
+        if !self.nest_enter("expression") {
+            return None;
+        }
+        let r = self.eval_assign_inner();
+        self.nest_leave();
+        r
+    }
+
+    /// The unguarded assignment-level body.
+    fn eval_assign_inner(&mut self) -> Option<ConstVal> {
         let lhs = self.eval_unary()?;
         let op = matches!(
             self.peek_const_op(),
@@ -1657,8 +1793,20 @@ impl Lexer {
         })
     }
 
-    /// Unary prefix operators and operands.
+    /// Unary prefix operators and operands. Nesting-guarded: unary chains
+    /// recurse directly, and parenthesized groups re-enter the ladder from
+    /// here.
     fn eval_unary(&mut self) -> Option<ConstVal> {
+        if !self.nest_enter("expression") {
+            return None;
+        }
+        let r = self.eval_unary_inner();
+        self.nest_leave();
+        r
+    }
+
+    /// The unguarded unary-level body.
+    fn eval_unary_inner(&mut self) -> Option<ConstVal> {
         let tok = self.next_token();
         match &tok.kind {
             // Sentinel/EOF stop the evaluation (handled by the caller).
@@ -1725,9 +1873,17 @@ impl Lexer {
                         None
                     }
                     _ => {
-                        // Unknown identifier: defines were expanded at scan
-                        // time, so anything left is undefined.
-                        self.lex_except(DiagId::NotAssignable, &[]);
+                        // Unknown identifier in a constant expression:
+                        // defines were expanded at scan time, so anything
+                        // left is undefined. The condition is the typed
+                        // undefined-identifier diagnostic (carrying the
+                        // name), not the assignability condition; the span
+                        // covers the identifier exactly.
+                        self.lex_except_spanned(
+                            DiagId::UndefinedIdentifier,
+                            &[Arg::Text(name.to_string())],
+                            tok.span,
+                        );
                         None
                     }
                 }
@@ -1748,14 +1904,17 @@ impl Lexer {
         }
     }
 
-    /// `defined` / `defined(X)` / `defined X` — follows the paren-counting
-    /// quirk of the language: the token after the name is consumed
-    /// unconditionally, then one `)` per opening paren is required.
-    /// `defined(X)` with a single paren therefore raises
-    /// `Missing ')' at` (no corpus usage exists; recorded).
+    /// `defined` / `defined(X)` / `defined X` — the language's
+    /// paren-counting behavior: with no opening paren, the token after the
+    /// name is consumed unconditionally (and discarded); with opening
+    /// parens, the token after the subject is the first closing paren and
+    /// the counting validates one `)` per opening paren — there is no extra
+    /// required `)` for `defined(X)`.
     fn eval_defined(&mut self) -> Option<ConstVal> {
         let mut parens = 0;
-        while self.peek_const_op() == Some(TokenKind::Punct(Punct::LParen)) {
+        // LParen is not a constant operator, so this counts directly against
+        // the peeked token rather than through `peek_const_op`.
+        while self.peek_token().kind == TokenKind::Punct(Punct::LParen) {
             self.next_token();
             parens += 1;
         }
@@ -1764,7 +1923,9 @@ impl Lexer {
             TokenKind::Ident(name) => self.is_defined(name),
             _ => false,
         };
-        let _ = self.next_token(); // fetch the token following the check
+        if parens == 0 {
+            let _ = self.next_token(); // fetch the token following the check
+        }
         for _ in 0..parens {
             let c = self.next_token();
             if c.kind != TokenKind::Punct(Punct::RParen) {
@@ -1779,7 +1940,9 @@ impl Lexer {
     /// and user classes need M2 symbol/layout machinery).
     fn eval_sizeof(&mut self) -> Option<ConstVal> {
         let mut parens = 0;
-        while self.peek_const_op() == Some(TokenKind::Punct(Punct::LParen)) {
+        // LParen is not a constant operator, so this counts directly against
+        // the peeked token rather than through `peek_const_op`.
+        while self.peek_token().kind == TokenKind::Punct(Punct::LParen) {
             self.next_token();
             parens += 1;
         }
@@ -1787,8 +1950,16 @@ impl Lexer {
         let mut size: i64 = match &tok.kind {
             TokenKind::Ident(name) => match builtin_type_size(name) {
                 Some(s) => i64::from(s),
+                // Unknown `sizeof` subject in a constant expression: the
+                // typed expected-type condition (built-ins only at M1;
+                // user classes need M2 symbol/layout machinery), not the
+                // assignability condition; the span covers the subject.
                 None => {
-                    self.lex_except(DiagId::NotAssignable, &[]);
+                    self.lex_except_spanned(
+                        DiagId::ExpectedType,
+                        &[Arg::Text(name.to_string())],
+                        tok.span,
+                    );
                     return None;
                 }
             },
@@ -2230,8 +2401,8 @@ mod tests {
         assert_eq!(lx.defines.get("C").map(String::as_str), Some("\"q\""));
     }
 
-    /// Byte 1/2/3 re-enter identifier scanning as `>`/`<`/`=` (reference
-    /// dispatch, HC-LEX-31 note).
+    /// Byte 1/2/3 re-enter identifier scanning as `>`/`<`/`=`
+    /// (HC-LEX-31).
     #[test]
     fn script_byte_remap() {
         let (toks, _) = lex_all("\x01abc");
@@ -2287,9 +2458,8 @@ mod tests {
     fn const_div_zero() {
         let (_, mut lx) = lex_all("#if 1/0\nx\n#endif");
         // The failed fold makes the condition false; `x` still lexes.
-        // (No dedicated catalog message exists; the reference would trap in
-        // generated code — recorded divergence: M1 treats it as a false
-        // condition.)
+        // (No dedicated catalog condition exists; recorded divergence:
+        // M1 treats a failed fold as a false condition.)
         assert_eq!(lx.error_count(), 0);
         let toks: Vec<Token> = lx.token_names().collect();
         assert!(toks.is_empty());
@@ -2328,7 +2498,7 @@ mod tests {
     }
 
     /// The `#include` depth guard fires past `max_include_depth`
-    /// (defensive project decision; the reference has no bound).
+    /// (defensive project decision; the language defines no bound).
     #[test]
     fn include_depth_guard() {
         let mut lx = Lexer::new(CompilerOptions {

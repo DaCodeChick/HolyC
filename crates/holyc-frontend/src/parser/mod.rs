@@ -57,6 +57,7 @@
 
 pub mod ast;
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 
 use crate::diag::{DiagId, Diagnostic, FileId, Position, Span};
@@ -156,6 +157,13 @@ pub struct Parser<'a> {
     pending_asm: bool,
     /// Span of the most recently consumed token (span bookkeeping).
     last_span: Span,
+    /// Live recursion depth of the guarded recursive paths (expressions,
+    /// initializers, declarations, statements). Incremented on entry and
+    /// decremented on every exit by the [`Parser::nest_leave`] wrapper, so
+    /// the count unwinds correctly on all return paths; exceeding
+    /// [`crate::dialect::CompilerOptions::max_nesting_depth`] raises a
+    /// C-class diagnostic instead of overflowing the stack.
+    nest: Cell<usize>,
     /// Class/union names declared so far in this unit. Used to
     /// disambiguate `Ident * ...` (pointer declaration vs. multiplication)
     /// until cross-unit type resolution lands; see [`Parser::is_type_name`].
@@ -175,6 +183,7 @@ impl<'a> Parser<'a> {
             loop_depth: 0,
             pending_asm: false,
             last_span: Span::point(FileId(0), Position { line: 1, col: 1 }),
+            nest: Cell::new(0),
             declared_types: Vec::new(),
         }
     }
@@ -206,9 +215,9 @@ impl<'a> Parser<'a> {
     // Token helpers (replay buffer over the lexer's one-slot lookahead)
     // ------------------------------------------------------------------
 
-    /// Peeks the next unconsumed token without consuming. The reference
-    /// is never cloned: callers read kind/span/payload through the borrow
-    /// and drop it before mutating.
+    /// Peeks the next unconsumed token without consuming. The token is
+    /// never cloned: callers read kind/span/payload through the borrow and
+    /// drop it before mutating.
     fn peek_ref(&mut self) -> &Token {
         if let Some(t) = self.replay.front() {
             return t;
@@ -249,13 +258,48 @@ impl<'a> Parser<'a> {
 
     /// Records a language error at the current position and sets `failed`.
     fn err(&mut self, id: DiagId) {
+        self.err_with(id, Vec::new());
+    }
+
+    /// Records a diagnostic with arguments at the current position and sets
+    /// `failed`.
+    fn err_with(&mut self, id: DiagId, args: Vec<crate::diag::Arg>) {
         if self.failed {
             return;
         }
         let span = self.point();
         self.lx
-            .push_diagnostic(Diagnostic::new(id, Some(span), Vec::new()));
+            .push_diagnostic(Diagnostic::new(id, Some(span), args));
         self.failed = true;
+    }
+
+    /// Enters one level of guarded recursion. Returns `false` when the
+    /// implementation nesting limit is reached (a C-class diagnostic is
+    /// recorded); the caller must not continue.
+    ///
+    /// Every [`Parser::nest_enter`] call has a matching [`Parser::nest_leave`]
+    /// in a wrapper that contains no early returns between the two, so the
+    /// depth unwinds correctly on every return path — success or error.
+    fn nest_enter(&mut self, context: &str) -> bool {
+        let limit = self.lx.opts().max_nesting_depth;
+        if self.nest.get() >= limit {
+            self.err_with(
+                DiagId::NestingTooDeep,
+                vec![
+                    crate::diag::Arg::Text(context.to_string()),
+                    crate::diag::Arg::Int(i64::try_from(limit).unwrap_or(i64::MAX)),
+                ],
+            );
+            return false;
+        }
+        self.nest.set(self.nest.get() + 1);
+        true
+    }
+
+    /// Exits one level of guarded recursion (the unwind counterpart of
+    /// [`Parser::nest_enter`]).
+    fn nest_leave(&mut self) {
+        self.nest.set(self.nest.get() - 1);
     }
 
     /// Current token is the given punctuation (not yet consumed).
@@ -318,7 +362,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Consumes `;` or records ID 44 (`Missing ';' at`).
+    /// Consumes `;` or records the missing-semicolon condition (ID 44).
     fn require_semi(&mut self) -> Option<()> {
         if self.eat_p(Punct::Semicolon) {
             Some(())
@@ -347,8 +391,7 @@ impl<'a> Parser<'a> {
     // ------------------------------------------------------------------
 
     /// Parses statements until EOF/error. One call may produce several
-    /// statements (declaration lists, the reference's `while (TRUE)`
-    /// loop). `None` on error.
+    /// statements (declaration lists). `None` on error.
     fn parse_stmts(&mut self) -> Option<Vec<Stmt>> {
         let mut out = Vec::new();
         let mut flags = FlagAcc::default();
@@ -374,9 +417,8 @@ impl<'a> Parser<'a> {
                 One(s) => out.push(*s),
                 Many(mut v) => out.append(&mut v),
             }
-            // `sm_done`: the reference's statement loop exits after one
-            // logical statement unless a `,` continues it (handled by the
-            // leading-skip above on the next call).
+            // One logical statement per call unless a `,` continues it
+            // (handled by the leading-skip above on the next call).
             break;
         }
         Some(out)
@@ -411,7 +453,19 @@ impl<'a> Parser<'a> {
     }
 
     /// Dispatches one statement given its first (already peeked) token.
+    /// Nesting-guarded: nested control-flow bodies recurse through this
+    /// funnel.
     fn parse_one(&mut self, flags: FlagAcc) -> Option<StmtOrVec> {
+        if !self.nest_enter("statement") {
+            return None;
+        }
+        let r = self.parse_one_inner(flags);
+        self.nest_leave();
+        r
+    }
+
+    /// The unguarded statement dispatch body.
+    fn parse_one_inner(&mut self, flags: FlagAcc) -> Option<StmtOrVec> {
         // `{` block.
         if matches!(self.peek_ref().kind, TokenKind::Punct(Punct::LBrace)) {
             return self.parse_block().map(|b| One(Box::new(Stmt::Block(b))));
@@ -1392,8 +1446,19 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses `( params )` including both parens; returns the parameter
-    /// list, the variadic flag, and the signature span.
+    /// list, the variadic flag, and the signature span. Nesting-guarded:
+    /// nested function-pointer parameter types recurse through this funnel.
     fn parse_param_list(&mut self) -> Option<(Vec<Param>, bool, Span)> {
+        if !self.nest_enter("declaration") {
+            return None;
+        }
+        let r = self.parse_param_list_inner();
+        self.nest_leave();
+        r
+    }
+
+    /// The unguarded parameter-list body.
+    fn parse_param_list_inner(&mut self) -> Option<(Vec<Param>, bool, Span)> {
         let open_span = self.last_span; // '(' just consumed by caller
         let mut params = Vec::new();
         let mut variadic = false;
@@ -1553,8 +1618,19 @@ impl<'a> Parser<'a> {
     /// nested list (trailing commas and the empty `{}` are accepted).
     /// Type-driven layout and IR emission
     /// are M2; M1 captures the structure as [`Expr::InitList`]. The `=` is
-    /// *not* consumed (callers gate on it).
+    /// *not* consumed (callers gate on it). Nesting-guarded: nested lists
+    /// recurse directly.
     fn parse_init(&mut self) -> Option<Expr> {
+        if !self.nest_enter("initializer") {
+            return None;
+        }
+        let r = self.parse_init_inner();
+        self.nest_leave();
+        r
+    }
+
+    /// The unguarded initializer body.
+    fn parse_init_inner(&mut self) -> Option<Expr> {
         if !self.at_p(Punct::LBrace) {
             return self.parse_expr();
         }
@@ -1693,8 +1769,19 @@ impl<'a> Parser<'a> {
 
     /// Class/union member list: `;`-skipping, `$$=expr;` offsets,
     /// anonymous nested unions, declarators with member metadata, `,`/`;`
-    /// separated, terminated by `}` (consumed).
+    /// separated, terminated by `}` (consumed). Nesting-guarded: anonymous
+    /// nested unions recurse through this funnel.
     fn parse_class_members(&mut self) -> Option<Vec<ClassMember>> {
+        if !self.nest_enter("declaration") {
+            return None;
+        }
+        let r = self.parse_class_members_inner();
+        self.nest_leave();
+        r
+    }
+
+    /// The unguarded class-member-list body.
+    fn parse_class_members_inner(&mut self) -> Option<Vec<ClassMember>> {
         let mut members = Vec::new();
         loop {
             if self.failed {
@@ -1933,8 +2020,9 @@ impl<'a> Parser<'a> {
     // Expressions
     // ------------------------------------------------------------------
     //
-    // Precedence levels follow the reference `PREC_*` table (lower value =
-    // tighter); the ladder below runs loosest → tightest:
+    // Precedence levels follow the language's documented precedence
+    // structure (`research/holyc/04-operators-expressions.md`); the ladder
+    // below runs loosest → tightest:
     //
     //   assign (right) < `||` < `^^` < `&&` < `==`/`!=` < comparisons <
     //   `+`/`-` < `|` < `^` < `&` < `*`/`/`/`%` < `<<`/`>>`/`` ` ``
@@ -1955,8 +2043,19 @@ impl<'a> Parser<'a> {
     }
 
     /// Assignment (`=` family): right-associative, the loosest binary
-    /// level.
+    /// level. Nesting-guarded: the RHS recursion is unbounded in source
+    /// depth (`a=b=c=…`).
     fn parse_assign(&mut self) -> Option<Expr> {
+        if !self.nest_enter("expression") {
+            return None;
+        }
+        let r = self.parse_assign_inner();
+        self.nest_leave();
+        r
+    }
+
+    /// The unguarded assignment-level body.
+    fn parse_assign_inner(&mut self) -> Option<Expr> {
         let s0 = self.peek_ref().span;
         let lhs = self.parse_or_or()?;
         let op = match &self.peek_ref().kind {
@@ -2062,8 +2161,19 @@ impl<'a> Parser<'a> {
     }
 
     /// `<<`/`>>`/`` ` `` — the *tightest* binary level; `` ` `` is
-    /// right-associative, shifts are left-associative.
+    /// right-associative, shifts are left-associative. Nesting-guarded (the
+    /// power recursion is unbounded in source depth).
     fn parse_shift(&mut self) -> Option<Expr> {
+        if !self.nest_enter("expression") {
+            return None;
+        }
+        let r = self.parse_shift_inner();
+        self.nest_leave();
+        r
+    }
+
+    /// The unguarded shift/power-level body.
+    fn parse_shift_inner(&mut self) -> Option<Expr> {
         let s0 = self.peek_ref().span;
         let mut lhs = self.parse_unary()?;
         loop {
@@ -2167,8 +2277,20 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Prefix unary operators; `+` is a no-op.
+    /// Prefix unary operators; `+` is a no-op. Nesting-guarded: unary
+    /// chains recurse directly, and every parenthesized group descends
+    /// through here.
     fn parse_unary(&mut self) -> Option<Expr> {
+        if !self.nest_enter("expression") {
+            return None;
+        }
+        let r = self.parse_unary_inner();
+        self.nest_leave();
+        r
+    }
+
+    /// The unguarded unary-level body.
+    fn parse_unary_inner(&mut self) -> Option<Expr> {
         let s0 = self.peek_ref().span;
         let op = match &self.peek_ref().kind {
             TokenKind::Punct(Punct::Not) => UnOp::Not,
@@ -2573,12 +2695,13 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Expression precedence (the reference PREC_* table)
+    // Expression precedence (the documented HC-EXP structure)
     // ------------------------------------------------------------------
 
     #[test]
     fn shifts_bind_tighter_than_add() {
-        // `i=i<<4+ch-'0'` is `(i=(i<<4)+ch-'0')` — the reference quirk.
+        // Shifts bind tighter than `+`: `i=i<<4+ch-'0'` parses as
+        // `(i=(i<<4)+ch-'0')` — the language's precedence quirk.
         let u = unit_of("i=i<<4+ch-'0';");
         let Stmt::Expr { expr, .. } = one(&u) else {
             panic!("expected expr stmt")
@@ -2682,7 +2805,7 @@ mod tests {
     #[test]
     fn comparisons_are_left_associative() {
         // `13<=age<20` chains (no C-style chaining semantics — M2 may
-        // warn, the reference parses it).
+        // warn; the language parses it left-associatively).
         let u = unit_of("13<=age<20;");
         let Stmt::Expr { expr, .. } = one(&u) else {
             panic!()
@@ -2781,7 +2904,7 @@ mod tests {
         assert_eq!(&*c.name.name, "C");
         // Members: `a`, `b` (Var), `$$=16` (Offset), the anonymous union,
         // and the fun-pointer "method" (a Var of fun-ptr type — the
-        // reference has no member-function declaration form).
+        // language has no member-function declaration form).
         assert_eq!(c.members.len(), 5);
         assert!(
             matches!(&c.members[0], ClassMember::Var(v) if &*v.name.as_ref().unwrap().name == "a")
@@ -2955,7 +3078,7 @@ mod tests {
     #[test]
     fn dft_is_not_default() {
         // `dft:` is *not* the default label — it falls to the label path
-        // (the reference has no `dft` keyword; ZealC-audit U5).
+        // (`dft` is not a keyword; `default` is keyword 24).
         let u = unit_of("U0 F() { switch (x) { dft: a=1; } }");
         let Stmt::FunDecl(f) = one(&u) else { panic!() };
         let body = f.body.as_ref().unwrap();
@@ -3091,8 +3214,8 @@ mod tests {
             panic!()
         };
         assert!(matches!(expr, Expr::Cast { .. }));
-        // Identifier content → call (M1 divergence: the reference would
-        // reject `x(f)` with "Invalid class at " — M2 re-derives).
+        // Identifier content → call (M1 divergence: sema would reject
+        // `x(f)` for a non-class `x` — M2 re-derives).
         let u = unit_of("f(x);");
         let Stmt::Expr { expr, .. } = one(&u) else {
             panic!()
@@ -3109,8 +3232,8 @@ mod tests {
         // (recorded divergence — M2 re-derives this from symbols).
         assert!(errs_of("(U0)x;").contains(&DiagId::PrefixCast));
         assert!(errs_of("(I64i)x;").contains(&DiagId::PrefixCast));
-        // `(I64)x` is a group followed by an identifier: the reference
-        // would reject it in sema, M1 reports the missing `;`.
+        // `(I64)x` is a group followed by an identifier: sema would
+        // reject it, M1 reports the missing `;`.
         assert!(errs_of("(I64)x;").contains(&DiagId::MissingSemi));
     }
 

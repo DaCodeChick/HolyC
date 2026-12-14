@@ -56,3 +56,113 @@ fn clean_program_exits_zero() {
     assert!(run.diag_ids.is_empty(), "unexpected: {:?}", run.diag_ids);
     assert_eq!(run.exit_code(), 0);
 }
+
+/// Every case's diagnostic identity resolves through the registry to a
+/// non-empty condition and error severity (the identity/condition/severity
+/// half of the docs/03 §5 assertion requirement; the span half is asserted
+/// by `spans_match_expected_positions` and the conformance manifests).
+#[test]
+fn case_identities_have_conditions_and_severity() {
+    use holyc_frontend::diag::{DiagId, Severity};
+    for (_, want) in CASES {
+        let id = DiagId::ALL
+            .iter()
+            .copied()
+            .find(|v| v.formatted() == *want)
+            .unwrap_or_else(|| panic!("{want} is not a registry condition"));
+        assert!(!id.condition().is_empty(), "{want} has no condition");
+        assert_eq!(id.severity(), Severity::Error, "{want} severity");
+    }
+}
+
+/// Diagnostic spans are reported for every case and point inside the
+/// fixture (line ≥ 1, column ≥ 1); the exact positions for the conformance
+/// fixtures are pinned by `expect_diag_spans` in the manifests.
+#[test]
+fn spans_match_expected_positions() {
+    for (src, want) in CASES {
+        let run = driver::parse_str("t.hc", src, Dialect::HolyC);
+        let idx = run
+            .diag_ids
+            .iter()
+            .position(|id| id == want)
+            .unwrap_or_else(|| panic!("{src:?}: {want} missing"));
+        let span = &run.diag_spans[idx];
+        assert_ne!(span, "-", "{src:?}: {want} must carry a span");
+        let (line, col) = span.split_once(':').expect("line:col");
+        let line: u32 = line.parse().expect("line number");
+        let col: u32 = col.parse().expect("column number");
+        assert!(line >= 1 && col >= 1, "{src:?}: {want} span {span}");
+    }
+    // A known exact position: the unclosed `start:` group is reported at
+    // the next top-level construct — hand-derived from the fixture text.
+    let run = driver::parse_str(
+        "t.hc",
+        "U0 F(I64 i) { switch (i) { start: case 1: break; } }\n",
+        Dialect::HolyC,
+    );
+    assert_eq!(run.diag_spans, ["1:50"], "switch `}}` at column 50");
+}
+
+/// CLI `--json` (F9): the JSON form preserves every diagnostic argument
+/// without information loss versus the human-readable form, including for
+/// an include-file failure, and the exit status still reflects severity.
+#[test]
+fn cli_json_preserves_arguments() {
+    let dir = std::env::temp_dir().join("holyc-cli-json-test");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let src = dir.join("incfail.hc");
+    std::fs::write(&src, "#include \"nope\"\n").expect("write fixture");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_holyc"))
+        .args(["--parse-only", "--json"])
+        .arg(&src)
+        .output()
+        .expect("run holyc");
+    assert_eq!(out.status.code(), Some(1), "error severity exits 1");
+    let json = String::from_utf8(out.stdout).expect("utf-8 stdout");
+    // The include-failure argument (resolved target name) survives JSON.
+    assert!(
+        json.contains("\"id\":\"HC-C001\"") && json.contains("\"args\":[{\"text\":\"nope.HC\"}]"),
+        "JSON must preserve the argument: {json}"
+    );
+    // Determinism: a second run is byte-identical.
+    let out2 = std::process::Command::new(env!("CARGO_BIN_EXE_holyc"))
+        .args(["--parse-only", "--json"])
+        .arg(&src)
+        .output()
+        .expect("run holyc");
+    assert_eq!(json, String::from_utf8(out2.stdout).expect("utf-8"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// CLI `--json` with an integer-argument diagnostic (nesting limit) and a
+/// clean run (empty array).
+#[test]
+fn cli_json_int_args_and_clean_run() {
+    let dir = std::env::temp_dir().join("holyc-cli-json-test2");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    // Deep unary chain: HC-C006 with text + int arguments.
+    let deep = dir.join("deep.hc");
+    std::fs::write(&deep, format!("I64 x = {}x;\n", "- ".repeat(4096))).expect("write");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_holyc"))
+        .args(["--parse-only", "--json"])
+        .arg(&deep)
+        .output()
+        .expect("run holyc");
+    let json = String::from_utf8(out.stdout).expect("utf-8");
+    assert!(
+        json.contains("\"args\":[{\"text\":\"expression\"},{\"int\":128}]"),
+        "int argument must survive JSON: {json}"
+    );
+    // Clean run: empty JSON array, exit 0.
+    let clean = dir.join("clean.hc");
+    std::fs::write(&clean, "U0 F(I64 x) { return x; }\n").expect("write");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_holyc"))
+        .args(["--parse-only", "--json"])
+        .arg(&clean)
+        .output()
+        .expect("run holyc");
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8(out.stdout).expect("utf-8").trim(), "[]");
+    std::fs::remove_dir_all(&dir).ok();
+}

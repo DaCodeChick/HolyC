@@ -8,3 +8,6 @@ status = "active"
 source = "fixtures/t13-f32.hc"
 expect_exit = 1
 expect_diag = ["HC-D034"]
+# Span assertion (F8): the unknown type is detected after the name is
+# consumed; the point span is the following token `x` — line 5, column 5.
+expect_diag_spans = ["5:5"]

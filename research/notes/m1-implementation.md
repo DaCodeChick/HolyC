@@ -160,5 +160,4 @@ Executed 2026-12-13 (see milestone handoff for the authoritative run):
 - Cross-target `cargo check --workspace --target aarch64-unknown-linux-gnu`
   (run on the x86_64 host) — clean; the aarch64→x86_64 direction runs in CI
 
-Changes are intentionally **left uncommitted** per task instruction. M2 is
-**not** started.
+M2 was not started by this milestone.

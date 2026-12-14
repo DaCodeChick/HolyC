@@ -3,7 +3,6 @@
 **Date:** 2026-12-13
 **Status:** complete — all four areas (diagnostics, idiomatic Rust,
 documentation, governance) are done and verified against the current tree.
-Changes are **left uncommitted** for review; M2 is **not** started.
 **Governing rule:** *language compatibility is required; implementation
 fidelity is not.* HolyC/ZealC observable behaviour is preserved exactly; the
 implementation is our own idiomatic Rust, not a translation of the reference
@@ -31,7 +30,11 @@ a `Dialect` parameter to select reference wording.
   every diagnostic condition — **69 conditions: 63 language and 6 compiler**
   (static unions reclassified from `HC-D033` to `HC-C033`: an implementation
   limitation, not a language restriction; language code 33 stays reserved, so
-  codes never change meaning). A `diagnostics!` table generates `code()`,
+  codes never change meaning). *(Superseded by the M1 audit-remediation
+  pass: 62 language + 7 compiler — the duplicated system-label condition was
+  retired, keeping language code 16 reserved, and `HC-C006` nesting-too-deep
+  was added; see `m1-audit-remediation.md`.)* A `diagnostics!` table generates
+  `code()`,
   `class()`, `severity()`, `message()`, `condition()`, `formatted()` and
   `ALL` from one place — no hand-synced numeric constants can drift.
 - **Own messages.** Every message is original and informative. No reference
@@ -131,8 +134,9 @@ State and error propagation were audited next:
   reference-internal flag names (`CCF_*`, `LFSF_DEFINE`) are gone from docs.
 - **Parser state** — nine documented fields (`replay`, `in_fun`, `failed`,
   `loop_depth`, `pending_asm`, `last_span`, `declared_types`, …); the
-  `failed` latch is the parse-and-recover semantics the language requires,
-  propagated consistently through `Option`-returning methods.
+  `failed` latch is the parse-and-recover semantics the project's tool
+  contract adopts (an implementation choice — see *Error propagation*
+  below), propagated consistently through `Option`-returning methods.
 - **Source stack** (`lexer/source.rs`) — the `0x00`-terminates-input sentinel
   is language behaviour and stays; the dangling-frame lookup that could index
   `files[usize::MAX]` was replaced with a total file lookup (a frame whose
@@ -238,5 +242,4 @@ Executed against the current tree, all clean:
 | `cargo run -p holyc --bin holyc-conformance -- --parse-only conformance/holyc` | **9 passed / 0 failed / 0 skipped** |
 | `scripts/check-final-newline.sh` | ok (132 text files) |
 
-Changes are **left uncommitted** per the task instruction. M2 is **not**
-started.
+M2 was not started by this pass.

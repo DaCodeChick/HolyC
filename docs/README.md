@@ -1,8 +1,12 @@
 # Portable HolyC/ZealC Compiler in Rust — Architecture & Roadmap
 
-**Status:** M0 implemented (2026-12-12) — workspace, crate boundaries,
-licensing metadata, diagnostics infrastructure, conformance-harness skeleton,
-and CI are in place; no language-processing code exists yet (M1+). The
+**Status:** M1 implemented (frontend complete: lexer, directives, full
+documented grammar → AST; records: `../research/notes/m1-implementation.md`
+and the corrective pass `../research/notes/m1-corrective-pass.md`, plus the
+independent-audit remediation
+`../research/notes/m1-audit-remediation.md`). M0 (2026-12-12) put the
+workspace, crate boundaries, licensing metadata, diagnostics infrastructure,
+conformance-harness skeleton, and CI in place. The
 **M0 backend verification** passed first: 21 feasibility probes on Cranelift
 **0.138.1** (host aarch64; x86-64 via Rosetta 2), recommendation **PROCEED**
 (no LLVM fallback trigger fired); invariants in `01` §13.8, results in

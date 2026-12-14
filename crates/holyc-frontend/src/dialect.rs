@@ -32,9 +32,10 @@ pub enum Dialect {
 /// Compile-time dialect constant table (`docs/01-architecture.md` §4).
 ///
 /// Deliberately tiny at M1: only the values the lexer/parser actually read.
-/// The ZealC module extension (`ZXE`), the `PopCount` builtin and the
-/// pointer-star enforcement (`PTR_STARS_NUM` 4 vs 3) land with M6/roadmap and
-/// are marked `[U]`/deferred in the M1 implementation record.
+/// Pointer-star enforcement reads `ptr_stars_num` (4 HolyC / 3 ZealC) from
+/// this table today. The ZealC module extension (`ZXE`) and the `PopCount`
+/// builtin land with M6/roadmap and are marked `[U]`/deferred in the M1
+/// implementation record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DialectSpec {
     /// Message-template dialect.
@@ -121,6 +122,20 @@ pub struct CompilerOptions {
     /// Maximum `#define` expansion chain depth before a compiler diagnostic
     /// aborts the compile (defensive guard against self-referential macros).
     pub max_define_depth: usize,
+    /// Maximum nesting depth of recursive syntactic constructs before a
+    /// compiler diagnostic aborts the compile (stack-overflow guard; an
+    /// implementation limitation, not a language rule — the language defines
+    /// no nesting bound).
+    ///
+    /// The default is chosen conservatively against real stack usage: the
+    /// deepest parser recursion path (a parenthesized expression descends
+    /// through the whole precedence ladder per level) uses a few KB of stack
+    /// per level in debug builds, so 128 concurrent levels stay far below
+    /// the smallest thread stack any supported platform guarantees
+    /// (1 MiB on the Windows main thread) even in debug builds. The same
+    /// bound applies to the lexer's conditional-directive dispatch and
+    /// constant-expression evaluation.
+    pub max_nesting_depth: usize,
 }
 
 impl Default for CompilerOptions {
@@ -131,6 +146,7 @@ impl Default for CompilerOptions {
             decimal_only: false,
             max_include_depth: 64,
             max_define_depth: 256,
+            max_nesting_depth: 128,
         }
     }
 }
@@ -160,6 +176,12 @@ mod tests {
         assert!(!o.decimal_only);
         assert_eq!(o.dialect_spec.include_default_ext, "HC");
         assert_eq!(o.dialect_spec.ptr_stars_num, 4);
+    }
+
+    /// The nesting guard defaults to the documented conservative bound.
+    #[test]
+    fn nesting_depth_default() {
+        assert_eq!(CompilerOptions::default().max_nesting_depth, 128);
     }
 
     /// ZealC spec constants differ only where §4 catalogues them.

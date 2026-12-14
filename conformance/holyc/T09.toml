@@ -9,3 +9,6 @@ status = "active"
 source = "fixtures/t09-start-noend.hc"
 expect_exit = 1
 expect_diag = ["HC-D021"]
+# Span assertion (F8): the unclosed `start:` group is reported at the
+# switch's closing `}` — line 10, column 3 of the fixture.
+expect_diag_spans = ["10:3"]

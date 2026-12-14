@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! `holyc-conformance` — conformance harness runner (M0 skeleton).
+//! `holyc-conformance` — conformance harness runner.
 //!
 //! Modes and schema: `crates/holyc/src/conf.rs` and
-//! `conformance/README.md`. Compiler-driven modes exist from M1; until
-//! then they exit with an explicit error rather than faking results.
+//! `conformance/README.md`. The `command`/`unit`/`diag` kinds and ID
+//! filtering are real; the compiler-driven modes (`--jit`, `--aot`,
+//! `--bytes`) exit with an explicit error rather than faking results until
+//! the compiler pipeline lands.
 
 use std::process::ExitCode;
 
@@ -16,7 +18,7 @@ fn main() -> ExitCode {
     for mode in ["--jit", "--aot", "--bytes"] {
         if args.iter().any(|a| a == mode) {
             eprintln!(
-                "holyc-conformance: mode {mode} requires the compiler pipeline (roadmap M2+); it is not faked"
+                "holyc-conformance: mode {mode} requires the compiler pipeline (roadmap M3+); it is not faked"
             );
             return ExitCode::FAILURE;
         }
@@ -35,9 +37,12 @@ fn main() -> ExitCode {
             "--filter" => filter = it.next(),
             "--parse-only" => parse_only = true,
             "--dialect" | "--target" => {
-                // Accepted for schema completeness; filtering by these at M0
-                // would silently skip everything, so refuse instead.
-                eprintln!("holyc-conformance: {a} filtering arrives with the corpus kinds (M1+)");
+                // Accepted for schema completeness; dialect/target filtering
+                // arrives with the differential suite (M6), and skipping
+                // everything silently would be worse than refusing.
+                eprintln!(
+                    "holyc-conformance: {a} filtering arrives with the differential suite (M6)"
+                );
                 return ExitCode::FAILURE;
             }
             "-h" | "--help" => {

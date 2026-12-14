@@ -10,9 +10,10 @@
 //! - the AOT pipeline orchestration (`cranelift-object` + system linker),
 //! - `#ifaot`/`#ifjit` mode plumbing.
 //!
-//! At M0 only the CLI surface exists; the compilation pipeline lands with
-//! M1+ milestones. Nothing here pretends to compile: requesting a
-//! compilation exits with an explicit "not implemented" error.
+//! At M1 the CLI surface and the parse-only driver lane exist; the
+//! compilation pipeline lands with M2+ milestones. Nothing here pretends to
+//! compile: requesting a compilation exits with an explicit "not
+//! implemented" error.
 //!
 //! This crate also hosts the workspace boundary tests
 //! (`tests/workspace_boundaries.rs`) that enforce the documented dependency

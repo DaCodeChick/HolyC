@@ -8,3 +8,6 @@ status = "active"
 source = "fixtures/t12-array-arg.hc"
 expect_exit = 1
 expect_diag = ["HC-D030"]
+# Span assertion (F8): the diagnostic covers the array dimension `[` —
+# line 5, column 14.
+expect_diag_spans = ["5:14"]

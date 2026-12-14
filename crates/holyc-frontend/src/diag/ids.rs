@@ -27,6 +27,18 @@
 //!
 //! A reference-implementation limitation is never adopted as a language rule
 //! without an explicit decision; the variants below record which is which.
+//!
+//! # Retired codes
+//!
+//! A retired diagnostic's code is **reserved**, never reassigned or reused:
+//!
+//! - `HC-D016` (`ExpectSystemLabel`) — retired as a duplicate of the emitted
+//!   `ExpectedSystemSymbol` (`HC-D057`) condition; code 16 stays unused.
+//! - Language code 33 — moved to the Compiler class as `HC-C033`
+//!   (`StaticUnionUnsupported`); the Language number stays unused.
+//!
+//! The registry tests pin the reserved numbers so density cannot silently
+//! absorb them.
 
 use crate::diag::{DiagnosticClass, Severity};
 
@@ -75,8 +87,6 @@ pub enum DiagId {
     FeatureNotImplemented,
     /// More than one base class on a class declaration.
     MultipleBaseClasses,
-    /// `_extern`/`_import` misused without a system-symbol label.
-    ExpectSystemLabel,
     /// `import` is not needed in this compile mode.
     ImportNotNeeded,
     /// Data-heap global initialization in AOT mode.
@@ -189,6 +199,9 @@ pub enum DiagId {
     ExeUnsupported,
     /// `offset()` in a constant expression is not supported.
     ConstOffsetUnsupported,
+    /// Recursive-construct nesting exceeded the compiler's implementation
+    /// limit (stack-overflow guard).
+    NestingTooDeep,
 }
 
 // One table defines each diagnostic's stable code, class, severity, message,
@@ -220,8 +233,10 @@ macro_rules! diagnostics {
                 match self { $( Self::$variant => Severity::$sev, )* }
             }
 
-            /// The original, informative diagnostic message (no placeholders;
-            /// location is appended by the renderer).
+            /// The original, informative diagnostic message. `{}` placeholders
+            /// are filled left-to-right from the diagnostic's arguments (surplus
+            /// placeholders stay literal); the location is appended by the
+            /// renderer, never baked into the message.
             #[must_use]
             pub const fn message(self) -> &'static str {
                 match self { $( Self::$variant => $msg, )* }
@@ -289,9 +304,9 @@ diagnostics! {
     MultipleBaseClasses => code 15, class Language, severity Error,
         message "a class can have at most one base class",
         condition "more than one base class on a class declaration";
-    ExpectSystemLabel => code 16, class Language, severity Error,
-        message "_extern/_import requires a system-symbol label",
-        condition "_extern/_import misused";
+    // Language code 16 (`ExpectSystemLabel`) is retired — it duplicated the
+    // emitted `ExpectedSystemSymbol` (code 57) condition; the number stays
+    // reserved and unused.
     ImportNotNeeded => code 17, class Language, severity Error,
         message "import is not needed in this compile mode",
         condition "import used in JIT mode";
@@ -324,7 +339,7 @@ diagnostics! {
         condition "duplicate goto label";
     LabelAtGlobalScope => code 27, class Language, severity Error,
         message "label is not allowed at global scope",
-        condition "global label inside function asm";
+        condition "label declared outside a function body";
     UndefinedLabel => code 28, class Language, severity Error,
         message "goto target label is undefined",
         condition "goto to a missing label";
@@ -450,6 +465,9 @@ diagnostics! {
     ConstOffsetUnsupported => code 5, class Compiler, severity Error,
         message "offset() in a constant expression is not supported",
         condition "offset() inside a constant expression (implementation limitation)";
+    NestingTooDeep => code 6, class Compiler, severity Error,
+        message "nesting too deep in {} (limit {})",
+        condition "recursive construct nesting exceeded the compiler implementation limit";
     // Code 33 keeps its number from the original catalogue placement;
     // the condition was never emitted, so no `HC-D033` code ever became
     // externally visible. Static unions are a language construct this
@@ -477,11 +495,14 @@ mod tests {
         let n = codes.len();
         codes.dedup();
         assert_eq!(codes.len(), n, "duplicate Language code");
-        // Dense from 1, except deliberately reserved numbers: code 33
-        // moved to the Compiler class (`StaticUnionUnsupported` — an
-        // implementation limitation, not a language restriction) and its
-        // number stays unused in the Language class.
-        const RESERVED_LANGUAGE_CODES: &[u16] = &[33];
+        // Dense from 1, except deliberately reserved numbers:
+        // - code 16 (`ExpectSystemLabel`) is **retired**: it duplicated the
+        //   condition of `ExpectedSystemSymbol` (code 57, the emitted one).
+        //   Retired codes keep their number — never reassigned, never reused.
+        // - code 33 moved to the Compiler class (`StaticUnionUnsupported` —
+        //   an implementation limitation, not a language restriction); its
+        //   number stays unused in the Language class.
+        const RESERVED_LANGUAGE_CODES: &[u16] = &[16, 33];
         let max = *codes.last().expect("non-empty Language class");
         let expected: Vec<u16> = (1..=max)
             .filter(|c| !RESERVED_LANGUAGE_CODES.contains(c))

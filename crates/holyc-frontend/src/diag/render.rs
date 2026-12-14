@@ -52,8 +52,13 @@ pub fn render_human(d: &Diagnostic, file_names: &[&str]) -> String {
 }
 
 /// Renders one diagnostic as a compact JSON object with deterministic key
-/// order: `class`, `id`, `severity`, `message`, then `file`, `line`, `col`
-/// when a span is present.
+/// order: `class`, `id`, `severity`, `message`, `args` (when the diagnostic
+/// carries arguments), then `file`, `line`, `col` when a span is present.
+///
+/// Every argument is preserved — no information available in the
+/// human-readable rendering (which appends unfilled placeholders) is lost
+/// here: `args` is an array in argument order, each entry a one-key object
+/// `{"text": …}` or `{"int": …}` preserving the argument's type.
 ///
 /// Strings are escaped minimally (`\"`, `\\`, `\n`, `\r`, `\t`, and other
 /// control characters as `\uXXXX`).
@@ -65,6 +70,10 @@ pub fn render_json(d: &Diagnostic, file_names: &[&str]) -> String {
         json_field("severity", d.severity().as_str()),
         json_field("message", d.id.message()),
     ];
+    if !d.args.is_empty() {
+        let args: Vec<String> = d.args.iter().map(json_arg).collect();
+        fields.push(format!("\"args\":[{}]", args.join(",")));
+    }
     if let Some(span) = d.span {
         fields.push(json_field("file", file_name(span.file, file_names)));
         fields.push(format!("\"line\":{}", span.start.line));
@@ -121,7 +130,24 @@ fn json_field(key: &str, value: &str) -> String {
     out.push('"');
     out.push_str(key);
     out.push_str("\":\"");
-    for c in value.chars() {
+    push_escaped(&mut out, value);
+    out.push('"');
+    out
+}
+
+/// One template argument as a one-key JSON object; the argument's type is
+/// preserved (`text` vs `int`).
+fn json_arg(arg: &Arg) -> String {
+    match arg {
+        Arg::Text(t) => format!("{{{}}}", json_field("text", t)),
+        Arg::Int(i) => format!("{{\"int\":{i}}}"),
+    }
+}
+
+/// Appends `s` with minimal JSON escaping (quotes, backslash, the common
+/// control characters, and any remaining control character as `\uXXXX`).
+fn push_escaped(out: &mut String, s: &str) {
+    for c in s.chars() {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -134,6 +160,4 @@ fn json_field(key: &str, value: &str) -> String {
             c => out.push(c),
         }
     }
-    out.push('"');
-    out
 }

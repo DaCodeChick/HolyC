@@ -33,6 +33,7 @@ status      = "active"               # active | deferred | advisory
 expect_exit = 1                      # expected process/run exit status
 source      = "fixtures/t09.hc"      # required for kind = unit|diag (manifest-dir relative)
 expect_diag = ["HC-D021"]            # diag: exact ordered IDs; unit: optional
+expect_diag_spans = ["10:3"]         # optional: exact ordered `<line>:<col>` span starts (`-` = no span)
 command     = ["/bin/echo", "hi"]    # required for kind = "command"
 expect_stdout = "hi\n"               # command: optional; escapes \n \r \t \" \\
 ```
@@ -49,6 +50,14 @@ Rules:
   list. A clean fixture therefore uses `expect_exit = 0`.
 - `kind = "diag"` is the same plus a **required** `expect_diag`; it pins the
   exact diagnostic conditions, IDs and order.
+- `expect_diag_spans` (optional for `unit`/`diag`) pins the exact ordered
+  `<line>:<col>` span starts of the diagnostics (`-` for a diagnostic
+  without a span) — the span half of the identity/condition/severity/span
+  assertion requirement (`docs/03` §5). Diagnostic *condition* and
+  *severity* are determined by the diagnostic ID through the registry
+  (`crates/holyc-frontend/src/diag/ids.rs`), whose consistency (unique
+  codes, non-empty conditions, class/severity mapping) is asserted by the
+  frontend test suite.
 - `kind = "command"` spawns an external command (harness self-tests).
 - The remaining corpus kinds (`run`, `bytes`, `advisory`, `differential`,
   `layout`, `arch-gated`) map to runner modes that arrive with M2+; at M1 they

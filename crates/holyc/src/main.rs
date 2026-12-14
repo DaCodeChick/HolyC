@@ -2,8 +2,9 @@
 //! `holyc` binary — CLI driver entry point.
 //!
 //! M1 surface: `--parse-only` runs the lexer + parser fast lane
-//! (`docs/03` §4) and renders diagnostics. The compilation pipeline modes
-//! stay honestly unavailable until their milestones.
+//! (`docs/03` §4) and renders diagnostics (human-readable by default,
+//! `--json` for the deterministic JSON form). The compilation pipeline
+//! modes stay honestly unavailable until their milestones.
 
 use std::process::ExitCode;
 
@@ -17,6 +18,7 @@ fn usage(mut out: impl FnMut(&str)) {
     out("");
     out("options:");
     out("  --parse-only        lex + parse only (M1 fast lane; no codegen yet)");
+    out("  --json              render diagnostics as a JSON array (with --parse-only)");
     out("  --dialect <d>       holyC | zealc (default: .zc → zealc, else holyC)");
     out("  -V, --version       print version and exit");
     out("  -h, --help          print this help and exit");
@@ -26,6 +28,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     let mut parse_only = false;
+    let mut json = false;
     let mut dialect: Option<Dialect> = None;
     let mut input: Option<String> = None;
 
@@ -41,6 +44,7 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             "--parse-only" => parse_only = true,
+            "--json" => json = true,
             "--dialect" => match it.next().as_deref() {
                 Some("holyC") | Some("holyc") => dialect = Some(Dialect::HolyC),
                 Some("zealc") | Some("zeal_c") => dialect = Some(Dialect::ZealC),
@@ -93,8 +97,15 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    for d in &run.diagnostics {
-        eprintln!("{d}");
+    if json {
+        // JSON diagnostics on stdout; the exit status still reflects
+        // error severity. Arguments are preserved without loss versus the
+        // human-readable form (F9).
+        println!("{}", run.diagnostics_json);
+    } else {
+        for d in &run.diagnostics {
+            eprintln!("{d}");
+        }
     }
     ExitCode::from(run.exit_code() as u8)
 }

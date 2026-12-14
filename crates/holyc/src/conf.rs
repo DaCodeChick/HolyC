@@ -28,6 +28,7 @@
 //! expect_stdout = "hi\n"             # optional; \n \" \\ escapes
 //! source      = "fixtures/x.hc"      # required for kind = unit|diag (manifest-dir relative)
 //! expect_diag = ["HC-D044"]          # diag: exact ordered IDs; unit: optional
+//! expect_diag_spans = ["3:1", "-"]   # optional: exact ordered `<line>:<col>` span starts (`-` = no span)
 //! ```
 //!
 //! Lines starting with `#` are comments. Unknown keys are an error (the
@@ -86,6 +87,11 @@ pub struct Manifest {
     pub source: String,
     /// Expected diagnostic IDs in emission order (required for `diag`).
     pub expect_diag: Vec<String>,
+    /// Expected diagnostic span starts in emission order (`<line>:<col>`;
+    /// `-` for a diagnostic without a span). Optional for `unit`/`diag`;
+    /// when present it must match exactly (the span half of the conformance
+    /// assertion requirement, `docs/03` §5).
+    pub expect_diag_spans: Vec<String>,
     /// Source path (for report provenance).
     pub path: String,
 }
@@ -146,6 +152,7 @@ pub fn parse_manifest(path: &Path) -> Result<Manifest, ManifestError> {
     let mut expect_stdout = None;
     let mut source = None;
     let mut expect_diag = None;
+    let mut expect_diag_spans = None;
 
     for (i, raw) in text.lines().enumerate() {
         let line = raw.trim();
@@ -194,6 +201,9 @@ pub fn parse_manifest(path: &Path) -> Result<Manifest, ManifestError> {
             }
             "source" => source = Some(parse_string(&p, line_no, value)?),
             "expect_diag" => expect_diag = Some(parse_string_array(&p, line_no, value)?),
+            "expect_diag_spans" => {
+                expect_diag_spans = Some(parse_string_array(&p, line_no, value)?)
+            }
             other => {
                 return Err(ManifestError::Parse {
                     path: p.clone(),
@@ -234,6 +244,7 @@ pub fn parse_manifest(path: &Path) -> Result<Manifest, ManifestError> {
         expect_stdout,
         source: source.unwrap_or_default(),
         expect_diag: expect_diag.unwrap_or_default(),
+        expect_diag_spans: expect_diag_spans.unwrap_or_default(),
         path: p,
     })
 }
@@ -355,7 +366,7 @@ pub fn run_manifest(m: &Manifest, parse_only: bool) -> Outcome {
     }
     if m.kind != "command" {
         return Outcome::Skipped(format!(
-            "kind {:?} requires compiler milestones (M2+); M1 executes kind = \"command\" and kind = \"unit\"/\"diag\" (with --parse-only)",
+            "kind {:?} requires the compiler pipeline (roadmap M3+); M1 executes kind = \"command\" and kind = \"unit\"/\"diag\" (with --parse-only)",
             m.kind
         ));
     }
@@ -434,6 +445,12 @@ fn run_parse_manifest(m: &Manifest) -> Outcome {
         failures.push(format!(
             "diag: expected {:?}, got {:?}",
             m.expect_diag, run.diag_ids
+        ));
+    }
+    if !m.expect_diag_spans.is_empty() && run.diag_spans != m.expect_diag_spans {
+        failures.push(format!(
+            "diag spans: expected {:?}, got {:?}",
+            m.expect_diag_spans, run.diag_spans
         ));
     }
     if failures.is_empty() {

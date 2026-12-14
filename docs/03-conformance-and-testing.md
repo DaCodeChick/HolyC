@@ -72,9 +72,10 @@ corpus's ⚠ marker in metadata.
 ## 4. Harness design **[P]**
 
 - **Manifest**: one TOML file per test (or a directory of small manifests)
-  — *M0 note*: the implemented skeleton parses a strict, documented subset
+  — *M1 status*: the implemented harness parses a strict, documented subset
   of this schema with a purpose-built reader (no TOML dependency; adopting
-  one is an open decision). Runner: `holyc-conformance` binary; compiler
+  one is an open decision) and executes `command`, `unit`, and `diag`
+  manifests in-process. Runner: `holyc-conformance` binary; compiler
   modes refuse to run before their milestone instead of faking results
   (`conformance/README.md`):
   `{ id, dialect: holyC|zealc|both, source, kind, targets: [x86_64|aarch64|any],
@@ -102,10 +103,20 @@ corpus's ⚠ marker in metadata.
   messages are original and informative (AGENTS.md, Design principles);
   historical reference wording and citations live in `research/`, not in the
   test or in `src/`.
-- Rejection tests mirror acceptance tests: e.g. `dft` is *not* accepted
-  source spelling (keyword id 24 is `default`); `#define` function-macro form
-  is rejected; ternary/`continue`/bit-fields/F32 are rejected or documented
-  per HC-LEX/HC-TYP.
+- Rejection tests mirror acceptance tests: the function-macro `#define` form
+  is rejected; ternary/bit-fields/F32 are rejected per HC-LEX/HC-TYP.
+  `dft` and `continue` are *not* rejections: neither is a keyword in the
+  reference (`default` is keyword 24; there is no `continue` keyword —
+  HC-STM-01), so both are ordinary identifiers and must be **accepted as
+  such** (`dft:` parses as a label; `continue;` as an expression statement).
+  These are keyword-absence tests, not rejection tests.
+- Error-reporting policy: the parser latches at the first error (all parse
+  levels unwind while the latch is set). The **lexer is the documented
+  exception**: lexical conditions are per-instance — each offending literal
+  or constant-expression identifier is reported, and a single run may carry
+  several lexer diagnostics in source order. Conformance `expect_diag`
+  lists pin the exact ordered list, so the exception is observable and
+  tested, not incidental.
 - **Permissiveness tests (fidelity, not laxity):** the reference silently
   accepts forms other toolchains reject — asm "will not report certain
   invalid forms" (`Doc/Asm.DD`), `%o` discarded silently, type mismatches

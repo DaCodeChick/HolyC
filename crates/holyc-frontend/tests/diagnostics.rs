@@ -78,3 +78,114 @@ fn json_array_render() {
     assert!(j.ends_with("}]"), "{j}");
     assert_eq!(j.matches("\"class\":\"D\"").count(), 2);
 }
+
+/// F9: JSON output preserves diagnostic arguments without information loss
+/// relative to the human-readable output — every argument (text and
+/// integer) appears in the JSON `args` array in order, correctly escaped
+/// and deterministically serialized.
+#[test]
+fn json_preserves_arguments() {
+    // Text argument: the undefined-identifier name.
+    let d = Diagnostic::new(
+        DiagId::UndefinedIdentifier,
+        Some(span()),
+        vec![Arg::Text("MY_NAME".into())],
+    );
+    let j = render_json(&d, &["t.hc"]);
+    assert!(j.contains("\"args\":[{\"text\":\"MY_NAME\"}]"), "{j}");
+    // The human form must carry the same information.
+    let h = render_human(&d, &["t.hc"]);
+    assert!(h.contains("MY_NAME"), "{h}");
+    // Integer argument: the nesting context + limit pair.
+    let d = Diagnostic::new(
+        DiagId::NestingTooDeep,
+        Some(span()),
+        vec![Arg::Text("expression".into()), Arg::Int(128)],
+    );
+    let j = render_json(&d, &["t.hc"]);
+    assert!(
+        j.contains("\"args\":[{\"text\":\"expression\"},{\"int\":128}]"),
+        "{j}"
+    );
+    // Determinism: repeated renders are byte-identical.
+    assert_eq!(j, render_json(&d, &["t.hc"]));
+    // No arguments: the `args` key is omitted (not an empty array).
+    let d = Diagnostic::new(DiagId::MissingSwitchEnd, Some(span()), Vec::new());
+    assert!(!render_json(&d, &["t.hc"]).contains("\"args\""));
+}
+
+/// F9: argument escaping — quotes, backslashes, and control characters in
+/// argument text survive a JSON round-trip exactly.
+#[test]
+fn json_argument_escaping() {
+    let tricky = "a\"b\\c\n\u{7f}";
+    let d = Diagnostic::new(
+        DiagId::UndefinedIdentifier,
+        Some(span()),
+        vec![Arg::Text(tricky.into())],
+    );
+    let j = render_json(&d, &["t.hc"]);
+    // The escaped forms appear verbatim in the output.
+    assert!(j.contains("a\\\"b\\\\c\\n"), "{j}");
+    // Round-trip: extract the text value and compare.
+    let key = "{\"text\":\"";
+    let start = j.find(key).expect("text arg") + key.len();
+    let rest = &j[start..];
+    let end = rest.find("\"}]").expect("closing");
+    let decoded = rest[..end]
+        .replace("\\\\", "\u{0}")
+        .replace("\\\"", "\"")
+        .replace("\\n", "\n")
+        .replace('\u{0}', "\\");
+    assert_eq!(decoded, tricky);
+    // The human form carries the same argument text (appended form).
+    let h = render_human(&d, &["t.hc"]);
+    assert!(h.contains(tricky), "{h}");
+}
+
+/// F9 end-to-end: a lexer include-file failure renders in JSON with its
+/// argument (the resolved target name) intact.
+#[test]
+fn json_include_failure_keeps_arguments() {
+    use holyc_frontend::dialect::CompilerOptions;
+    use holyc_frontend::lexer::Lexer;
+    let mut lx = Lexer::new(CompilerOptions::default());
+    lx.set_file_reader(Box::new(|_| None));
+    lx.push_str_source("main.hc", "#include \"nope\"\n");
+    let _: Vec<_> = lx.token_names().collect();
+    let j = render_json_array(lx.diagnostics(), &["main.hc"]);
+    assert!(j.contains("\"id\":\"HC-C001\""), "{j}");
+    assert!(j.contains("\"args\":[{\"text\":\"nope.HC\"}]"), "{j}");
+    // Human form carries the same argument.
+    let h = render_human(&lx.diagnostics()[0], &["main.hc"]);
+    assert!(h.contains("nope.HC"), "{h}");
+}
+
+/// Lexer-side exception to single-error reporting: the parser latches at
+/// the first error, but the lexer records *every* condition instance it
+/// encounters (constant-expression errors are recoverable; lexical errors
+/// continue past the offending literal). A single run therefore may carry
+/// multiple lexer diagnostics — conformance manifests pin the exact
+/// ordered list (`docs/03` §5).
+#[test]
+fn lexer_reports_multiple_errors() {
+    use holyc_frontend::dialect::CompilerOptions;
+    use holyc_frontend::lexer::Lexer;
+    let mut lx = Lexer::new(CompilerOptions::default());
+    lx.push_str_source(
+        "t.hc",
+        "#if NOPE1\n1\n#endif\n#if NOPE2\n2\n#endif\n'aaaaaaaaaa'\n",
+    );
+    let _: Vec<_> = lx.token_names().collect();
+    let ids: Vec<_> = lx.diagnostics().iter().map(|d| d.id).collect();
+    assert_eq!(
+        ids,
+        [
+            DiagId::UndefinedIdentifier,
+            DiagId::UndefinedIdentifier,
+            DiagId::CharConstTooLong,
+        ],
+        "each condition instance must be reported, in order"
+    );
+    assert_eq!(lx.error_count(), 3);
+}

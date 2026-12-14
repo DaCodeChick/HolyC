@@ -53,6 +53,21 @@ struct Frame {
 pub struct SourceStack {
     files: Vec<SourceFile>,
     frames: Vec<Frame>,
+    /// Position of the character most recently returned by [`SourceStack::read_char`]
+    /// (pushback-served reads report the pushback's recorded position). This is
+    /// what [`SourceStack::pushback`] records for the character it stores, so a
+    /// pushed-back character — including a newline, whose read already advanced
+    /// the frame's line counter — re-surfaces at its true source position.
+    last_read: Option<Position>,
+    /// Where the input ended: the file and position of the last frame when the
+    /// stack drained. Position bookkeeping after the final pop (the EOF token's
+    /// span) would otherwise have no frame to read from.
+    drained: Option<(FileId, Position)>,
+    /// End position of the most recently popped frame, with its file: the
+    /// position just past that frame's last character. A token whose
+    /// terminator was read from an outer frame (its own frame popped mid-scan)
+    /// uses this to keep its span inside the file holding the token's text.
+    last_pop: Option<(FileId, Position)>,
 }
 
 impl SourceStack {
@@ -88,14 +103,13 @@ impl SourceStack {
         });
     }
 
-    /// Pops the top frame (reference `LexFilePop`); returns whether a frame
-    /// was popped.
+    /// Pops the top frame; returns whether a frame was popped.
     pub fn pop_frame(&mut self) -> bool {
         self.frames.pop().is_some()
     }
 
-    /// Number of frames currently on the stack (reference: the include
-    /// stack length; `LexFilePush` starts `file_idx` at -1 → empty = -1).
+    /// Number of frames currently on the stack (the include stack depth;
+    /// zero when no file is being read).
     #[must_use]
     pub fn depth(&self) -> usize {
         self.frames.len()
@@ -149,11 +163,42 @@ impl SourceStack {
         self.position_raw()
     }
 
-    /// [`Self::position`] as a [`Position`].
+    /// [`Self::position`] as a [`Position`]. With an empty stack this is the
+    /// position where the input drained ([`Self::drained_location`]), or
+    /// `{ line: 0, col: 1 }` for a never-populated stack.
     #[must_use]
     pub fn position_pos(&self) -> Position {
+        if let Some((_, pos)) = self.drained {
+            return pos;
+        }
         let (line, col) = self.position_raw();
         Position { line, col }
+    }
+
+    /// Position of the character most recently returned by [`Self::read_char`]
+    /// (the position [`Self::pushback`] records for it).
+    #[must_use]
+    pub fn last_read_pos(&self) -> Option<Position> {
+        self.last_read
+    }
+
+    /// The recorded end of the most recently popped frame, when it belongs to
+    /// `file`.
+    ///
+    /// Used to close spans whose terminating character was read from an outer
+    /// frame: the token's text lives in the popped frame, so its exclusive end
+    /// is that frame's end, not the outer frame's current position.
+    #[must_use]
+    pub fn last_pop_end(&self, file: FileId) -> Option<Position> {
+        self.last_pop.filter(|(f, _)| *f == file).map(|(_, p)| p)
+    }
+
+    /// Where the input drained: the file and end position of the last frame
+    /// popped to empty the stack, `None` while frames remain or none were
+    /// ever pushed.
+    #[must_use]
+    pub const fn drained_location(&self) -> Option<(FileId, Position)> {
+        self.drained
     }
 
     /// Position of the character most recently pushed back, or the current
@@ -177,8 +222,17 @@ impl SourceStack {
         }
     }
 
-    /// Reads the next byte, honoring pushback; `0x00` signals EOF (both the
-    /// reference's byte-0 EOF and end-of-stack).
+    /// Position of the byte at `cursor` within a frame's line state (the
+    /// position of the character the frame's next file read returns).
+    const fn cursor_pos(line: u32, cursor: usize, line_start: usize) -> Position {
+        Position {
+            line,
+            col: (cursor.saturating_sub(line_start) + 1) as u32,
+        }
+    }
+
+    /// Reads the next byte, honoring pushback; `0x00` signals EOF (both a
+    /// 0x00 byte in the input and end-of-stack).
     ///
     /// Pops frames when a file is exhausted, as on `#include` return; a
     /// fully drained stack yields `0x00`.
@@ -187,7 +241,10 @@ impl SourceStack {
             let Some(frame) = self.frames.last_mut() else {
                 return 0;
             };
-            if let Some((b, _)) = frame.pushback.take() {
+            if let Some((b, pos)) = frame.pushback.take() {
+                // The pushback carries the character's true position (see
+                // `pushback`); record it as the last read.
+                self.last_read = Some(pos);
                 return b;
             }
             // Field-level lookup keeps the frame borrow disjoint from the
@@ -200,13 +257,22 @@ impl SourceStack {
                 .map(|f| f.text[frame.cursor]);
             let Some(b) = next else {
                 // End of this file: pop back to the includer. A single
-                // remaining frame also pops cleanly and yields EOF.
+                // remaining frame also pops cleanly and yields EOF; the
+                // drained position is recorded so EOF-token spans resolve.
+                let end = Self::cursor_pos(frame.line, frame.cursor, frame.line_start);
+                let file = frame.file;
+                self.last_pop = Some((file, end));
                 self.frames.pop();
                 if self.frames.is_empty() {
+                    self.drained = Some((file, end));
                     return 0;
                 }
                 continue;
             };
+            // Record the character's position *before* the cursor and line
+            // counter advance (a '\n' read bumps the line, so the position
+            // computed afterwards would be wrong).
+            self.last_read = Some(Self::cursor_pos(frame.line, frame.cursor, frame.line_start));
             frame.cursor += 1;
             if b == b'\n' {
                 frame.line += 1;
@@ -218,18 +284,20 @@ impl SourceStack {
 
     /// Pushes one byte back into the top frame.
     ///
-    /// Only one byte of pushback exists; pushing twice overwrites. With no
-    /// frames on the stack the byte is dropped (nothing can re-read it).
+    /// The recorded re-read position is that of the character most recently
+    /// returned by [`Self::read_char`] (which is what callers push back), so
+    /// the character re-surfaces at its true position — including a newline
+    /// or a character read after a frame pop. Only one byte of pushback
+    /// exists; pushing twice overwrites. With no frames on the stack the byte
+    /// is dropped (nothing can re-read it).
     pub fn pushback(&mut self, b: u8) {
-        // The pushed-back character sits one position before the cursor;
-        // record where it will be re-read from.
-        let pos = match self.frames.last() {
-            Some(f) => Position {
-                line: f.line,
-                col: f.cursor.saturating_sub(f.line_start).max(1) as u32,
-            },
-            None => return,
-        };
+        let Some(f) = self.frames.last() else { return };
+        // Defensive fallback for a push without a preceding read: the
+        // character would sit one position before the cursor.
+        let pos = self.last_read.unwrap_or_else(|| Position {
+            line: f.line,
+            col: f.cursor.saturating_sub(f.line_start).max(1) as u32,
+        });
         if let Some(f) = self.frames.last_mut() {
             f.pushback = Some((b, pos));
         }
@@ -257,6 +325,48 @@ impl SourceStack {
             .map_or(0, |f| f.text.len())
     }
 
+    /// Byte offset of a source position within a registered file.
+    ///
+    /// Inverse of [`crate::lexer::position_of`]: lines are counted by `\n`,
+    /// columns count bytes. Returns `None` when `line` is past the end of the
+    /// file; an out-of-range column clamps to the line start.
+    #[must_use]
+    pub fn byte_offset_of(&self, file: FileId, pos: Position) -> Option<usize> {
+        let text = self.file_text(file);
+        let col = usize::try_from(pos.col)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(1);
+        if pos.line == 1 {
+            return Some(col.min(text.len()));
+        }
+        // Walk to the start of `pos.line`: the byte after the last `\n`
+        // before it.
+        let mut line = 1;
+        let mut prev_nl: Option<usize> = None;
+        for (i, &b) in text.iter().enumerate() {
+            if line == pos.line {
+                break;
+            }
+            if b == b'\n' {
+                line += 1;
+                prev_nl = Some(i);
+            }
+        }
+        if line != pos.line {
+            return None;
+        }
+        let start = prev_nl.map_or(0, |p| p + 1);
+        Some(start.saturating_add(col).min(text.len()))
+    }
+
+    /// The byte at a source position, if the position resolves within the
+    /// file's content.
+    #[must_use]
+    pub fn char_at(&self, file: FileId, pos: Position) -> Option<u8> {
+        let text = self.file_text(file);
+        text.get(self.byte_offset_of(file, pos)?).copied()
+    }
+
     /// Content of a registered file (for span-accurate diagnostics tooling
     /// and tests).
     #[must_use]
@@ -267,8 +377,7 @@ impl SourceStack {
     }
 
     /// Resolves an `#include` name against the directory of the frame that
-    /// issued the include (reference: `FileNameAbs` relative to the current
-    /// `Cd` directory; M1 models file-relative resolution only).
+    /// issued the include (M1 models file-relative resolution only).
     ///
     /// Returns `None` when no frame is active (include from the root input
     /// with no directory context resolves against the plain name).
@@ -343,7 +452,7 @@ mod tests {
         assert_eq!(s.read_char(), b'y');
     }
 
-    /// A 0x00 byte acts as EOF mid-file (reference `case 0:`).
+    /// A 0x00 byte acts as EOF mid-file.
     #[test]
     fn nul_is_eof() {
         let mut s = SourceStack::new();

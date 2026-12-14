@@ -9,3 +9,6 @@ status = "active"
 source = "fixtures/t15-one-base.hc"
 expect_exit = 1
 expect_diag = ["HC-D015"]
+# Span assertion (F8): the second base is rejected at the comma separating
+# the bases — line 13, column 12.
+expect_diag_spans = ["13:12"]

@@ -2,14 +2,15 @@
 
 Evidence tags: **[S]** corpus-derived, **[P]** proposed plan/decision,
 **[V]** verify-at-M0. Milestone gates reference corpus IDs defined in
-`03-conformance-and-testing.md` §2. Nothing here is started; this document is
-the plan of record for review.
+`03-conformance-and-testing.md` §2. M0 and M1 are implemented (see the
+per-milestone notes below and `research/notes/`); the remaining milestones
+are the plan of record for review.
 
 ## 1. Milestone overview
 
 | M | Name | Scope in one line | Primary gates |
 |---|------|-------------------|---------------|
-| M0 | Foundations | workspace, licenses, CI, diagnostics skeleton, harness skeleton, backend verification | V1–V7 closed ✅ 2026-12-12 (PROCEED); CI green pending |
+| M0 | Foundations | workspace, licenses, CI, diagnostics skeleton, harness skeleton, backend verification | V1–V7 closed ✅ 2026-12-12 (PROCEED); CI workflow in place (`.github/workflows/ci.yml`; unexecuted on GitHub — standing item, `m0-implementation.md` §12) |
 | M1 | Lexer & parser (HolyC) | tokens, directives, full grammar with quirks → AST | HC-LEX-01…31 golden; parser snapshots |
 | M2 | Semantic analysis | scopes, permissive types, layout, functions, diagnostics registry | HC-TYP/HC-FUN/HC-EXP (semantics)/HC-ERR; 82-condition triggers |
 | M3 | MIR + JIT (x86-64 **and AArch64**) | lowering, const-eval, Cranelift JIT, host ABI, top-level init execution | T1–T7 subset + T24, HC-EXP-16a execution, HC-STM basic execution — both targets |
@@ -48,9 +49,11 @@ both pipelines); M8 last.
    for each condition's stable code (`HC-D###` language / `HC-C###`
    compiler), governance class, severity, and original message — replacing the
    historical verbatim-message catalog, the `original_message` escape hatch,
-   and hand-maintained numeric constants. 69 conditions are catalogued (63
-   language + 6 compiler; static unions reclassified as an implementation
-   limitation, `HC-C033`); conformance asserts diagnostic
+   and hand-maintained numeric constants. 69 conditions are catalogued (62
+   language + 7 compiler after the M1 audit-remediation pass: the duplicated
+   system-label condition `HC-D016` was retired — code 16 stays reserved —
+   and `HC-C006` `nesting too deep` was added; static unions are reclassified
+   as an implementation limitation, `HC-C033`); conformance asserts diagnostic
    identity/condition/severity/span, never reference wording. Each rejection
    is classified as a language restriction or an implementation limitation.
    Remaining runtime messages land with M2 sema. See
@@ -95,10 +98,12 @@ x86-64 cross and s390x BE), conditional on PIC (`01` §13.8 item 8).**
 > Done and verified: the diagnostics redesign (typed `DiagId` registry, own
 > messages, identity-based conformance — see
 > `research/notes/m1-corrective-pass.md`) and the governance-doc updates.
-> Remaining, recorded there with design and open decisions: the data-carrying
-> `TokenKind` refactor, the AST idiomatic-Rust audit, and the inline
-> reference-citation cleanup of production comments (the parser module doc is
-> already rewritten).
+> The independent M1 acceptance audit and its remediation are recorded in
+> `research/notes/m1-audit-remediation.md`. Remaining, recorded there with
+> design and open decisions: the data-carrying `TokenKind` refactor (done —
+> see the remediation record), the AST idiomatic-Rust audit, and the inline
+> reference-citation cleanup of production comments (done in the remediation
+> pass).
 
 **Scope:** lexer with char bitmaps, literals (decimal/hex/binary, char
 constants, strings with documented escapes), nested `/* */` comments,
@@ -117,8 +122,10 @@ stream stack** (`01` §13.1, for deferred `#exe`).
 
 **Gates:** HC-LEX-01…31 golden token-stream tests; parser snapshot suite
 (one fixture per grammar quirk, each citing its HC-* ID); rejection tests
-(`dft` spelling, ternary, `continue`, bit fields, F32, function-macro
-`#define`).
+(ternary, bit fields, F32, function-macro `#define`); keyword-absence tests
+(`dft` and `continue` are ordinary identifiers, not keywords — accepted as
+such, never *rejected*: `dft:` parses as a label, `continue;` as an
+expression statement).
 **Exit:** all M1 gates green; AST covers every `Demo/*.HC`-shaped snippet in
 the corpus (used as parse smoke fixtures, original rewrites only).
 **Risks:** directive/lookahead quirk fidelity — mitigated by keeping the
@@ -142,7 +149,9 @@ HC-TYP-18, `lastclass` metadata recorded — type names retained per `01`
 `GetRBP`, `GetRFlags`, `SetRFlags` — F24, HC-FUN-22); top-level statement
 collection into the synthetic init block (F19); duplicate-label detection;
 pointer-star count enforcement via `DialectSpec`
-(`PTR_STARS_NUM`); full 82-condition diagnostic registry wired to parse
+(`PTR_STARS_NUM`) — ✅ landed at M1 (the parser's type-declarator path
+enforces the `DialectSpec` value; only the semantic *type* interactions
+remain for M2); full 82-condition diagnostic registry wired to parse
 sites; `no_warn` scoping; warning/error counts → exit status; diagnostic
 classes D/C/R/T per `01` §9.
 
@@ -252,7 +261,9 @@ assumptions, mismatches investigated against corpus.
 ### M6 — ZealC dialect  **[P]**
 
 **Scope:** `DialectSpec` wiring: extensions (`ZC`, `DD`; module ext deferred),
-`PTR_STARS_NUM` 3, `PopCount` builtin (instruction via capability table,
+ZealC `PTR_STARS_NUM` 3 behavior (the constant already lives in
+`DialectSpec::zeal_c()` and the parser enforces it at M1; M6 covers the
+message/behavior deltas), `PopCount` builtin (instruction via capability table,
 software fallback in runtime — U4: no CPUID gating, semantics unconditional);
 `--decimal-only` option (lexing fallback behavior exactly per the ZC-DIFF-03
 trace: `0xFF` → `TK_I64 0` then identifier); ZealC diagnostic templates
