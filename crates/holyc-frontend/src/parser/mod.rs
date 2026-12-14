@@ -164,6 +164,20 @@ pub struct Parser<'a> {
     /// [`crate::dialect::CompilerOptions::max_nesting_depth`] raises a
     /// C-class diagnostic instead of overflowing the stack.
     nest: Cell<usize>,
+    /// Structural depth of the most recently constructed (or argument-list)
+    /// expression — the bookkeeping behind the AST structural-depth bound.
+    ///
+    /// Invariant: whenever an expression-parsing function returns `Some(e)`,
+    /// this field equals the structural depth of `e` (leaves are 1; a
+    /// wrapper node is 1 + max(children); argument lists leave the maximum
+    /// depth of their element expressions, 0 when empty). The value starts
+    /// at 0 and is maintained incrementally at every construction site in
+    /// O(1) — never by re-traversing a subtree — so the bounded-depth check
+    /// at [`Parser::construct`] costs nothing per node. Exceeding
+    /// [`crate::dialect::CompilerOptions::max_ast_depth`] raises the
+    /// C-class `AstDepthExceeded` diagnostic *before* the over-deep node is
+    /// constructed; see [`Parser::construct`].
+    expr_depth: usize,
     /// Class/union names declared so far in this unit. Used to
     /// disambiguate `Ident * ...` (pointer declaration vs. multiplication)
     /// until cross-unit type resolution lands; see [`Parser::is_type_name`].
@@ -184,6 +198,7 @@ impl<'a> Parser<'a> {
             pending_asm: false,
             last_span: Span::point(FileId(0), Position { line: 1, col: 1 }),
             nest: Cell::new(0),
+            expr_depth: 0,
             declared_types: Vec::new(),
         }
     }
@@ -300,6 +315,37 @@ impl<'a> Parser<'a> {
     /// [`Parser::nest_enter`]).
     fn nest_leave(&mut self) {
         self.nest.set(self.nest.get() - 1);
+    }
+
+    /// Bounds-checks and records the structural depth of an expression node
+    /// about to be constructed, maintaining the [`Parser::expr_depth`]
+    /// invariant. Returns `false` — having recorded the C-class
+    /// `AstDepthExceeded` diagnostic — when `depth` exceeds
+    /// [`crate::dialect::CompilerOptions::max_ast_depth`]; the caller must
+    /// then unwind *without constructing the node*, so a tree deeper than
+    /// the limit never exists (recursive destruction, cloning, comparison,
+    /// and `Debug` formatting of parser-produced trees are therefore all
+    /// bounded by the same limit).
+    ///
+    /// This guard is distinct from the [`Parser::nest_enter`] recursion
+    /// guard: the recursion guard bounds how deep the parser *calls* go,
+    /// while this guard bounds how deep the *tree* gets — the iterative
+    /// binary/postfix levels recurse O(1) per term yet build O(N)-deep
+    /// left-deep trees, which only this guard bounds.
+    fn construct(&mut self, context: &str, depth: usize) -> bool {
+        let limit = self.lx.opts().max_ast_depth;
+        if depth > limit {
+            self.err_with(
+                DiagId::AstDepthExceeded,
+                vec![
+                    crate::diag::Arg::Text(context.to_string()),
+                    crate::diag::Arg::Int(i64::try_from(limit).unwrap_or(i64::MAX)),
+                ],
+            );
+            return false;
+        }
+        self.expr_depth = depth;
+        true
     }
 
     /// Current token is the given punctuation (not yet consumed).
@@ -658,14 +704,22 @@ impl<'a> Parser<'a> {
             {
                 fmt = self.parse_expr()?;
             }
+            let mut fmt_depth = self.expr_depth;
             let mut args = Vec::new();
+            let mut args_depth = 0usize;
             while self.eat_p(Punct::Comma) {
                 let astart = self.last_span;
                 let e = self.parse_expr()?;
+                args_depth = args_depth.max(self.expr_depth);
                 args.push(Arg {
                     expr: Some(e),
                     span: self.last_span_of(&astart),
                 });
+            }
+            fmt_depth = fmt_depth.max(args_depth);
+            let depth = fmt_depth + 1;
+            if !self.construct("implicit call", depth) {
+                return None;
             }
             let end = self.last_span;
             Expr::ImplicitCall {
@@ -1608,7 +1662,7 @@ impl<'a> Parser<'a> {
         }
         if self.peek_kw() == Some(Keyword::LastClass) {
             let t = self.tok();
-            return Some(Some(Expr::Ident(Self::ident_from(&t)?)));
+            return Some(Some(self.leaf(Expr::Ident(Self::ident_from(&t)?))));
         }
         Some(Some(self.parse_expr()?))
     }
@@ -1636,6 +1690,7 @@ impl<'a> Parser<'a> {
         }
         let open = self.tok(); // '{'
         let mut items = Vec::new();
+        let mut max_depth = 0usize;
         loop {
             if self.failed {
                 return None;
@@ -1649,6 +1704,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             items.push(self.parse_init()?);
+            max_depth = max_depth.max(self.expr_depth);
             if self.eat_p(Punct::Comma) {
                 continue;
             }
@@ -1656,6 +1712,10 @@ impl<'a> Parser<'a> {
             break;
         }
         let end = self.last_span;
+        let depth = max_depth + 1;
+        if !self.construct("initializer", depth) {
+            return None;
+        }
         Some(Expr::InitList {
             items,
             span: Span {
@@ -2058,6 +2118,7 @@ impl<'a> Parser<'a> {
     fn parse_assign_inner(&mut self) -> Option<Expr> {
         let s0 = self.peek_ref().span;
         let lhs = self.parse_or_or()?;
+        let lhs_depth = self.expr_depth;
         let op = match &self.peek_ref().kind {
             TokenKind::Punct(p) => match Self::assign_op(*p) {
                 Some(op) => op,
@@ -2067,6 +2128,10 @@ impl<'a> Parser<'a> {
         };
         let _ = self.tok();
         let value = self.parse_assign()?;
+        let depth = lhs_depth.max(self.expr_depth) + 1;
+        if !self.construct("assignment", depth) {
+            return None;
+        }
         Some(Expr::Assign {
             op,
             target: Box::new(lhs),
@@ -2093,22 +2158,22 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `||` (PREC_OR_OR).
+    /// The `||` precedence level.
     fn parse_or_or(&mut self) -> Option<Expr> {
         self.parse_binary_level(&[Punct::OrOr], BinOp::OrOr, Self::parse_xor_xor)
     }
 
-    /// `^^` (PREC_XOR_XOR).
+    /// The `^^` precedence level.
     fn parse_xor_xor(&mut self) -> Option<Expr> {
         self.parse_binary_level(&[Punct::XorXor], BinOp::XorXor, Self::parse_and_and)
     }
 
-    /// `&&` (PREC_AND_AND).
+    /// The `&&` precedence level.
     fn parse_and_and(&mut self) -> Option<Expr> {
         self.parse_binary_level(&[Punct::AndAnd], BinOp::AndAnd, Self::parse_cmp2)
     }
 
-    /// `==`/`!=` (PREC_CMP2).
+    /// The `==`/`!=` precedence level.
     fn parse_cmp2(&mut self) -> Option<Expr> {
         self.parse_binary_level(
             &[Punct::EquEqu, Punct::NotEqu],
@@ -2117,7 +2182,7 @@ impl<'a> Parser<'a> {
         )
     }
 
-    /// `<`/`>`/`<=`/`>=` (PREC_CMP).
+    /// The `<`/`>`/`<=`/`>=` precedence level.
     fn parse_cmp(&mut self) -> Option<Expr> {
         self.parse_binary_level(
             &[
@@ -2131,27 +2196,27 @@ impl<'a> Parser<'a> {
         )
     }
 
-    /// `+`/`-` (PREC_ADD).
+    /// The `+`/`-` precedence level.
     fn parse_add(&mut self) -> Option<Expr> {
         self.parse_binary_level(&[Punct::Plus, Punct::Minus], BinOp::Add, Self::parse_pipe)
     }
 
-    /// `|` (PREC_OR — *tighter* than `+`, a HolyC divergence from C).
+    /// The `|` precedence level — *tighter* than `+`, a HolyC divergence from C.
     fn parse_pipe(&mut self) -> Option<Expr> {
         self.parse_binary_level(&[Punct::Pipe], BinOp::Or, Self::parse_caret)
     }
 
-    /// `^` (PREC_XOR).
+    /// The `^` precedence level.
     fn parse_caret(&mut self) -> Option<Expr> {
         self.parse_binary_level(&[Punct::Caret], BinOp::Xor, Self::parse_amp)
     }
 
-    /// `&` (PREC_AND).
+    /// The `&` precedence level.
     fn parse_amp(&mut self) -> Option<Expr> {
         self.parse_binary_level(&[Punct::Amp], BinOp::BitAnd, Self::parse_mul)
     }
 
-    /// `*`/`/`/`%` (PREC_MUL).
+    /// The `*`/`/`/`%` precedence level.
     fn parse_mul(&mut self) -> Option<Expr> {
         self.parse_binary_level(
             &[Punct::Star, Punct::Slash, Punct::Percent],
@@ -2172,10 +2237,14 @@ impl<'a> Parser<'a> {
         r
     }
 
-    /// The unguarded shift/power-level body.
+    /// The unguarded shift/power-level body. Like
+    /// [`Parser::parse_binary_level`], the left-associative shifts fold
+    /// iteratively into a left-deep tree whose depth is checked at every
+    /// wrap against [`crate::dialect::CompilerOptions::max_ast_depth`].
     fn parse_shift_inner(&mut self) -> Option<Expr> {
         let s0 = self.peek_ref().span;
         let mut lhs = self.parse_unary()?;
+        let mut lhs_depth = self.expr_depth;
         loop {
             if self.failed {
                 return None;
@@ -2184,6 +2253,10 @@ impl<'a> Parser<'a> {
                 TokenKind::Punct(Punct::Shl) => {
                     let _ = self.tok();
                     let rhs = self.parse_unary()?;
+                    let depth = lhs_depth.max(self.expr_depth) + 1;
+                    if !self.construct("shift", depth) {
+                        return None;
+                    }
                     Expr::Binary {
                         op: BinOp::Shl,
                         lhs: Box::new(lhs),
@@ -2194,6 +2267,10 @@ impl<'a> Parser<'a> {
                 TokenKind::Punct(Punct::Shr) => {
                     let _ = self.tok();
                     let rhs = self.parse_unary()?;
+                    let depth = lhs_depth.max(self.expr_depth) + 1;
+                    if !self.construct("shift", depth) {
+                        return None;
+                    }
                     Expr::Binary {
                         op: BinOp::Shr,
                         lhs: Box::new(lhs),
@@ -2203,8 +2280,12 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Punct(Punct::Power) => {
                     let _ = self.tok();
-                    // Right-associative: recurse.
+                    // Right-associative: recurse (recursion-guarded).
                     let rhs = self.parse_shift()?;
+                    let depth = lhs_depth.max(self.expr_depth) + 1;
+                    if !self.construct("power", depth) {
+                        return None;
+                    }
                     Expr::Binary {
                         op: BinOp::Pow,
                         lhs: Box::new(lhs),
@@ -2215,13 +2296,17 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             lhs = node;
+            lhs_depth = self.expr_depth;
         }
         Some(lhs)
     }
 
     /// Generic left-associative binary level: parses `next` operands
     /// separated by any of `ops` (all producing `binop` — levels with
-    /// distinct operators refine via [`Parser::refine_binary`]).
+    /// distinct operators refine via [`Parser::refine_binary`]). The fold
+    /// is iterative, but each wrap deepens the left-deep AST by one; the
+    /// structural-depth bound is checked at every wrap so the tree never
+    /// exceeds [`crate::dialect::CompilerOptions::max_ast_depth`].
     fn parse_binary_level(
         &mut self,
         ops: &[Punct],
@@ -2230,6 +2315,7 @@ impl<'a> Parser<'a> {
     ) -> Option<Expr> {
         let s0 = self.peek_ref().span;
         let mut lhs = next(self)?;
+        let mut lhs_depth = self.expr_depth;
         loop {
             if self.failed {
                 return None;
@@ -2240,12 +2326,17 @@ impl<'a> Parser<'a> {
             };
             let _ = self.tok();
             let rhs = next(self)?;
+            let depth = lhs_depth.max(self.expr_depth) + 1;
+            if !self.construct("binary", depth) {
+                return None;
+            }
             lhs = Expr::Binary {
                 op: Self::binop_for(p).unwrap_or(binop),
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
                 span: self.expr_span(s0),
             };
+            lhs_depth = depth;
         }
         Some(lhs)
     }
@@ -2305,6 +2396,10 @@ impl<'a> Parser<'a> {
         };
         let _ = self.tok();
         let e = self.parse_unary()?;
+        let depth = self.expr_depth + 1;
+        if !self.construct("unary", depth) {
+            return None;
+        }
         Some(Expr::Unary {
             op,
             expr: Box::new(e),
@@ -2312,10 +2407,17 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Postfix modifiers (PREC_UNARY_POST): calls, casts, subscripts,
+    /// Postfix modifiers (the tightest level): calls, casts, subscripts,
     /// member access, `++`/`--`.
+    /// Postfix modifiers: calls, casts, subscripts, member access,
+    /// `++`/`--`. The loop is iterative, yet each wrap deepens the
+    /// left-deep AST by one; every wrap checks the new structural depth
+    /// against [`crate::dialect::CompilerOptions::max_ast_depth`] before
+    /// constructing, so chains of any source length cannot build an
+    /// unboundedly deep tree.
     fn parse_postfix(&mut self) -> Option<Expr> {
         let mut e = self.parse_primary()?;
+        let mut e_depth = self.expr_depth;
         loop {
             if self.failed {
                 return None;
@@ -2325,6 +2427,10 @@ impl<'a> Parser<'a> {
                 TokenKind::Punct(Punct::LParen) => {
                     // Cast vs call: syntactic in M1 (module docs).
                     if let Some(ty) = self.try_cast() {
+                        let depth = e_depth + 1;
+                        if !self.construct("cast", depth) {
+                            return None;
+                        }
                         e = Expr::Cast {
                             expr: Box::new(e),
                             ty,
@@ -2332,6 +2438,10 @@ impl<'a> Parser<'a> {
                         };
                     } else {
                         let args = self.parse_args()?;
+                        let depth = e_depth.max(self.expr_depth) + 1;
+                        if !self.construct("call", depth) {
+                            return None;
+                        }
                         e = Expr::Call {
                             callee: Box::new(e),
                             args,
@@ -2343,6 +2453,10 @@ impl<'a> Parser<'a> {
                     let _ = self.tok(); // '['
                     let index = self.parse_expr()?;
                     self.expect_p(Punct::RBrack, DiagId::MissingRBrack)?;
+                    let depth = e_depth.max(self.expr_depth) + 1;
+                    if !self.construct("subscript", depth) {
+                        return None;
+                    }
                     e = Expr::Index {
                         base: Box::new(e),
                         index: Box::new(index),
@@ -2352,6 +2466,10 @@ impl<'a> Parser<'a> {
                 TokenKind::Punct(Punct::Dot) => {
                     let _ = self.tok(); // '.'
                     let name = self.ident_tok()?;
+                    let depth = e_depth + 1;
+                    if !self.construct("member", depth) {
+                        return None;
+                    }
                     e = Expr::Member {
                         base: Box::new(e),
                         name: Self::ident_from(&name)?,
@@ -2362,6 +2480,10 @@ impl<'a> Parser<'a> {
                 TokenKind::Punct(Punct::Arrow) => {
                     let _ = self.tok(); // '->'
                     let name = self.ident_tok()?;
+                    let depth = e_depth + 1;
+                    if !self.construct("member", depth) {
+                        return None;
+                    }
                     e = Expr::Member {
                         base: Box::new(e),
                         name: Self::ident_from(&name)?,
@@ -2371,6 +2493,10 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Punct(Punct::PlusPlus) => {
                     let _ = self.tok();
+                    let depth = e_depth + 1;
+                    if !self.construct("postfix", depth) {
+                        return None;
+                    }
                     e = Expr::PostIncDec {
                         op: PostOp::Inc,
                         expr: Box::new(e),
@@ -2379,6 +2505,10 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Punct(Punct::MinusMinus) => {
                     let _ = self.tok();
+                    let depth = e_depth + 1;
+                    if !self.construct("postfix", depth) {
+                        return None;
+                    }
                     e = Expr::PostIncDec {
                         op: PostOp::Dec,
                         expr: Box::new(e),
@@ -2387,6 +2517,7 @@ impl<'a> Parser<'a> {
                 }
                 _ => break,
             }
+            e_depth = self.expr_depth;
         }
         Some(e)
     }
@@ -2442,10 +2573,17 @@ impl<'a> Parser<'a> {
 
     /// Call arguments: `(` [arg {`,` arg}] `)`. Empty slots (`None`)
     /// cover the default-argument call form `Test(,3);`.
+    ///
+    /// Per the [`Parser::expr_depth`] invariant, on return the field holds
+    /// the **maximum** structural depth of the argument expressions (0
+    /// when there are none), so the enclosing call node can bound its own
+    /// construction depth in O(1).
     fn parse_args(&mut self) -> Option<Vec<Arg>> {
         let open = self.tok(); // '('
         let mut args = Vec::new();
+        let mut max_depth = 0usize;
         if self.eat_p(Punct::RParen) {
+            self.expr_depth = max_depth;
             return Some(args);
         }
         loop {
@@ -2457,6 +2595,7 @@ impl<'a> Parser<'a> {
             } else {
                 Some(self.parse_expr()?)
             };
+            max_depth = max_depth.max(self.expr_depth);
             args.push(Arg {
                 expr,
                 span: self.expr_span(open.span),
@@ -2467,6 +2606,7 @@ impl<'a> Parser<'a> {
             self.expect_p(Punct::RParen, DiagId::MissingRParen)?;
             break;
         }
+        self.expr_depth = max_depth;
         Some(args)
     }
 
@@ -2490,8 +2630,8 @@ impl<'a> Parser<'a> {
         }
         let t = self.tok();
         match t.kind {
-            TokenKind::I64(v) => Some(Expr::Lit(ExprLit::Int(v))),
-            TokenKind::F64(v) => Some(Expr::Lit(ExprLit::Float(v))),
+            TokenKind::I64(v) => Some(self.leaf(Expr::Lit(ExprLit::Int(v)))),
+            TokenKind::F64(v) => Some(self.leaf(Expr::Lit(ExprLit::Float(v)))),
             TokenKind::Str(s) => {
                 // Adjacent string literals concatenate into one value.
                 // The lexer emits each `"…"` as its own token (the golden
@@ -2503,10 +2643,10 @@ impl<'a> Parser<'a> {
                     };
                     joined.push_str(&next);
                 }
-                Some(Expr::Lit(ExprLit::Str(joined.into())))
+                Some(self.leaf(Expr::Lit(ExprLit::Str(joined.into()))))
             }
-            TokenKind::CharConst(v) => Some(Expr::Lit(ExprLit::Char(v as i64))),
-            TokenKind::Punct(Punct::Dollar) => Some(Expr::Dollar { span: s0 }),
+            TokenKind::CharConst(v) => Some(self.leaf(Expr::Lit(ExprLit::Char(v as i64)))),
+            TokenKind::Punct(Punct::Dollar) => Some(self.leaf(Expr::Dollar { span: s0 })),
             TokenKind::Punct(Punct::LParen) => {
                 // Prefix typecast rejection: `(` followed by a built-in
                 // intrinsic type name is the forbidden prefix-cast form.
@@ -2520,6 +2660,8 @@ impl<'a> Parser<'a> {
                 }
                 let e = self.parse_expr()?;
                 self.expect_p(Punct::RParen, DiagId::MissingRParen)?;
+                // A parenthesized group adds no AST node: the operand's
+                // tracked depth passes through unchanged.
                 Some(e)
             }
             TokenKind::Ident(name) => {
@@ -2528,13 +2670,20 @@ impl<'a> Parser<'a> {
                         Keyword::SizeOf => self.parse_sizeof(s0),
                         Keyword::Offset => self.parse_offsetof(s0),
                         Keyword::Defined => self.parse_defined(s0),
-                        _ => Some(Expr::Ident(Ident { name, span: t.span })),
+                        _ => Some(self.leaf(Expr::Ident(Ident { name, span: t.span }))),
                     };
                 }
-                Some(Expr::Ident(Ident { name, span: t.span }))
+                Some(self.leaf(Expr::Ident(Ident { name, span: t.span })))
             }
             _ => None, // excluded by the admission check above
         }
+    }
+
+    /// Records a leaf expression (structural depth 1) per the
+    /// [`Parser::expr_depth`] invariant and returns it.
+    fn leaf(&mut self, e: Expr) -> Expr {
+        self.expr_depth = 1;
+        e
     }
 
     /// `sizeof` operand: consecutive `(`, identifier, `.member` chain,
@@ -2546,7 +2695,7 @@ impl<'a> Parser<'a> {
             j += 1;
         }
         let mut target = self.path_operand()?;
-        // `.member` chain.
+        // `.member` chain (each link deepens the path by one).
         while self.eat_p(Punct::Dot) {
             let m = match &self.peek_ref().kind {
                 TokenKind::Ident(_) => self.tok(),
@@ -2555,6 +2704,10 @@ impl<'a> Parser<'a> {
                     return None;
                 }
             };
+            let depth = self.expr_depth + 1;
+            if !self.construct("member path", depth) {
+                return None;
+            }
             target = Expr::Member {
                 base: Box::new(target),
                 name: Self::ident_from(&m)?,
@@ -2568,6 +2721,10 @@ impl<'a> Parser<'a> {
         }
         for _ in 0..j {
             self.expect_p(Punct::RParen, DiagId::MissingRParen)?;
+        }
+        let depth = self.expr_depth + 1;
+        if !self.construct("sizeof", depth) {
+            return None;
         }
         Some(Expr::SizeOf {
             target: Box::new(target),
@@ -2590,6 +2747,10 @@ impl<'a> Parser<'a> {
         }
         loop {
             let m = self.ident_tok()?;
+            let depth = self.expr_depth + 1;
+            if !self.construct("member path", depth) {
+                return None;
+            }
             target = Expr::Member {
                 base: Box::new(target),
                 name: Self::ident_from(&m)?,
@@ -2602,6 +2763,10 @@ impl<'a> Parser<'a> {
         }
         for _ in 0..j {
             self.expect_p(Punct::RParen, DiagId::MissingRParen)?;
+        }
+        let depth = self.expr_depth + 1;
+        if !self.construct("offset", depth) {
+            return None;
         }
         Some(Expr::Offset {
             target: Box::new(target),
@@ -2617,12 +2782,20 @@ impl<'a> Parser<'a> {
             return None;
         }
         let t = self.tok();
-        Some(Expr::Ident(Self::ident_from(&t)?))
+        Some(self.leaf(Expr::Ident(Self::ident_from(&t)?)))
     }
 
     /// `defined` subject: consecutive `(`, then *exactly one* token (a
     /// non-identifier folds to FALSE without error), then one `)` per
-    /// `(`. The keyword token itself is consumed by the caller.
+    /// `(`. In the parenthesis-free form the token **after** the subject
+    /// is additionally consumed and discarded — the reference
+    /// paren-counting behavior, which keeps this lane consistent with the
+    /// lexer's constant-expression evaluator (`eval_defined`). The
+    /// parenthesized form uses conventional balanced parentheses: this is
+    /// a deliberate project decision diverging from the reference's
+    /// extra-closing-paren accounting (recorded in
+    /// `research/notes/m1-audit-remediation.md`, second pass). The keyword
+    /// token itself is consumed by the caller.
     fn parse_defined(&mut self, s0: Span) -> Option<Expr> {
         let mut j = 0u32;
         while self.eat_p(Punct::LParen) {
@@ -2633,13 +2806,19 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(_) => Self::ident_from(&t),
             _ => None,
         };
+        if j == 0 {
+            // Parenthesis-free form: the reference consumes (and
+            // discards) the token following the subject; match it so
+            // both `defined` lanes account tokens identically.
+            let _ = self.tok();
+        }
         for _ in 0..j {
             self.expect_p(Punct::RParen, DiagId::MissingRParen)?;
         }
-        Some(Expr::Defined {
+        Some(self.leaf(Expr::Defined {
             name,
             span: self.expr_span(s0),
-        })
+        }))
     }
 }
 
@@ -2700,8 +2879,9 @@ mod tests {
 
     #[test]
     fn shifts_bind_tighter_than_add() {
-        // Shifts bind tighter than `+`: `i=i<<4+ch-'0'` parses as
-        // `(i=(i<<4)+ch-'0')` — the language's precedence quirk.
+        // Shifts bind tighter than `+` in HolyC: the accumulation in the
+        // assignment applies the digit *after* each shift (the language's
+        // documented precedence quirk; the input exercises it below).
         let u = unit_of("i=i<<4+ch-'0';");
         let Stmt::Expr { expr, .. } = one(&u) else {
             panic!("expected expr stmt")
@@ -3281,8 +3461,11 @@ mod tests {
             panic!()
         };
         assert_eq!(&*name.as_ref().unwrap().name, "X");
-        // Non-identifier subject: no error (folds FALSE in M2).
-        let u = unit_of("defined 5;");
+        // Non-identifier subject: no error (folds FALSE in M2). The
+        // parenthesis-free form consumes the token after the subject
+        // (recorded project decision — see `parse_defined`), so the
+        // fixture carries a filler token before the `;`.
+        let u = unit_of("defined 5 6;");
         let Stmt::Expr { expr, .. } = one(&u) else {
             panic!()
         };

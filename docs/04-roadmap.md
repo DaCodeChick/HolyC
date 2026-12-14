@@ -49,12 +49,14 @@ both pipelines); M8 last.
    for each condition's stable code (`HC-D###` language / `HC-C###`
    compiler), governance class, severity, and original message — replacing the
    historical verbatim-message catalog, the `original_message` escape hatch,
-   and hand-maintained numeric constants. 69 conditions are catalogued (62
-   language + 7 compiler after the M1 audit-remediation pass: the duplicated
-   system-label condition `HC-D016` was retired — code 16 stays reserved —
-   and `HC-C006` `nesting too deep` was added; static unions are reclassified
-   as an implementation limitation, `HC-C033`); conformance asserts diagnostic
-   identity/condition/severity/span, never reference wording. Each rejection
+   and hand-maintained numeric constants. 70 conditions are catalogued (62
+   language + 8 compiler after the M1 audit-remediation passes: the
+   duplicated system-label condition `HC-D016` was retired — code 16 stays
+   reserved — `HC-C006` `nesting too deep` and `HC-C007` `expression
+   structure too deep` (the AST structural-depth guard) were added; static
+   unions are reclassified as an implementation limitation, `HC-C033`);
+   conformance asserts diagnostic identity/condition/severity/span, never
+   reference wording. Each rejection
    is classified as a language restriction or an implementation limitation.
    Remaining runtime messages land with M2 sema. See
    `research/notes/m1-corrective-pass.md`.
@@ -132,6 +134,19 @@ the corpus (used as parse smoke fixtures, original rewrites only).
 facade's lookahead depth explicit and tested (HC-LEX citations).
 
 ### M2 — Semantic analysis  **[P]**
+
+> **AST structural-depth invariant (M2 requirement).** Every
+> parser-produced expression tree has bounded structural depth: the parser
+> enforces `CompilerOptions::max_ast_depth` (default 4096, `HC-C007`) at
+> construction time, including for the iteratively parsed binary/postfix
+> levels whose flat chains would otherwise build O(N)-deep left-deep trees.
+> Recursive sema traversals, transforms, clones, comparisons, and
+> formatting of parser-produced trees are stack-safe up to that limit — but
+> the limit is the *only* depth guarantee: consumers must not assume
+> unbounded structural depth (e.g. programmatically assembled trees) and
+> must bound or iterate their own recursion where embedder-assembled trees
+> can appear. See `parser/ast.rs` (`Expr` docs) and
+> `research/notes/m1-audit-remediation.md` (second pass).
 
 **Scope:** scopes & symbol tables (hash-table semantics documented; Rust
 HashMap internally — observables are the diagnostics, not the table

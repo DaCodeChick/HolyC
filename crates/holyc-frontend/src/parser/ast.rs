@@ -513,6 +513,25 @@ pub struct AsmBlock {
 }
 
 /// An expression.
+///
+/// # Structural-depth invariant (M2 requirement)
+///
+/// Every parser-produced [`Expr`] tree has a **bounded structural depth**:
+/// the parser enforces [`CompilerOptions::max_ast_depth`] at *construction*
+/// time (over-deep nodes are never built), tracking depth incrementally in
+/// O(1) per node — including for the iteratively parsed left-associative
+/// binary and postfix levels, whose flat chains would otherwise build
+/// O(N)-deep left-deep trees.
+///
+/// Consequence for downstream consumers (M2 sema, MIR lowering, anything
+/// that walks, transforms, clones, compares, or formats the AST): every
+/// recursively implemented consumer is stack-safe up to the configured
+/// limit, and the limit is the *only* depth guarantee — consumers must not
+/// assume unbounded structural depth (e.g. trees assembled programmatically
+/// outside the parser), and any consumer that may see embedder-assembled
+/// trees must bound or iterate its own recursion.
+///
+/// [`CompilerOptions::max_ast_depth`]: crate::dialect::CompilerOptions::max_ast_depth
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     /// Literal.
@@ -527,7 +546,14 @@ pub enum Expr {
     },
     /// `defined(X)` / `defined X` — all consecutive `(` are consumed,
     /// then *exactly one* token (non-identifier subjects fold to FALSE
-    /// without error), then one `)` per `(`.
+    /// without error); the parenthesis-free form additionally consumes
+    /// (and discards) the token after the subject, and the parenthesized
+    /// form uses conventional balanced parentheses — one `)` per `(`.
+    /// Both lanes (expression and constant-expression) account tokens
+    /// identically; the balanced-paren choice is a recorded project
+    /// decision diverging from the reference's extra-closing-paren
+    /// accounting (`research/notes/m1-audit-remediation.md`, second
+    /// pass).
     Defined {
         /// Subject name; `None` when the subject token was not an
         /// identifier (folds to FALSE in M2).

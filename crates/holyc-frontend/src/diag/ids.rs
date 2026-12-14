@@ -202,6 +202,13 @@ pub enum DiagId {
     /// Recursive-construct nesting exceeded the compiler's implementation
     /// limit (stack-overflow guard).
     NestingTooDeep,
+    /// The structural depth of a constructed expression tree exceeded the
+    /// compiler's implementation limit (destruction/recursion guard for the
+    /// AST — distinct from [`DiagId::NestingTooDeep`], which bounds the
+    /// parser's *recursion* depth; see [`CompilerOptions::max_ast_depth`]).
+    ///
+    /// [`CompilerOptions::max_ast_depth`]: crate::dialect::CompilerOptions::max_ast_depth
+    AstDepthExceeded,
 }
 
 // One table defines each diagnostic's stable code, class, severity, message,
@@ -468,6 +475,9 @@ diagnostics! {
     NestingTooDeep => code 6, class Compiler, severity Error,
         message "nesting too deep in {} (limit {})",
         condition "recursive construct nesting exceeded the compiler implementation limit";
+    AstDepthExceeded => code 7, class Compiler, severity Error,
+        message "expression structure too deep in {} (limit {})",
+        condition "expression tree structural depth exceeded the compiler implementation limit";
     // Code 33 keeps its number from the original catalogue placement;
     // the condition was never emitted, so no `HC-D033` code ever became
     // externally visible. Static unions are a language construct this

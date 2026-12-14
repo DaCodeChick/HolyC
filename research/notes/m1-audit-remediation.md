@@ -136,13 +136,20 @@ Past the limit a new C-class condition **`HC-C006` `nesting too deep in {}
 compile aborts gracefully. Counters are `Cell<usize>` with guard/unguard
 wrapper pairs containing no early returns, so depth unwinds on every return
 path. The binary-operator levels iterate (not recurse), so long *flat*
-expressions are unaffected.
+expressions use O(1) parser recursion.
 
-**Recursive AST traversal/destruction audit:** with parse depth bounded at
-the limit per nesting axis, AST depth is bounded by construction, so
-recursive `Drop`/traversal recursion is bounded at the same order — no
-unbounded destruction path remains for parser-produced trees. (Unbounded
-*input* no longer reaches the AST at all.)
+**Recursive AST traversal/destruction audit (first pass — corrected in the
+second pass):** ~~with parse depth bounded at the limit per nesting axis,
+AST depth is bounded by construction, so recursive `Drop`/traversal
+recursion is bounded at the same order — no unbounded destruction path
+remains for parser-produced trees.~~ **This claim was false.** The
+iterative binary/postfix levels build *left-deep* ASTs whose structural
+depth grows linearly with an unguarded flat chain, and derived recursive
+`Drop` overflowed the stack (reproduced: stack-overflow abort, exit 134,
+dbg and release, from ≈100k-term flat sums in debug). The second pass
+below adds the actual bound: `CompilerOptions::max_ast_depth` (default
+512, `HC-C007`), enforced at expression-construction time. See
+*Second pass — AST structural-depth bound*.
 
 Regression coverage: `crates/holyc-frontend/tests/nesting_bounds.rs` (new,
 5 tests) — generated cases per guarded context (unary chains, parentheses,
@@ -174,9 +181,12 @@ unreachable in its common form was found and corrected: the paren-counting
 loops in `eval_defined`/`eval_sizeof` tested for `LParen` via
 `peek_const_op`, which never returns it (parentheses are not constant
 operators) — so `#if sizeof(T)` misparsed. The loops now count against the
-peeked token directly, and `defined(X)`'s closing-paren accounting matches
-the language's paren-counting behavior (the token after the subject is the
-first closing paren; no extra `)` is required).
+peeked token directly, and `defined(X)`'s closing-paren accounting ~~matches
+the language's paren-counting behavior~~ uses conventional balanced
+parentheses — **corrected in the second pass:** the reference actually
+requires one *extra* `)` (see *Second pass — `defined()` token-accounting
+decision*); the balanced form is a recorded project decision that diverges
+from the reference, not a conformance match.
 
 Regression coverage: `token_spans.rs` asserts identity, severity, class,
 arguments, and exact spans for both conditions; `nesting_bounds.rs` covers
@@ -207,11 +217,15 @@ reference-internal symbol names (`CCF_*`, `LFSF_*`, `HTT_*`, `TK_*`, `KW_*`,
 reference fragments — the sweep informed but did not replace the read-through.
 
 Removed/rewritten: `LexFilePop`, `LexFilePush`/`file_idx`, `FileNameAbs`/
-`Cd`, `case 0:`, `LexSkipEol`, `sm_done`, `while (TRUE)`, `PREC_*`
-references, the quoted `i=i<<4+ch-'0'` fragment (the precedence *behavior*
-itself is kept as a language explanation), the quoted `"Invalid class at "`
-message fragment, `Missing ';' at` wording, and `ZealC-audit U5` pointers
-replaced by the language fact (`default` is keyword 24).
+`Cd`, `case 0:`, `LexSkipEol`, `sm_done`, `while (TRUE)`, ~~`PREC_*`
+references, the quoted `i=i<<4+ch-'0'` fragment~~ (**corrected in the
+second pass:** the first pass removed only one of several `PREC_*` doc
+citations and only one instance of the quoted fragment; the remainder —
+two quoted fragments in `lexer/mod.rs` and eleven `PREC_*` inline doc
+citations in `parser/mod.rs` — were removed in the second pass, see
+*Second pass — residual reference citations*), the quoted `"Invalid class
+at "` message fragment, `Missing ';' at` wording, and `ZealC-audit U5`
+pointers replaced by the language fact (`default` is keyword 24).
 
 Preserved per the rule: language explanations, conformance identifiers
 (`HC-LEX-*`, `HC-STM-*`), pointers to `research/` documents (the approved
@@ -351,13 +365,174 @@ diagnostic. Covered by `nesting_bounds.rs::auditor_probes_at_original_depths`.
   way before the `defined` check); resolving `defined` against the *define*
   table rather than the token stream is an M2 semantics decision, recorded
   here, not changed at M1.
-- Parser-side `defined X` (paren-less form) does not consume the token after
+- ~~Parser-side `defined X` (paren-less form) does not consume the token after
   the subject the way the constant-expression evaluator does; the form has
   no corpus usage and changing the parser's token accounting at M1 would
-  perturb snapshot artifacts — recorded, deferred.
+  perturb snapshot artifacts — recorded, deferred.~~ **Resolved in the
+  second pass:** the parser lane now matches the constant-expression lane
+  (the reference's post-subject consumption); see *Second pass —
+  `defined()` token-accounting decision*.
 - The T11 fixture omits both the do-body `;` and the trailing `;`; the
   reported diagnostic is the first (do-body terminator). The manifest pins
   the actual span and documents this.
 - Per-path exact nesting-limit calibration is intentionally not asserted
   (implementation detail); success-below/past-limit boundaries are
   conservative instead.
+
+---
+
+# Second remediation pass (acceptance-verification follow-up)
+
+**Date:** 2026-12-14
+**Target:** the targeted M1 acceptance verification of commit `9a9aa8e`
+(this record's first pass). The verification confirmed F1, F2, F4 (core
+identities), F5, F7, F8, F9 and all additional observations, and reported
+one blocking residual defect (unbounded AST structural depth), two record
+corrections (F6 residual citations; the `defined()` paren-accounting
+claim), and one latent-invariant observation (stale drained position).
+This pass resolves all of them. Changes are uncommitted working-tree
+modifications for owner review; M2 is **not** started; the reference
+repositories remain strictly read-only (consulted, never modified).
+
+## Second pass — AST structural-depth bound (the blocking residual)
+
+**Defect (confirmed by the verifier, both profiles):** parser recursion
+limits do not bound the *structural* depth of iteratively constructed
+ASTs. The binary-operator levels and the postfix loop parse iteratively
+but build left-deep trees: a 200 000-term flat sum parses in O(1)
+recursion and then aborts the process (stack overflow, exit 134) during
+derived recursive `Drop`. Reproduced at 100 000 terms (debug) through
+5 000 000 (release), and for `x[0]`×1 000 000 and `.m`×200 000 chains;
+lldb pinned the crash frames to `core::ptr::drop_glue::<Expr>` ↔
+`drop_glue::<Box<Expr>>`.
+
+**Correction:** a separate, conservative implementation limit
+`CompilerOptions::max_ast_depth` (default **512**) bounds the structural
+depth of expression trees, reported with the new C-class condition
+**`HC-C007` `expression structure too deep in {} (limit {})`** (context +
+limit arguments), *distinct from* `HC-C006` (parser recursion depth):
+
+- enforced **at construction time** — `Parser::construct` checks the new
+  node's depth *before* the node is built, so an over-deep tree never
+  exists;
+- covers **every expression construction path**: left-associative binary
+  levels (`parse_binary_level`), the shift/power level, assignment,
+  unary, the postfix loop (calls, casts, subscripts, member access,
+  postfix `++`/`--`), implicit-call statements, initializer lists, and
+  the `sizeof`/`offset` member-path wrappers;
+- tracked **incrementally in O(1) per node** via the `Parser::expr_depth`
+  invariant (returned expressions leave their depth in the field; folds
+  keep the running left-depth; argument lists leave the maximum element
+  depth) — no subtree is ever re-traversed, no quadratic behavior;
+- associativity, evaluation order, spans, and semantics are untouched
+  within the limit; the limit is a compiler-class implementation
+  limitation, never a language rule;
+- the default is calibrated against the *heaviest recursive consumer*
+  (derived `Clone`/`Debug` in debug builds measure ≈1.6 KiB per level —
+  overflow threshold measured between 1 200 and 1 400 levels on a 2 MiB
+  stack), keeping 512 levels under the smallest thread stack any
+  supported platform guarantees (1 MiB, the Windows main thread — the
+  same floor `max_nesting_depth` uses). No custom `Drop`, unsafe code,
+  enlarged stacks, or arena migration was introduced.
+
+**Consequence (M2 requirement, recorded in `docs/04-roadmap.md` and the
+`parser/ast.rs` `Expr` docs):** every parser-produced tree — and every
+tree derived from one — has bounded structural depth, so recursive
+destruction, cloning, comparison, formatting, and traversal are
+stack-safe up to the limit. The limit is the *only* depth guarantee; M2
+consumers must not assume unbounded structural depth and must bound or
+iterate their own recursion where embedder-assembled trees can appear.
+
+Regression coverage: `crates/holyc-frontend/tests/ast_depth.rs` (new,
+5 tests) — the auditor's crash probes at ≥200 000 terms (binary, shift,
+subscript, member; plus a deep call chain) terminate with the bounded
+diagnostic; mixed binary+postfix shapes terminate gracefully; below-limit
+inputs (400-term sums, 400-link member/subscript chains, 100-deep
+initializers) compile cleanly; a 512-deep tree (exactly at the limit)
+survives clone, comparison, `Debug` formatting, and destruction **on a
+2 MiB-stack thread**; depth does not accumulate across statements.
+`nesting_bounds.rs::flat_expressions_are_ast_depth_bounded` replaces the
+first pass's `flat_expressions_are_not_nesting` (whose premise — flat
+chains unaffected by any bound — was the false claim): below-limit flat
+sums are clean, past-limit sums report `HC-C007`, and the
+constant-expression lane (no AST) stays clean at 5 000 terms. All probes
+verified in **debug and release** (`cargo test` and
+`cargo test --release`, both green); the CLI probes (200 000 / 5 000 000
+terms, 1M subscript, 200k member) exit 1 with `HC-C007` instantly in both
+profiles, and `--json` carries the context and limit arguments.
+
+## Second pass — `defined()` token-accounting decision
+
+**Decision (project, recorded here per AGENTS.md "Restrictions are
+classified"):** `defined(X)` in both the expression lane and the
+constant-expression lane uses **conventional balanced parentheses** — one
+`)` per `(`. This **diverges from the reference**, whose accounting
+(TempleOS `Compiler/PrsExp.HC` `PrsUnaryTerm` `KW_DEFINED` case; ZealOS
+`Compiler/ParseExp.ZC` same) consumes one additional token after the
+subject and therefore requires one extra `)` — the reference rejects
+`#if defined(X)` and requires `defined(X))`. The first pass's record
+wrongly characterized the implementation as matching "the language's
+paren-counting behavior"; that claim is corrected above and in the code
+comments. The divergence is deliberate (the reference's accounting is an
+apparent off-by-one with no corpus usage in either direction) and is
+*recorded as a divergence*, not claimed as conformance.
+
+**Consistency correction:** the parenthesis-free form now consumes the
+token after the subject in **both** lanes — the reference behavior — so
+the parser lane (`parse_defined`) and the constant-expression evaluator
+(`eval_defined`) account tokens identically (the first pass had deferred
+this; the deferral is superseded). Semantic resolution of the subject
+against the define table remains an M2 decision (unchanged limitation,
+recorded above and verified reference-faithful: the reference lexer
+expands `#define` bodies at scan time, `CCF_NO_DEFINES` applies only to
+`#ifdef`/`#ifndef` subjects).
+
+Regression coverage: `crates/holyc-frontend/tests/defined.rs` (new,
+10 tests) — balanced parentheses in both lanes, missing closing
+parenthesis (same `MissingRParen` identity in both lanes), surplus
+closing parenthesis (graceful, no panic), parenthesis-free
+post-subject consumption in both lanes, non-identifier subjects; the
+`defined_quirk` unit test updated for the new consumption rule.
+
+## Second pass — residual reference citations
+
+Completed what the first pass's F6 list claimed but had not executed:
+the two quoted reference-implementation fragments in
+`lexer/mod.rs` (hex/binary accumulation comments) rewritten as language
+explanations without the quoted source, and all eleven `PREC_*` inline
+doc citations in `parser/mod.rs` replaced with plain precedence-level
+descriptions. The precedence *behaviors* and the test inputs exercising
+them are unchanged; the actual changed source was re-read before
+claiming completion (zero `PREC_` occurrences and zero quoted fragments
+remain in production sources).
+
+## Second pass — source-stack hardening
+
+`SourceStack::drained` (the drained input location backing EOF-token
+spans) is now cleared by `push_frame`: a stale drain position from a
+previous stack generation could in principle surface through
+`position_pos()`/`eof_token()` after an embedder push→drain→push
+sequence. No reachable defect existed at the first pass (every
+`read_char` returning 0 refreshes `drained`; a mid-frame NUL pops the
+frame), but the invariant was implicit; it is now explicit. Regression:
+`source.rs::drained_cleared_on_push_after_drain` (unit) pins the
+clear-and-refresh lifecycle.
+
+## Second-pass acceptance results
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo test --workspace` (debug) | **244 passed, 0 failed** (baseline: 227) |
+| `cargo test --workspace --release` | **244 passed, 0 failed** |
+| `cargo clippy --workspace --all-targets -- -D warnings` | clean |
+| `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` | clean |
+| `holyc-conformance --parse-only conformance/holyc` | 9 passed / 0 failed |
+| `holyc-conformance conformance/selftest` | 3 passed, 1 skipped (Deferred) |
+| CLI crash probes (200k/5M terms, 1M subscript, 200k member) | `HC-C007`, exit 1, instant, both profiles |
+| CLI `--json` for `HC-C007` | context + limit arguments preserved, valid JSON |
+| `scripts/check-final-newline.sh` | ok |
+
+The registry is now **62 language + 8 compiler** conditions (70 total);
+`docs/04-roadmap.md` carries the reconciled counts and the M2
+structural-depth requirement.

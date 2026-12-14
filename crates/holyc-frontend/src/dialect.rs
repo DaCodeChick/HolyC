@@ -136,6 +136,35 @@ pub struct CompilerOptions {
     /// bound applies to the lexer's conditional-directive dispatch and
     /// constant-expression evaluation.
     pub max_nesting_depth: usize,
+    /// Maximum *structural* depth of a constructed expression tree before a
+    /// compiler diagnostic aborts the compile (an implementation limitation,
+    /// not a language rule).
+    ///
+    /// This bound is **distinct from [`Self::max_nesting_depth`]**: the
+    /// nesting guard bounds the parser's *recursion* depth, while this guard
+    /// bounds the *depth of the AST itself*. The binary-operator levels and
+    /// the postfix loop parse *iteratively* — a flat 200 000-term sum uses
+    /// O(1) parser recursion — yet builds a left-deep tree whose derived
+    /// recursive `Drop`/`Clone`/comparison/`Debug` recursion is linear in
+    /// the chain length. This limit is enforced **at construction time**
+    /// (before an over-deep node is built), tracked incrementally in O(1)
+    /// per node without subtree traversal, so every parser-produced tree
+    /// (and every tree derived from one) has bounded structural depth and
+    /// every recursive consumer of the AST stays within stack bounds.
+    ///
+    /// The default is chosen conservatively against the largest recursive
+    /// per-node stack frame any consumer may use: the derived `Clone`/`Debug`
+    /// recursions of a debug build measure ≈1.6 KiB per level (overflow
+    /// threshold measured between 1 200 and 1 400 levels on a 2 MiB stack),
+    /// so 512 levels keep even the worst consumer under the smallest thread
+    /// stack any supported platform guarantees (1 MiB, the Windows main
+    /// thread) — the same floor [`Self::max_nesting_depth`] is calibrated
+    /// against. Recursive `Drop` frames are far smaller (≈0.2 KiB/level),
+    /// and the parse-only lane never formats or clones trees. Embedders may
+    /// raise the limit, but only with a stack guarantee sized for the
+    /// heaviest recursive consumer they run (≈1.6 KiB per level in debug
+    /// builds).
+    pub max_ast_depth: usize,
 }
 
 impl Default for CompilerOptions {
@@ -147,6 +176,7 @@ impl Default for CompilerOptions {
             max_include_depth: 64,
             max_define_depth: 256,
             max_nesting_depth: 128,
+            max_ast_depth: 512,
         }
     }
 }
@@ -182,6 +212,12 @@ mod tests {
     #[test]
     fn nesting_depth_default() {
         assert_eq!(CompilerOptions::default().max_nesting_depth, 128);
+    }
+
+    /// The AST structural-depth guard defaults to the documented bound.
+    #[test]
+    fn ast_depth_default() {
+        assert_eq!(CompilerOptions::default().max_ast_depth, 512);
     }
 
     /// ZealC spec constants differ only where §4 catalogues them.

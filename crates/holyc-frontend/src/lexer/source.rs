@@ -90,8 +90,12 @@ impl SourceStack {
     /// Pushes a frame reading `file` from offset 0 (`#include` semantics).
     ///
     /// A pending pushback belongs to the *previous* frame and stays with
-    /// it: it re-surfaces when this frame is exhausted.
+    /// it: it re-surfaces when this frame is exhausted. Any recorded
+    /// drained location is cleared: it described the *previous* stack's
+    /// end, and a new frame makes it stale (post-drain bookkeeping must
+    /// not attribute positions to the old input).
     pub fn push_frame(&mut self, file: FileId, from_define: bool, depth: usize) {
+        self.drained = None;
         self.frames.push(Frame {
             file,
             cursor: 0,
@@ -461,6 +465,40 @@ mod tests {
         assert_eq!(s.read_char(), b'a');
         assert_eq!(s.read_char(), b'b');
         assert_eq!(s.read_char(), 0);
+    }
+
+    /// A source-stack reuse sequence (push → drain → push) clears the
+    /// stale drained location: after draining `a`, pushing `b` must not
+    /// leave `a`'s end recorded as the drain point — only reading `b` to
+    /// its end records `b`'s end.
+    #[test]
+    fn drained_cleared_on_push_after_drain() {
+        let mut s = SourceStack::new();
+        let a = s.add_file("a.hc", b"1;".to_vec());
+        let b = s.add_file("b.hc", b"42;".to_vec());
+        s.push_frame(a, false, 0);
+        while s.read_char() != 0 {}
+        assert_eq!(
+            s.drained_location(),
+            Some((a, Position { line: 1, col: 3 })),
+            "drain records a's end"
+        );
+        // Reuse: a new frame after the drain.
+        s.push_frame(b, false, 0);
+        assert_eq!(
+            s.drained_location(),
+            None,
+            "the drained location must not survive into the new stack generation"
+        );
+        assert_eq!(s.read_char(), b'4');
+        assert_eq!(s.read_char(), b'2');
+        assert_eq!(s.read_char(), b';');
+        assert_eq!(s.read_char(), 0);
+        assert_eq!(
+            s.drained_location(),
+            Some((b, Position { line: 1, col: 4 })),
+            "draining b records b's end"
+        );
     }
 
     /// `ext_dft` appends only when the basename has no dot.

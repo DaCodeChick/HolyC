@@ -607,8 +607,9 @@ impl Lexer {
                     } else {
                         i64::from(c - b'A') + 10
                     };
-                    // Reference: `i=i<<4+ch-'0'` — `<<` binds tighter than
-                    // `+` in HolyC, i.e. `(i<<4)+d`.
+                    // Precedence quirk: `<<` binds tighter than `+` in
+                    // HolyC, so the accumulation is `(i<<4)+d`, not
+                    // `i<<(4+d)` (the digit is added *after* the shift).
                     i = (i << 4).wrapping_add(d);
                 } else {
                     // The pushed-back character is the **uppercased** one
@@ -628,7 +629,8 @@ impl Lexer {
                 if c == b'0' {
                     i <<= 1;
                 } else if c == b'1' {
-                    // Reference: `i=i<<1+1` = `(i<<1)+1`.
+                    // Same quirk as the hex branch: the increment applies
+                    // after the shift, `(i<<1)+1`.
                     i = (i << 1) + 1;
                 } else {
                     if c != 0 {
@@ -1904,12 +1906,21 @@ impl Lexer {
         }
     }
 
-    /// `defined` / `defined(X)` / `defined X` — the language's
-    /// paren-counting behavior: with no opening paren, the token after the
-    /// name is consumed unconditionally (and discarded); with opening
-    /// parens, the token after the subject is the first closing paren and
-    /// the counting validates one `)` per opening paren — there is no extra
-    /// required `)` for `defined(X)`.
+    /// `defined` / `defined(X)` / `defined X` — token accounting per the
+    /// project's recorded decisions (`research/notes/m1-audit-remediation.md`,
+    /// second pass):
+    ///
+    /// - Parenthesis-free form: the token after the name is consumed
+    ///   unconditionally (and discarded) — the reference paren-counting
+    ///   behavior, matched by the parser lane's `parse_defined`.
+    /// - Parenthesized form: conventional **balanced** parentheses — the
+    ///   token after the subject is the first closing paren and the
+    ///   counting validates one `)` per opening paren. This is a
+    ///   deliberate project decision **diverging from the reference**, whose
+    ///   accounting consumes one extra token after the subject and
+    ///   therefore requires one additional `)` (the reference accepts
+    ///   `defined(X))` and rejects `defined(X)` here). The divergence is
+    ///   recorded, not claimed as reference equivalence.
     fn eval_defined(&mut self) -> Option<ConstVal> {
         let mut parens = 0;
         // LParen is not a constant operator, so this counts directly against

@@ -257,13 +257,34 @@ fn counters_unwind_between_inputs() {
     assert!(diags.is_empty(), "{:?}", diags);
 }
 
-/// No false positives on long *flat* expressions: the binary-operator
-/// levels iterate rather than recurse, so a 5 000-term sum — far past the
-/// nesting limit in token count — compiles cleanly on both sides.
+/// Long *flat* expressions: the binary-operator levels parse iteratively
+/// (no parser recursion per term), but each fold wrap deepens the AST by
+/// one — so a flat chain is bounded by the *structural-depth* guard
+/// (`AstDepthExceeded`), not by the recursion guard. Below the AST limit
+/// (`CompilerOptions::max_ast_depth`, default 512) a 400-term sum
+/// compiles cleanly; past it the chain terminates with the C-class
+/// diagnostic. The lexer's constant-expression lane builds no AST, so its
+/// flat 5 000-term sum stays clean.
 #[test]
-fn flat_expressions_are_not_nesting() {
-    let diags = parse_run(&format!("I64 x = {}1;", "1+".repeat(5_000)));
-    assert!(diags.is_empty(), "parser: {:?}", diags);
+fn flat_expressions_are_ast_depth_bounded() {
+    let diags = parse_run(&format!("I64 x = {}1;", "1+".repeat(400)));
+    assert!(diags.is_empty(), "parser below the AST limit: {:?}", diags);
+    let diags = parse_run(&format!("I64 x = {}1;", "1+".repeat(1_000)));
+    let d = diags
+        .iter()
+        .find(|(id, ..)| *id == DiagId::AstDepthExceeded)
+        .unwrap_or_else(|| panic!("flat 1 000: {:?}", diags));
+    assert_eq!(d.2, Severity::Error);
+    assert_eq!(d.3, DiagnosticClass::Compiler);
+    match (&d.1[0], &d.1[1]) {
+        (Arg::Text(ctx), Arg::Int(limit)) => {
+            assert_eq!(ctx, "binary");
+            assert_eq!(*limit, 512);
+        }
+        other => panic!("unexpected args {:?}", other),
+    }
+    // The constant-expression lane folds to values without building an
+    // AST: flat chains there are unaffected by the structural-depth guard.
     let diags = lex_run(&format!("#if {}1\n1\n#endif", "1+".repeat(5_000)));
     assert!(diags.is_empty(), "lexer: {:?}", diags);
 }
