@@ -1,31 +1,33 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Dialect specifications and compiler options (`docs/01-architecture.md` §4).
 //!
-//! One frontend, two dialect specs: TempleOS-dialect HolyC and ZealOS-dialect
-//! ZealC share grammar, precedence, layout, statement semantics, the exception
-//! model and the ABI. The only dialect-aware points are the three kinds
-//! catalogued in §4:
+//! One frontend serves two dialects — HolyC and ZealC — which share grammar,
+//! precedence, layout, statement semantics, the exception model, and the ABI.
+//! The dialect-aware surface is intentionally small:
 //!
-//! 1. **Dialect constants** — default source extensions and `PTR_STARS_NUM`
-//!    ([`DialectSpec`]).
-//! 2. **Diagnostic templates** — per-entry ZealC rewords live in the catalog
-//!    ([`crate::diag::CATALOG`]); [`Dialect`] selects the template column.
-//! 3. **Compiler options** — [`CompilerOptions`] (compile mode for
-//!    `#ifaot`/`#ifjit`, the ZealC-documented `--decimal-only` flag, default
-//!    off in both dialects).
+//! 1. **Dialect constants** — default source extensions and the pointer-star
+//!    limit ([`DialectSpec`]).
+//! 2. **Compiler options** — [`CompilerOptions`] (compile mode for
+//!    `#ifaot`/`#ifjit`, the opt-in decimal-only literal mode, default off).
 //!
-//! Nothing else in the frontend may branch on the dialect. The M6 ZealC
-//! extensions (builtins, module extension, differential suite) are *not*
-//! implemented here; this module only carries the boundary.
+//! Diagnostic messages are dialect-independent (see `AGENTS.md`, Design
+//! principles). Nothing else in the frontend may branch on the dialect. The
+//! ZealC-specific extensions (builtins, module extension, differential suite)
+//! are not implemented here; this module carries only the boundary.
 
-use crate::diag::Dialect as MessageDialect;
-
-/// Source dialect selecting message templates and dialect constants.
+/// The source dialect.
 ///
-/// This is the canonical dialect type; [`MessageDialect`] (re-exported from
-/// the diagnostics renderer for M0 path stability) is an alias kept so
-/// `holyc_frontend::diag::Dialect` keeps resolving.
-pub type Dialect = MessageDialect;
+/// HolyC and ZealC share the language core; the dialect selects constant
+/// tables and options, not message wording (diagnostics are
+/// dialect-independent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Dialect {
+    /// HolyC — the primary dialect.
+    #[default]
+    HolyC,
+    /// ZealC.
+    ZealC,
+}
 
 /// Compile-time dialect constant table (`docs/01-architecture.md` §4).
 ///
@@ -38,16 +40,13 @@ pub struct DialectSpec {
     /// Message-template dialect.
     pub dialect: Dialect,
     /// Default extension appended by `#include` when the name has none
-    /// (`ExtDft`: `HC` for HolyC, `ZC` for ZealC — `Kernel/BlkDev/DskStrA.HC`
-    /// adds `.ext` only when `FileExtDot(name)` is null). Source-derived.
+    /// (`HC` for HolyC, `ZC` for ZealC).
     pub include_default_ext: &'static str,
     /// Default extension for `#help_file` targets (`.DD` in both dialects).
     pub help_file_default_ext: &'static str,
-    /// Maximum pointer stars per declarator (`PTR_STARS_NUM`).
-    ///
-    /// HolyC 4, ZealC 3 (F13, source-derived). The lexer/parser *stores* the
-    /// star count; the "Too many *'s at " diagnostic compares against this
-    /// value in `PrsType` (reference site `Compiler/PrsVar.HC`).
+    /// Maximum pointer depth per declarator (HolyC 4, ZealC 3). A declarator
+    /// exceeding this raises the pointer-depth diagnostic; enforcement is
+    /// wired in the parser's type-declarator path.
     pub ptr_stars_num: u8,
 }
 
@@ -63,10 +62,7 @@ impl DialectSpec {
         }
     }
 
-    /// ZealC (ZealOS) constants.
-    ///
-    /// `ptr_stars_num: 3` is source-derived from the ZealOS tree
-    /// (`compiler.h`); M6 confirms the enforcement behavior differentially.
+    /// ZealC constants.
     #[must_use]
     pub const fn zeal_c() -> Self {
         Self {
@@ -115,18 +111,15 @@ pub struct CompilerOptions {
     pub dialect_spec: DialectSpec,
     /// Compile mode (drives `#ifaot`/`#ifjit`).
     pub mode: CompileMode,
-    /// `--decimal-only` (ZealC `OPTf_DECIMAL_ONLY`, ZC-DIFF-03): disables
-    /// `0x`/`0b` literal prefixes; the prefix character is consumed and a
-    /// `0` token is produced (the remainder lexes as a separate token).
-    /// Default off for both dialects (it is opt-in in ZealOS too).
+    /// `--decimal-only`: disables `0x`/`0b` literal prefixes; the prefix is
+    /// consumed and a `0` token is produced (the remainder lexes as a separate
+    /// token). Default off.
     pub decimal_only: bool,
-    /// Maximum `#include` nesting depth before a C-class diagnostic aborts
-    /// the compile (defensive guard; the reference has no bound and can
-    /// exhaust its file table — recorded as a project decision).
+    /// Maximum `#include` nesting depth before a compiler diagnostic aborts
+    /// the compile (defensive guard against runaway inclusion).
     pub max_include_depth: usize,
-    /// Maximum `#define` expansion chain depth before a C-class diagnostic
-    /// aborts the compile (defensive guard against self-referential macros;
-    /// the reference has no bound — project decision).
+    /// Maximum `#define` expansion chain depth before a compiler diagnostic
+    /// aborts the compile (defensive guard against self-referential macros).
     pub max_define_depth: usize,
 }
 

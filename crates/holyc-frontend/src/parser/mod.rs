@@ -1,211 +1,89 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Recursive-descent parser for HolyC (M1: parse-only).
+//! Recursive-descent parser for HolyC (parse-only at this stage).
 //!
-//! Structure mirrors the reference parser (`Compiler/PrsStmt.HC`,
-//! `Compiler/PrsVar.HC`, `Compiler/PrsExp.HC`):
+//! # Structure
 //!
-//! - [`Parser::parse_unit`] is the `PrsStmt` funnel: every top-level item
-//!   (statement or declaration) goes through the same dispatch as
-//!   in-function statements, just as the reference funnels everything
-//!   through `PrsStmt()` (`Compiler/PrsStmt.HC`:904). Top-level statements
-//!   outside functions run on start-up in order (no `main()`).
-//! - Declarations: the reference decides function-vs-variable *after* the
-//!   type and name — `(` means function, anything else is a variable
-//!   declarator (`PrsGlblVarLst`, `Compiler/PrsStmt.HC`:209–290). Type
-//!   syntax follows `PrsType` (`Compiler/PrsVar.HC`:285–380): base type,
-//!   `*` stars (limit `DialectSpec::ptr_stars_num`, catalog ID 33),
-//!   optional inline `class`/`union` retype, function-pointer form
-//!   `(*name)(params)`, then array dims. Class members are comma- *or*
-//!   semicolon-separated (`Compiler/PrsVar.HC`:698–712); class function
-//!   members use the fun-pointer form (`Kernel/KernelA.HH`:281).
-//! - Expressions use the reference's precedence *levels*
-//!   (`Compiler/CInit.HC` `binary_ops` + the shunting-yard `PREC_*`
-//!   table): **lower PREC value binds tighter**, so the order (loosest →
-//!   tightest) is `=`-family (right-assoc) < `||` < `^^` < `&&` < `==`/`!=`
-//!   < `<`/`>`/`<=`/`>=` < `+`/`-` < `|` < `^` < `&` < `*`/`/`/`%` <
-//!   `<<`/`>>`/`` ` `` — i.e. bitwise `|` binds *tighter* than `+` and
-//!   shifts bind *tighter* than `*`, both diverging from C. `` ` `` is
-//!   right-associative; `<<`/`>>` are left. Prefix `+` is a no-op
-//!   (`Compiler/PrsExp.HC`:745).
-//! - `sizeof`/`offset`/`defined` transcribe the reference's
-//!   consecutive-paren quirk: all leading `(` are consumed, the operand is
-//!   parsed, then one `)` per `(` is required (`Compiler/PrsExp.HC`:909–
-//!   955). `defined`'s subject is *exactly one token* — a non-identifier
-//!   subject folds to FALSE without error.
-//! - Errors: the first D-class error is recorded and `failed` is set; all
-//!   parse levels unwind immediately — mirroring the reference's
-//!   `throw('Compiler')` unwinding to the unit-level catch
-//!   (`Compiler/CMain.HC`). [`Parser::parse_unit`] still returns the
-//!   partial unit; callers check [`Parser::failed`] and
-//!   `Lexer::diagnostics`.
+//! - [`Parser::parse_unit`] is the single funnel for every top-level item.
+//!   A top-level item is either a statement or a declaration; top-level
+//!   statements outside any function run in order at start-up (HolyC has no
+//!   `main()`).
+//! - A declaration is distinguished from a function *after* its type and
+//!   name: a following `(` makes it a function, anything else is a variable
+//!   declarator. Type syntax is a base type, any number of `*` (bounded by
+//!   [`crate::dialect::DialectSpec::ptr_stars_num`]; exceeding it raises
+//!   [`DiagId::PointerTooDeep`]), an optional inline `class`/`union`
+//!   retype, the function-pointer form `(*name)(params)`, then array
+//!   dimensions. Class members are separated by commas or semicolons; class
+//!   function members use the function-pointer form.
+//! - Expression precedence, loosest to tightest: the `=`-family
+//!   (right-associative) < `||` < `^^` < `&&` < `==`/`!=` <
+//!   `<`/`>`/`<=`/`>=` < `+`/`-` < `|` < `^` < `&` < `*`/`/`/`%` <
+//!   `<<`/`>>`/`` ` ``. Note the non-C affinities: bitwise `|` binds
+//!   *tighter* than `+`, and the shift operators bind *tighter* than
+//!   `*`/`/`/`%`. `` ` `` (power) is right-associative; `<<`/`>>` are
+//!   left-associative. Prefix `+` is a no-op.
+//! - `sizeof`/`offset`/`defined` accept a run of leading `(`: every leading
+//!   `(` is consumed, the operand is parsed, then one `)` is required per
+//!   `(`. `defined`'s subject is exactly one token; a non-identifier subject
+//!   folds to false without an error.
 //!
-//! # M1 divergences (recorded in `research/notes/m1-implementation.md`)
+//! # Error handling
 //!
-//! - **Cast-vs-call is syntactic**: the reference decides `f(x)` call vs
-//!   `x(T)` cast from the *callee's symbol type* (`CCF_FUN_EXP`,
-//!   `Compiler/PrsExp.HC`:1010–1020) and rejects `x(f)` with
-//!   `"Invalid class at "`. M1 has no symbol table, so postfix `(` is a
-//!   cast only when its content is a built-in intrinsic type name
-//!   (optionally with stars); everything else parses as a call. M2
-//!   re-derives casts from resolved symbols. Prefix `(T)x` is rejected
-//!   with catalog ID 10 (`Compiler/PrsExp.HC`:731).
-//! - **Type-name resolution**: only the 17 intrinsic names
-//!   ([`crate::lexer::builtin_type_size`]) are recognized as types in
-//!   expressions (`sizeof`, casts). `I64`/`U64`/`I32`/`U32`/`I16`/`U16`
-//!   are kernel-defined `union`s (`Kernel/KernelA.HH`:67–105) and class
-//!   names need the M2 symbol table; at *statement* level any
-//!   identifier followed by another identifier / `*` / `(*` is read as a
-//!   declaration (the reference's dispatch requires
-//!   `HTT_CLASS|HTT_INTERNAL_TYPE` on token #1, which M1 approximates
-//!   syntactically — two adjacent identifiers cannot occur in any valid
-//!   expression).
-//! - **Deferred checks** (need M2 symbols/layout): switch range
-//!   `switch range error at ` (ID 20) and `Duplicate case at ` (ID 21) —
-//!   case values are parsed as full expressions, not folded;
-//!   `Expecting system sym at ` (ID 57) sys-sym validation for
-//!   `_extern`/`_import` targets (M1 checks identifier presence only);
-//!   `Expecting label with underscore at ` (ID 16); `"Undefined
-//!   identifier at "` (ID 58) — M1 accepts unknown expression identifiers
-//!   (the reference errors for identifiers absent from its symbol table,
-//!   `Compiler/PrsStmt.HC`:1207); lval checks; `"Must be address, not
-//!   value "`/`"Invalid member at "` for `.`/`->` operands; class-member
-//!   metadata (the `while (TK_IDENT)` loop after class members,
-//!   `Compiler/PrsVar.HC`:660–676) is parsed and dropped; `reg <name>`
-//!   register names are recorded but not validated against `ST_U64_REGS`
-//!   (`Compiler/CInit.HC`:222).
-//! - `Label::stmt` is always `None` (the reference keeps labels flat);
-//!   `break` context tracking covers for/while/do/switch nesting only.
+//! The first error is recorded and the parser latches [`Parser::failed`];
+//! every parse level then unwinds immediately. [`Parser::parse_unit`] still
+//! returns the (partial) unit so callers can inspect what was parsed; callers
+//! check [`Parser::failed`] and the collected diagnostics.
+//!
+//! # Current limitations (semantic analysis lands in a later milestone)
+//!
+//! - **Cast-vs-call is syntactic.** Without a symbol table, a postfix `(` is
+//!   treated as a cast only when its contents are a built-in type name
+//!   (optionally with `*`); everything else parses as a call. A prefix `(T)x`
+//!   is rejected with [`DiagId::PrefixCast`]. Deciding casts from resolved
+//!   symbol types is a later milestone.
+//! - **Type-name resolution is limited** to the built-in names recognized by
+//!   [`crate::lexer::builtin_type_size`]. At statement level, an identifier
+//!   followed by another identifier, `*`, or `(*` is read as a declaration
+//!   (two adjacent identifiers cannot occur in any valid expression).
+//!   Resolving user-declared type and class names needs a symbol table.
+//! - **Checks deferred to semantic analysis:** switch case-range and
+//!   duplicate-case validation (case values are parsed as expressions, not
+//!   folded), system-symbol validation for `_extern`/`_import` targets (only
+//!   identifier presence is checked here), undefined-identifier and lvalue
+//!   checks, and `reg <name>` register-name validation. Class-member metadata
+//!   is parsed and dropped.
+//! - `Label::stmt` is always `None`; `break` context tracking covers for /
+//!   while / do / switch nesting only.
 
 pub mod ast;
 
 use std::collections::VecDeque;
 
-use crate::diag::{Diagnostic, DiagnosticClass, DiagnosticId, FileId, Position, Severity, Span};
+use crate::diag::{DiagId, Diagnostic, FileId, Position, Span};
 use crate::lexer::{
     BUILTIN_TYPE_SIZES, Keyword, Lexer, Punct, Token, TokenKind, builtin_type_size,
     keyword_from_name,
 };
 use ast::*;
 
-/// D-class (language/reference) diagnostic IDs raised by the parser.
-///
-/// IDs match the catalog in `diag/catalog.rs`; messages are looked up at render
-/// time, so only the ID is carried here.
-pub mod p_diag {
-    use crate::diag::DiagnosticId;
-
-    /// ID 10: `"Use TempleOS postfix typecasting at "` — prefix `(T)x`
-    /// cast form (`Compiler/PrsExp.HC`:731).
-    pub const PREFIX_CAST: DiagnosticId = DiagnosticId(10);
-    /// ID 15: `"Only one base class allowed at this time at "` — second
-    /// base class after `,` (`Compiler/PrsStmt.HC`:53).
-    pub const ONE_BASE_CLASS: DiagnosticId = DiagnosticId(15);
-    /// ID 21: `"Missing 'end' at "` — unterminated `start:` group at `}`
-    /// (`Compiler/PrsStmt.HC`:757).
-    pub const MISSING_END: DiagnosticId = DiagnosticId(21);
-    /// ID 22: `"Missing 'catch' at"` — `try` without `catch`
-    /// (`Compiler/PrsStmt.HC`:895).
-    pub const MISSING_CATCH: DiagnosticId = DiagnosticId(22);
-    /// ID 24: `"'break' not allowed\n"` — `break` outside a loop/switch
-    /// (`Compiler/PrsStmt.HC`:1136).
-    pub const BREAK_NOT_ALLOWED: DiagnosticId = DiagnosticId(24);
-    /// ID 25: `"Not in fun.  Can't return a val "` — `return` outside a
-    /// function (`Compiler/PrsStmt.HC`:1091).
-    pub const RETURN_NOT_IN_FUN: DiagnosticId = DiagnosticId(25);
-    /// ID 27: `"No global labels at "` — label outside a function
-    /// (`Compiler/PrsStmt.HC`:1198).
-    pub const NO_GLOBAL_LABELS: DiagnosticId = DiagnosticId(27);
-    /// ID 29: `"Not allowed in fun"` — `extern`-family declaration inside
-    /// a function (`Compiler/PrsStmt.HC`:994).
-    pub const NOT_ALLOWED_IN_FUN: DiagnosticId = DiagnosticId(29);
-    /// ID 30: `"No arrays in fun args at "` — array dims on a parameter
-    /// (`Compiler/PrsVar.HC`:257).
-    pub const NO_ARRAYS_IN_ARGS: DiagnosticId = DiagnosticId(30);
-    /// ID 32: `"Too many *'s at "` — star count over
-    /// `DialectSpec::ptr_stars_num` (`Compiler/PrsVar.HC`:307,328).
-    pub const TOO_MANY_STARS: DiagnosticId = DiagnosticId(32);
-    /// ID 34: `"Expecting type at "` — declarator without a type
-    /// (`Compiler/PrsVar.HC`:477,484; `Compiler/PrsStmt.HC`:1008+).
-    pub const EXPECT_TYPE: DiagnosticId = DiagnosticId(34);
-    /// ID 42: `"Missing ')' at "` — the reference's closing-paren message
-    /// (`Compiler/PrsStmt.HC`:469 and many).
-    pub const MISSING_RPAREN: DiagnosticId = DiagnosticId(42);
-    /// ID 43: `"Expecting ',' at "` (`Compiler/PrsStmt.HC`:817).
-    pub const EXPECT_COMMA: DiagnosticId = DiagnosticId(43);
-    /// ID 44: `"Missing ';' at"` — no trailing space in the reference
-    /// (`Compiler/PrsStmt.HC`:451 and many).
-    pub const MISSING_SEMI: DiagnosticId = DiagnosticId(44);
-    /// ID 45: `"Expecting ':' at "` (`Compiler/PrsStmt.HC`:649).
-    pub const EXPECT_COLON: DiagnosticId = DiagnosticId(45);
-    /// ID 46: `"Expecting '(' at "` (`Compiler/PrsStmt.HC`:463).
-    pub const EXPECT_LPAREN: DiagnosticId = DiagnosticId(46);
-    /// ID 47: `"Expecting identifier at "` (`Compiler/PrsVar.HC`:348).
-    pub const EXPECT_IDENT: DiagnosticId = DiagnosticId(47);
-    /// ID 48: `"Missing ']' at "` (array dims / subscripts).
-    pub const MISSING_RBRACK: DiagnosticId = DiagnosticId(48);
-    /// ID 49: `"Expecting '{' at "` (`Compiler/PrsStmt.HC`:592).
-    pub const EXPECT_LBRACE: DiagnosticId = DiagnosticId(49);
-    /// ID 50: `"Missing '}' at "` (`Compiler/PrsStmt.HC`:779).
-    pub const MISSING_RBRACE: DiagnosticId = DiagnosticId(50);
-    /// ID 51: `"Expecting ')' at "` (`Compiler/PrsVar.HC`:356).
-    pub const EXPECT_RPAREN: DiagnosticId = DiagnosticId(51);
-    /// ID 52: `"Missing expression at "` (expression primary failure;
-    /// `Compiler/PrsExp.HC`:958).
-    pub const MISSING_EXPRESSION: DiagnosticId = DiagnosticId(52);
-    /// ID 53: `"Missing 'while' at"` — `do` without `while`
-    /// (`Compiler/PrsStmt.HC`:517).
-    pub const MISSING_WHILE: DiagnosticId = DiagnosticId(53);
-    /// ID 54: `"Expecting '=' at "` (`Compiler/PrsVar.HC`:432).
-    pub const EXPECT_EQ: DiagnosticId = DiagnosticId(54);
-    /// ID 55: `"Expecting '(' or '[' at "` — switch header
-    /// (`Compiler/PrsStmt.HC`:590).
-    pub const EXPECT_LPAREN_OR_LBRACK: DiagnosticId = DiagnosticId(55);
-    /// ID 56: `"Expecting '*' at "` — fun-ptr `(` without `*`
-    /// (`Compiler/PrsVar.HC`:323).
-    pub const EXPECT_STAR: DiagnosticId = DiagnosticId(56);
-    /// ID 57: `"Expecting system sym at "` — `_extern`/`_import` target
-    /// missing (`Compiler/PrsStmt.HC`:1000/1015). M1 checks identifier
-    /// presence only; sys-sym validation is M2.
-    pub const EXPECT_SYS_SYM: DiagnosticId = DiagnosticId(57);
-    /// ID 58: `"Undefined identifier at "` (`Compiler/PrsStmt.HC`:1207).
-    /// Deferred to M2 sema; reserved for the catalog mapping.
-    #[allow(dead_code)]
-    pub const UNDEFINED_IDENT: DiagnosticId = DiagnosticId(58);
-    /// ID 59: `"Use Asm Blk at "` — bare asm opcode keyword outside an asm
-    /// block (`Compiler/PrsStmt.HC`:1175). M1 does not carry the opcode
-    /// table, so this condition cannot fire yet; reserved for M2.
-    #[allow(dead_code)]
-    pub const USE_ASM_BLK: DiagnosticId = DiagnosticId(59);
-    /// ID 62: `"Expecting '.' at "` — `offset(X)` path without a member
-    /// link (`Compiler/PrsExp.HC`:370).
-    pub const EXPECT_DOT: DiagnosticId = DiagnosticId(62);
-    /// ID 63: `"Invalid class at "` — `sizeof`/`offset` operand or class
-    /// base is not an identifier (`Compiler/PrsExp.HC`:310,
-    /// `Compiler/PrsStmt.HC`:51).
-    pub const INVALID_CLASS: DiagnosticId = DiagnosticId(63);
-    /// ID 64: `"Invalid member at "` — `sizeof` member path without an
-    /// identifier after `.` (`Compiler/PrsExp.HC`:336).
-    pub const INVALID_MEMBER: DiagnosticId = DiagnosticId(64);
-}
-
-/// x86-64 register names accepted after `reg` (`ST_U64_REGS`,
-/// `Compiler/CInit.HC`:222–223). M1 records the name without further
-/// validation.
+/// x86-64 register names accepted after `reg`. The name is recorded here
+/// without further validation; checking it against the calling convention is
+/// a later milestone.
 static REG_NAMES: [&str; 16] = [
     "RAX", "RCX", "RDX", "RBX", "RSP", "RBP", "RSI", "RDI", "R8", "R9", "R10", "R11", "R12", "R13",
     "R14", "R15",
 ];
 
 /// Statement-dispatch result carrying accumulated declaration flags
-/// (`public`/`static`/… — the reference accumulates `fsp_flags` across
-/// loop iterations, `Compiler/PrsStmt.HC`:1067–1088).
+/// (`public`/`static`/…). Flags accumulate across the loop iterations that
+/// build one declaration list.
 #[derive(Debug, Clone, Copy, Default)]
 struct FlagAcc {
     /// `public`.
     public: bool,
     /// `static`.
     static_: bool,
-    /// `interrupt` (implies `noargpop`, `Compiler/PrsStmt.HC`:1073–1075).
+    /// `interrupt` (implies `noargpop`).
     interrupt: bool,
     /// `haserrcode`.
     haserrcode: bool,
@@ -404,19 +282,14 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Records a D-class error at the current position and sets `failed`.
-    fn err(&mut self, id: DiagnosticId) {
+    /// Records a language error at the current position and sets `failed`.
+    fn err(&mut self, id: DiagId) {
         if self.failed {
             return;
         }
         let span = self.point();
-        self.lx.push_diagnostic(Diagnostic::new(
-            DiagnosticClass::Language,
-            id,
-            Severity::Error,
-            Some(span),
-            Vec::new(),
-        ));
+        self.lx
+            .push_diagnostic(Diagnostic::new(id, Some(span), Vec::new()));
         self.failed = true;
     }
 
@@ -436,7 +309,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Consumes the token or records `id`.
-    fn expect_p(&mut self, p: Punct, id: DiagnosticId) -> Option<()> {
+    fn expect_p(&mut self, p: Punct, id: DiagId) -> Option<()> {
         if self.eat_p(p) {
             Some(())
         } else {
@@ -460,7 +333,7 @@ impl<'a> Parser<'a> {
     fn ident_tok(&mut self) -> Option<Token> {
         let t = self.tok();
         if t.kind != TokenKind::Ident {
-            self.err(p_diag::EXPECT_IDENT);
+            self.err(DiagId::ExpectedIdentifier);
             return None;
         }
         Some(t)
@@ -479,7 +352,7 @@ impl<'a> Parser<'a> {
         if self.eat_p(Punct::Semicolon) {
             Some(())
         } else {
-            self.err(p_diag::MISSING_SEMI);
+            self.err(DiagId::MissingSemi);
             None
         }
     }
@@ -658,7 +531,7 @@ impl<'a> Parser<'a> {
         const NAMES: &[&str] = &["F32", "UF32", "UF64"];
         let name = t.ident_name();
         if NAMES.contains(&name) && !self.is_type_name(t) {
-            self.err(p_diag::EXPECT_TYPE);
+            self.err(DiagId::ExpectedType);
             return false;
         }
         true
@@ -709,7 +582,7 @@ impl<'a> Parser<'a> {
             let name_tok = self.tok();
             let _ = self.tok(); // ':'
             if !self.in_fun {
-                self.err(p_diag::NO_GLOBAL_LABELS);
+                self.err(DiagId::LabelAtGlobalScope);
                 return None;
             }
             return Some(One(Box::new(Stmt::Label {
@@ -793,7 +666,7 @@ impl<'a> Parser<'a> {
         let mut stmts = Vec::new();
         while !self.failed {
             if self.at_eof() {
-                self.err(p_diag::MISSING_RBRACE);
+                self.err(DiagId::MissingRBrace);
                 return None;
             }
             if self.at_p(Punct::RBrace) {
@@ -819,7 +692,7 @@ impl<'a> Parser<'a> {
     /// declaration list produced several.
     fn parse_one_stmt(&mut self) -> Option<Stmt> {
         if self.at_eof() {
-            self.err(p_diag::MISSING_EXPRESSION);
+            self.err(DiagId::MissingExpression);
             return None;
         }
         let start = self.peek().span;
@@ -844,9 +717,9 @@ impl<'a> Parser<'a> {
     /// (`PrsIf`, `Compiler/PrsStmt.HC`:459–486).
     fn parse_if(&mut self) -> Option<Stmt> {
         let start = self.tok(); // 'if'
-        self.expect_p(Punct::LParen, p_diag::EXPECT_LPAREN)?;
+        self.expect_p(Punct::LParen, DiagId::ExpectedLParen)?;
         let cond = self.parse_expr()?;
-        self.expect_p(Punct::RParen, p_diag::MISSING_RPAREN)?;
+        self.expect_p(Punct::RParen, DiagId::MissingRParen)?;
         let then = Box::new(self.parse_one_stmt()?);
         let mut els = None;
         if self.peek_kw() == Some(Keyword::Else) {
@@ -864,9 +737,9 @@ impl<'a> Parser<'a> {
     /// `while (expr) stmt` (`PrsWhile`, `Compiler/PrsStmt.HC`:488–506).
     fn parse_while(&mut self) -> Option<Stmt> {
         let start = self.tok(); // 'while'
-        self.expect_p(Punct::LParen, p_diag::EXPECT_LPAREN)?;
+        self.expect_p(Punct::LParen, DiagId::ExpectedLParen)?;
         let cond = self.parse_expr()?;
-        self.expect_p(Punct::RParen, p_diag::MISSING_RPAREN)?;
+        self.expect_p(Punct::RParen, DiagId::MissingRParen)?;
         self.loop_depth += 1;
         let body = Box::new(self.parse_one_stmt()?);
         self.loop_depth -= 1;
@@ -885,13 +758,13 @@ impl<'a> Parser<'a> {
         let body = Box::new(self.parse_one_stmt()?);
         self.loop_depth -= 1;
         if self.peek_kw() != Some(Keyword::While) {
-            self.err(p_diag::MISSING_WHILE);
+            self.err(DiagId::MissingWhile);
             return None;
         }
         self.tok();
-        self.expect_p(Punct::LParen, p_diag::EXPECT_LPAREN)?;
+        self.expect_p(Punct::LParen, DiagId::ExpectedLParen)?;
         let cond = self.parse_expr()?;
-        self.expect_p(Punct::RParen, p_diag::MISSING_RPAREN)?;
+        self.expect_p(Punct::RParen, DiagId::MissingRParen)?;
         self.require_semi()?;
         Some(Stmt::DoWhile {
             body,
@@ -905,7 +778,7 @@ impl<'a> Parser<'a> {
     /// (`for (;;)`); update is parsed without a trailing `;`.
     fn parse_for(&mut self) -> Option<Stmt> {
         let start = self.tok(); // 'for'
-        self.expect_p(Punct::LParen, p_diag::EXPECT_LPAREN)?;
+        self.expect_p(Punct::LParen, DiagId::ExpectedLParen)?;
         // Init: a statement consuming its `;` (empty when `;` follows).
         let init = if self.at_p(Punct::Semicolon) {
             self.tok();
@@ -918,7 +791,7 @@ impl<'a> Parser<'a> {
         } else {
             Some(self.parse_expr()?)
         };
-        self.expect_p(Punct::Semicolon, p_diag::MISSING_SEMI)?;
+        self.expect_p(Punct::Semicolon, DiagId::MissingSemi)?;
         // Update: parsed only when not `)`; no trailing `;`
         // (`Compiler/PrsStmt.HC`:565–568).
         let update = if self.at_p(Punct::RParen) {
@@ -926,7 +799,7 @@ impl<'a> Parser<'a> {
         } else {
             Some(Box::new(self.parse_update_stmt()?))
         };
-        self.expect_p(Punct::RParen, p_diag::MISSING_RPAREN)?;
+        self.expect_p(Punct::RParen, DiagId::MissingRParen)?;
         self.loop_depth += 1;
         let body = Box::new(self.parse_one_stmt()?);
         self.loop_depth -= 1;
@@ -943,7 +816,7 @@ impl<'a> Parser<'a> {
     fn parse_break(&mut self) -> Option<Stmt> {
         let start = self.tok(); // 'break'
         if self.loop_depth == 0 {
-            self.err(p_diag::BREAK_NOT_ALLOWED);
+            self.err(DiagId::BreakNotAllowed);
             return None;
         }
         self.require_semi()?;
@@ -966,7 +839,7 @@ impl<'a> Parser<'a> {
     fn parse_return(&mut self) -> Option<Stmt> {
         let start = self.tok(); // 'return'
         if !self.in_fun {
-            self.err(p_diag::RETURN_NOT_IN_FUN);
+            self.err(DiagId::ReturnValueOutsideFun);
             return None;
         }
         let value = if self.at_p(Punct::Semicolon) {
@@ -998,7 +871,7 @@ impl<'a> Parser<'a> {
         let start = self.tok(); // 'try'
         let body = Box::new(self.parse_one_stmt()?);
         if self.peek_kw() != Some(Keyword::Catch) {
-            self.err(p_diag::MISSING_CATCH);
+            self.err(DiagId::MissingCatch);
             return None;
         }
         self.tok();
@@ -1016,12 +889,12 @@ impl<'a> Parser<'a> {
     /// plain asm statement.
     fn parse_asm(&mut self) -> Option<Stmt> {
         let start = self.tok(); // 'asm'
-        self.expect_p(Punct::LBrace, p_diag::EXPECT_LBRACE)?;
+        self.expect_p(Punct::LBrace, DiagId::ExpectedLBrace)?;
         let mut tokens = Vec::new();
         let mut depth = 1usize;
         loop {
             if self.failed || self.at_eof() {
-                self.err(p_diag::MISSING_RBRACE);
+                self.err(DiagId::MissingRBrace);
                 return None;
             }
             let t = self.tok();
@@ -1041,7 +914,7 @@ impl<'a> Parser<'a> {
                     tokens.push(t);
                 }
                 TokenKind::Eof => {
-                    self.err(p_diag::MISSING_RBRACE);
+                    self.err(DiagId::MissingRBrace);
                     return None;
                 }
                 _ => tokens.push(t),
@@ -1064,7 +937,7 @@ impl<'a> Parser<'a> {
         loop {
             let t = self.peek();
             if t.kind != TokenKind::Ident {
-                self.err(p_diag::EXPECT_COMMA);
+                self.err(DiagId::ExpectedComma);
                 return None;
             }
             let name = self.tok();
@@ -1114,12 +987,12 @@ impl<'a> Parser<'a> {
         } else if self.eat_p(Punct::LBrack) {
             (true, Punct::RBrack)
         } else {
-            self.err(p_diag::EXPECT_LPAREN_OR_LBRACK);
+            self.err(DiagId::ExpectedSwitchHeader);
             return None;
         };
         let value = self.parse_expr()?;
-        self.expect_p(close_punct, p_diag::MISSING_RBRACK)?;
-        self.expect_p(Punct::LBrace, p_diag::EXPECT_LBRACE)?;
+        self.expect_p(close_punct, DiagId::MissingRBrack)?;
+        self.expect_p(Punct::LBrace, DiagId::ExpectedLBrace)?;
         // The switch body is a `break`-target scope: the reference rejects
         // `break` only "outside a loop or switch" (`Compiler/PrsStmt.HC`:1136),
         // so `break` in a case body (corpus T8/T9/T23) must parse. Which
@@ -1134,12 +1007,12 @@ impl<'a> Parser<'a> {
                 return None;
             }
             if self.at_eof() {
-                self.err(p_diag::MISSING_RBRACE);
+                self.err(DiagId::MissingRBrace);
                 return None;
             }
             if self.at_p(Punct::RBrace) {
                 if start_depth > 0 {
-                    self.err(p_diag::MISSING_END);
+                    self.err(DiagId::MissingSwitchEnd);
                     return None;
                 }
                 self.tok(); // '}'
@@ -1163,7 +1036,7 @@ impl<'a> Parser<'a> {
                     } else {
                         None
                     };
-                    self.expect_p(Punct::Colon, p_diag::EXPECT_COLON)?;
+                    self.expect_p(Punct::Colon, DiagId::ExpectedColon)?;
                     let (stmts, span) = self.collect_switch_body()?;
                     items.push(SwitchItem::Case {
                         lo,
@@ -1174,22 +1047,22 @@ impl<'a> Parser<'a> {
                 }
                 Some(Keyword::Default) => {
                     self.tok(); // 'default' (`dft` is not accepted)
-                    self.expect_p(Punct::Colon, p_diag::EXPECT_COLON)?;
+                    self.expect_p(Punct::Colon, DiagId::ExpectedColon)?;
                     let (stmts, span) = self.collect_switch_body()?;
                     items.push(SwitchItem::Default { stmts, span });
                 }
                 Some(Keyword::Start) => {
                     self.tok(); // 'start'
-                    self.expect_p(Punct::Colon, p_diag::EXPECT_COLON)?;
+                    self.expect_p(Punct::Colon, DiagId::ExpectedColon)?;
                     start_depth += 1;
                     let (stmts, span) = self.collect_switch_body()?;
                     items.push(SwitchItem::Start { stmts, span });
                 }
                 Some(Keyword::End) => {
                     let end_kw = self.tok(); // 'end'
-                    self.expect_p(Punct::Colon, p_diag::EXPECT_COLON)?;
+                    self.expect_p(Punct::Colon, DiagId::ExpectedColon)?;
                     if start_depth == 0 {
-                        self.err(p_diag::MISSING_END);
+                        self.err(DiagId::MissingSwitchEnd);
                         return None;
                     }
                     start_depth -= 1;
@@ -1224,7 +1097,7 @@ impl<'a> Parser<'a> {
                 return None;
             }
             if self.at_eof() {
-                self.err(p_diag::MISSING_RBRACE);
+                self.err(DiagId::MissingRBrace);
                 return None;
             }
             if self.at_p(Punct::RBrace) {
@@ -1284,7 +1157,7 @@ impl<'a> Parser<'a> {
             while self.eat_p(Punct::Star) {
                 stars += 1;
                 if stars > self.ptr_stars_num() {
-                    self.err(p_diag::TOO_MANY_STARS);
+                    self.err(DiagId::PointerTooDeep);
                     return None;
                 }
             }
@@ -1301,14 +1174,14 @@ impl<'a> Parser<'a> {
             if self.at_p(Punct::LParen) {
                 self.tok(); // '('
                 if !self.eat_p(Punct::Star) {
-                    self.err(p_diag::EXPECT_STAR);
+                    self.err(DiagId::ExpectedStar);
                     return None;
                 }
                 let mut fstars = 1u8;
                 while self.eat_p(Punct::Star) {
                     fstars += 1;
                     if fstars > self.ptr_stars_num() {
-                        self.err(p_diag::TOO_MANY_STARS);
+                        self.err(DiagId::PointerTooDeep);
                         return None;
                     }
                 }
@@ -1318,12 +1191,12 @@ impl<'a> Parser<'a> {
                         Punct::Comma | Punct::Semicolon | Punct::RParen | Punct::RBrace,
                     ) => None, // `_anon_` slot
                     _ => {
-                        self.err(p_diag::EXPECT_IDENT);
+                        self.err(DiagId::ExpectedIdentifier);
                         return None;
                     }
                 };
-                self.expect_p(Punct::RParen, p_diag::MISSING_RPAREN)?;
-                self.expect_p(Punct::LParen, p_diag::EXPECT_LPAREN)?;
+                self.expect_p(Punct::RParen, DiagId::MissingRParen)?;
+                self.expect_p(Punct::LParen, DiagId::ExpectedLParen)?;
                 let (params, variadic, psig) = self.parse_param_list()?;
                 let ty = Ty {
                     stars: 0,
@@ -1364,7 +1237,7 @@ impl<'a> Parser<'a> {
             let name = match self.peek().kind {
                 TokenKind::Ident => Some(Self::ident_from(&self.tok())),
                 _ => {
-                    self.err(p_diag::EXPECT_IDENT);
+                    self.err(DiagId::ExpectedIdentifier);
                     return None;
                 }
             };
@@ -1467,7 +1340,7 @@ impl<'a> Parser<'a> {
                 if self.eat_p(Punct::Semicolon) {
                     return Some(false);
                 }
-                self.err(p_diag::MISSING_SEMI);
+                self.err(DiagId::MissingSemi);
                 None
             }
             ListMode::Locals => {
@@ -1478,7 +1351,7 @@ impl<'a> Parser<'a> {
                     self.tok(); // consumed (`PrsVar.HC`:700–703)
                     return Some(false);
                 }
-                self.err(p_diag::MISSING_SEMI);
+                self.err(DiagId::MissingSemi);
                 None
             }
             ListMode::Params | ListMode::ClassMembers => {
@@ -1490,7 +1363,7 @@ impl<'a> Parser<'a> {
                     self.tok();
                     return Some(false);
                 }
-                self.err(p_diag::MISSING_SEMI);
+                self.err(DiagId::MissingSemi);
                 None
             }
         }
@@ -1502,7 +1375,7 @@ impl<'a> Parser<'a> {
         let mut dims = Vec::new();
         while self.at_p(Punct::LBrack) {
             if mode == ListMode::Params {
-                self.err(p_diag::NO_ARRAYS_IN_ARGS);
+                self.err(DiagId::ArrayParameter);
                 return None;
             }
             let open = self.tok(); // '['
@@ -1511,7 +1384,7 @@ impl<'a> Parser<'a> {
             } else {
                 Some(self.parse_expr()?)
             };
-            self.expect_p(Punct::RBrack, p_diag::MISSING_RBRACK)?;
+            self.expect_p(Punct::RBrack, DiagId::MissingRBrack)?;
             dims.push(ArrayDim {
                 count,
                 span: self.last_span_of(&open.span),
@@ -1560,7 +1433,7 @@ impl<'a> Parser<'a> {
                 return None;
             }
             if self.at_eof() {
-                self.err(p_diag::EXPECT_RPAREN);
+                self.err(DiagId::ExpectedRParen);
                 return None;
             }
             if self.eat_p(Punct::RParen) {
@@ -1584,7 +1457,7 @@ impl<'a> Parser<'a> {
             if self.at_p(Punct::RParen) || self.at_p(Punct::RBrace) {
                 continue; // next iteration consumes the closer
             }
-            self.err(p_diag::MISSING_SEMI);
+            self.err(DiagId::MissingSemi);
             return None;
         }
         Some((params, variadic, self.last_span_of(&open.span)))
@@ -1595,7 +1468,7 @@ impl<'a> Parser<'a> {
     fn parse_param_one(&mut self, reg: RegSpec) -> Option<Param> {
         let t = self.peek();
         if t.kind != TokenKind::Ident {
-            self.err(p_diag::EXPECT_TYPE);
+            self.err(DiagId::ExpectedType);
             return None;
         }
         let type_tok = self.tok();
@@ -1608,7 +1481,7 @@ impl<'a> Parser<'a> {
         while self.eat_p(Punct::Star) {
             stars += 1;
             if stars > self.ptr_stars_num() {
-                self.err(p_diag::TOO_MANY_STARS);
+                self.err(DiagId::PointerTooDeep);
                 return None;
             }
         }
@@ -1616,14 +1489,14 @@ impl<'a> Parser<'a> {
         if self.at_p(Punct::LParen) {
             self.tok(); // '('
             if !self.eat_p(Punct::Star) {
-                self.err(p_diag::EXPECT_STAR);
+                self.err(DiagId::ExpectedStar);
                 return None;
             }
             let mut fstars = 1u8;
             while self.eat_p(Punct::Star) {
                 fstars += 1;
                 if fstars > self.ptr_stars_num() {
-                    self.err(p_diag::TOO_MANY_STARS);
+                    self.err(DiagId::PointerTooDeep);
                     return None;
                 }
             }
@@ -1633,12 +1506,12 @@ impl<'a> Parser<'a> {
                     Punct::Comma | Punct::Semicolon | Punct::RParen | Punct::RBrace,
                 ) => None,
                 _ => {
-                    self.err(p_diag::EXPECT_IDENT);
+                    self.err(DiagId::ExpectedIdentifier);
                     return None;
                 }
             };
-            self.expect_p(Punct::RParen, p_diag::MISSING_RPAREN)?;
-            self.expect_p(Punct::LParen, p_diag::EXPECT_LPAREN)?;
+            self.expect_p(Punct::RParen, DiagId::MissingRParen)?;
+            self.expect_p(Punct::LParen, DiagId::ExpectedLParen)?;
             let (params, variadic, psig) = self.parse_param_list()?;
             let init = self.parse_default_arg()?;
             return Some(Param {
@@ -1671,7 +1544,7 @@ impl<'a> Parser<'a> {
                 None
             } // `_anon_` slot (`PrsVar.HC`:340–347)
             _ => {
-                self.err(p_diag::EXPECT_IDENT);
+                self.err(DiagId::ExpectedIdentifier);
                 return None;
             }
         };
@@ -1725,7 +1598,7 @@ impl<'a> Parser<'a> {
                 return None;
             }
             if self.at_eof() {
-                self.err(p_diag::MISSING_RBRACE);
+                self.err(DiagId::MissingRBrace);
                 return None;
             }
             if self.at_p(Punct::RBrace) {
@@ -1736,7 +1609,7 @@ impl<'a> Parser<'a> {
             if self.eat_p(Punct::Comma) {
                 continue;
             }
-            self.expect_p(Punct::RBrace, p_diag::MISSING_RBRACE)?;
+            self.expect_p(Punct::RBrace, DiagId::MissingRBrace)?;
             break;
         }
         let end = self.last.span;
@@ -1778,12 +1651,12 @@ impl<'a> Parser<'a> {
         if self.eat_p(Punct::Colon) {
             let b = self.peek();
             if b.kind != TokenKind::Ident {
-                self.err(p_diag::INVALID_CLASS);
+                self.err(DiagId::SizeOfOperandNotType);
                 return None;
             }
             let _ = self.tok();
             if self.at_p(Punct::Comma) {
-                self.err(p_diag::ONE_BASE_CLASS);
+                self.err(DiagId::MultipleBaseClasses);
                 return None;
             }
         }
@@ -1799,7 +1672,7 @@ impl<'a> Parser<'a> {
         if !self.at_p(Punct::Semicolon) && self.peek().kind == TokenKind::Ident {
             tail_vars = self.parse_class_tail_vars(&name)?;
         } else if !self.eat_p(Punct::Semicolon) {
-            self.err(p_diag::MISSING_SEMI);
+            self.err(DiagId::MissingSemi);
             return None;
         }
         Some(DeclOut::Class(Box::new(ClassDecl {
@@ -1821,14 +1694,14 @@ impl<'a> Parser<'a> {
             while self.eat_p(Punct::Star) {
                 stars += 1;
                 if stars > self.ptr_stars_num() {
-                    self.err(p_diag::TOO_MANY_STARS);
+                    self.err(DiagId::PointerTooDeep);
                     return None;
                 }
             }
             let name = match self.peek().kind {
                 TokenKind::Ident => Some(Self::ident_from(&self.tok())),
                 _ => {
-                    self.err(p_diag::EXPECT_IDENT);
+                    self.err(DiagId::ExpectedIdentifier);
                     return None;
                 }
             };
@@ -1872,7 +1745,7 @@ impl<'a> Parser<'a> {
             while self.eat_p(Punct::Semicolon) {}
             // `$$=expr;` explicit member offset (`PrsVar.HC`:431–445).
             while self.eat_p(Punct::Dollar) {
-                self.expect_p(Punct::Equ, p_diag::EXPECT_EQ)?;
+                self.expect_p(Punct::Equ, DiagId::ExpectedEquals)?;
                 let e = self.parse_expr()?;
                 self.require_semi()?;
                 members.push(ClassMember::Offset(e));
@@ -1902,7 +1775,7 @@ impl<'a> Parser<'a> {
             // (ID 35), matching the reference's TK_IDENT gate.
             let t = self.peek();
             if t.kind != TokenKind::Ident {
-                self.err(p_diag::EXPECT_TYPE);
+                self.err(DiagId::ExpectedType);
                 return None;
             }
             let type_tok = self.tok();
@@ -1916,7 +1789,7 @@ impl<'a> Parser<'a> {
                 while self.eat_p(Punct::Star) {
                     stars += 1;
                     if stars > self.ptr_stars_num() {
-                        self.err(p_diag::TOO_MANY_STARS);
+                        self.err(DiagId::PointerTooDeep);
                         return None;
                     }
                 }
@@ -1925,14 +1798,14 @@ impl<'a> Parser<'a> {
                     // method form (`Kernel/KernelA.HH`:281).
                     self.tok(); // '('
                     if !self.eat_p(Punct::Star) {
-                        self.err(p_diag::EXPECT_STAR);
+                        self.err(DiagId::ExpectedStar);
                         return None;
                     }
                     let mut fstars = 1u8;
                     while self.eat_p(Punct::Star) {
                         fstars += 1;
                         if fstars > self.ptr_stars_num() {
-                            self.err(p_diag::TOO_MANY_STARS);
+                            self.err(DiagId::PointerTooDeep);
                             return None;
                         }
                     }
@@ -1942,12 +1815,12 @@ impl<'a> Parser<'a> {
                             Punct::Comma | Punct::Semicolon | Punct::RParen | Punct::RBrace,
                         ) => None,
                         _ => {
-                            self.err(p_diag::EXPECT_IDENT);
+                            self.err(DiagId::ExpectedIdentifier);
                             return None;
                         }
                     };
-                    self.expect_p(Punct::RParen, p_diag::MISSING_RPAREN)?;
-                    self.expect_p(Punct::LParen, p_diag::EXPECT_LPAREN)?;
+                    self.expect_p(Punct::RParen, DiagId::MissingRParen)?;
+                    self.expect_p(Punct::LParen, DiagId::ExpectedLParen)?;
                     let (params, variadic, psig) = self.parse_param_list()?;
                     Param {
                         ty: Ty {
@@ -1979,7 +1852,7 @@ impl<'a> Parser<'a> {
                             Punct::Comma | Punct::Semicolon | Punct::RParen | Punct::RBrace,
                         ) => None,
                         _ => {
-                            self.err(p_diag::EXPECT_IDENT);
+                            self.err(DiagId::ExpectedIdentifier);
                             return None;
                         }
                     };
@@ -2022,7 +1895,7 @@ impl<'a> Parser<'a> {
             if self.at_p(Punct::RBrace) || self.at_p(Punct::RParen) {
                 continue; // next iteration consumes the closer
             }
-            self.err(p_diag::MISSING_SEMI);
+            self.err(DiagId::MissingSemi);
             return None;
         }
         Some(members)
@@ -2035,7 +1908,7 @@ impl<'a> Parser<'a> {
     fn parse_extern(&mut self, kind: BindKind, flags: FlagAcc) -> Option<Stmt> {
         let start = self.tok(); // keyword
         if self.in_fun {
-            self.err(p_diag::NOT_ALLOWED_IN_FUN);
+            self.err(DiagId::NotAllowedInFun);
             return None;
         }
         // `_extern`/`_import`: leading system-sym identifier.
@@ -2043,7 +1916,7 @@ impl<'a> Parser<'a> {
             BindKind::UnderscoreExtern | BindKind::UnderscoreImport => {
                 let t = self.peek();
                 if t.kind != TokenKind::Ident {
-                    self.err(p_diag::EXPECT_SYS_SYM);
+                    self.err(DiagId::ExpectedSystemSymbol);
                     return None;
                 }
                 Some(Self::ident_from(&self.tok()))
@@ -2083,7 +1956,7 @@ impl<'a> Parser<'a> {
         // Type-name token, then the shared declaration machinery.
         let t = self.peek();
         if t.kind != TokenKind::Ident {
-            self.err(p_diag::EXPECT_TYPE);
+            self.err(DiagId::ExpectedType);
             return None;
         }
         match self.parse_decl(kind, flags)? {
@@ -2404,7 +2277,7 @@ impl<'a> Parser<'a> {
                 TokenKind::Punct(Punct::LBrack) => {
                     let _ = self.tok(); // '['
                     let index = self.parse_expr()?;
-                    self.expect_p(Punct::RBrack, p_diag::MISSING_RBRACK)?;
+                    self.expect_p(Punct::RBrack, DiagId::MissingRBrack)?;
                     e = Expr::Index {
                         base: Box::new(e),
                         index: Box::new(index),
@@ -2519,7 +2392,7 @@ impl<'a> Parser<'a> {
             if self.eat_p(Punct::Comma) {
                 continue;
             }
-            self.expect_p(Punct::RParen, p_diag::MISSING_RPAREN)?;
+            self.expect_p(Punct::RParen, DiagId::MissingRParen)?;
             break;
         }
         Some(args)
@@ -2571,12 +2444,12 @@ impl<'a> Parser<'a> {
                 // reference checks `HTT_CLASS|HTT_INTERNAL_TYPE`).
                 let (_, t2) = self.peek2();
                 if t2.kind == TokenKind::Ident && builtin_type_size(t2.ident_name()).is_some() {
-                    self.err(p_diag::PREFIX_CAST);
+                    self.err(DiagId::PrefixCast);
                     return None;
                 }
                 let _ = self.tok(); // '('
                 let e = self.parse_expr()?;
-                self.expect_p(Punct::RParen, p_diag::MISSING_RPAREN)?;
+                self.expect_p(Punct::RParen, DiagId::MissingRParen)?;
                 Some(e)
             }
             TokenKind::Ident => {
@@ -2595,7 +2468,7 @@ impl<'a> Parser<'a> {
                 Some(Expr::Ident(Self::ident_from(&t)))
             }
             _ => {
-                self.err(p_diag::MISSING_EXPRESSION);
+                self.err(DiagId::MissingExpression);
                 None
             }
         }
@@ -2616,7 +2489,7 @@ impl<'a> Parser<'a> {
             let m = match self.peek().kind {
                 TokenKind::Ident => self.tok(),
                 _ => {
-                    self.err(p_diag::INVALID_MEMBER);
+                    self.err(DiagId::SizeOfMemberMissing);
                     return None;
                 }
             };
@@ -2632,7 +2505,7 @@ impl<'a> Parser<'a> {
             stars += 1;
         }
         for _ in 0..j {
-            self.expect_p(Punct::RParen, p_diag::MISSING_RPAREN)?;
+            self.expect_p(Punct::RParen, DiagId::MissingRParen)?;
         }
         Some(Expr::SizeOf {
             target: Box::new(target),
@@ -2651,7 +2524,7 @@ impl<'a> Parser<'a> {
         }
         let mut target = self.path_operand()?;
         if !self.eat_p(Punct::Dot) {
-            self.err(p_diag::EXPECT_DOT);
+            self.err(DiagId::OffsetNeedsDotMember);
             return None;
         }
         loop {
@@ -2667,7 +2540,7 @@ impl<'a> Parser<'a> {
             }
         }
         for _ in 0..j {
-            self.expect_p(Punct::RParen, p_diag::MISSING_RPAREN)?;
+            self.expect_p(Punct::RParen, DiagId::MissingRParen)?;
         }
         Some(Expr::Offset {
             target: Box::new(target),
@@ -2679,7 +2552,7 @@ impl<'a> Parser<'a> {
     fn path_operand(&mut self) -> Option<Expr> {
         let t = self.peek();
         if t.kind != TokenKind::Ident {
-            self.err(p_diag::INVALID_CLASS);
+            self.err(DiagId::SizeOfOperandNotType);
             return None;
         }
         let _ = self.tok();
@@ -2702,7 +2575,7 @@ impl<'a> Parser<'a> {
             None
         };
         for _ in 0..j {
-            self.expect_p(Punct::RParen, p_diag::MISSING_RPAREN)?;
+            self.expect_p(Punct::RParen, DiagId::MissingRParen)?;
         }
         Some(Expr::Defined {
             name,
@@ -2736,14 +2609,14 @@ mod tests {
             "expected clean parse, got: {:?}",
             lx.diagnostics()
                 .iter()
-                .map(|d| (d.id, d.class))
+                .map(|d| (d.id, d.class()))
                 .collect::<Vec<_>>()
         );
         u
     }
 
     /// Parses `src`, asserts failure, returns the diagnostic IDs.
-    fn errs_of(src: &str) -> Vec<DiagnosticId> {
+    fn errs_of(src: &str) -> Vec<DiagId> {
         let mut lx = Lexer::new(CompilerOptions::default());
         lx.push_str_source("test.hc", src);
         let mut p = Parser::new(&mut lx);
@@ -3041,7 +2914,7 @@ mod tests {
     #[test]
     fn too_many_stars_rejected() {
         // HolyC limit is 4.
-        assert!(errs_of("I64 ***** x;").contains(&p_diag::TOO_MANY_STARS));
+        assert!(errs_of("I64 ***** x;").contains(&DiagId::PointerTooDeep));
     }
 
     // ------------------------------------------------------------------
@@ -3060,8 +2933,8 @@ mod tests {
 
     #[test]
     fn do_while_requires_while_and_semi() {
-        assert!(errs_of("do x=1; until (x);").contains(&p_diag::MISSING_WHILE));
-        assert!(errs_of("do x=1 while (x)").contains(&p_diag::MISSING_SEMI));
+        assert!(errs_of("do x=1; until (x);").contains(&DiagId::MissingWhile));
+        assert!(errs_of("do x=1 while (x)").contains(&DiagId::MissingSemi));
     }
 
     #[test]
@@ -3123,7 +2996,7 @@ mod tests {
             panic!()
         };
         assert!(sw.nobound);
-        assert!(errs_of("U0 F() { switch x { } }").contains(&p_diag::EXPECT_LPAREN_OR_LBRACK));
+        assert!(errs_of("U0 F() { switch x { } }").contains(&DiagId::ExpectedSwitchHeader));
     }
 
     #[test]
@@ -3145,21 +3018,21 @@ mod tests {
 
     #[test]
     fn break_context() {
-        assert!(errs_of("break;").contains(&p_diag::BREAK_NOT_ALLOWED));
+        assert!(errs_of("break;").contains(&DiagId::BreakNotAllowed));
         let u = unit_of("while (x) break;");
         assert!(matches!(one(&u), Stmt::While { .. }));
     }
 
     #[test]
     fn return_outside_fun_rejected() {
-        assert!(errs_of("return 1;").contains(&p_diag::RETURN_NOT_IN_FUN));
+        assert!(errs_of("return 1;").contains(&DiagId::ReturnValueOutsideFun));
     }
 
     #[test]
     fn try_requires_catch() {
         let u = unit_of("try { a=1; } catch { b=2; }");
         assert!(matches!(one(&u), Stmt::Try { .. }));
-        assert!(errs_of("try { a=1; }").contains(&p_diag::MISSING_CATCH));
+        assert!(errs_of("try { a=1; }").contains(&DiagId::MissingCatch));
     }
 
     #[test]
@@ -3195,7 +3068,7 @@ mod tests {
 
     #[test]
     fn labels_need_fun() {
-        assert!(errs_of("top:").contains(&p_diag::NO_GLOBAL_LABELS));
+        assert!(errs_of("top:").contains(&DiagId::LabelAtGlobalScope));
         let u = unit_of("U0 F() { top: a=1; }");
         assert!(matches!(one(&u), Stmt::FunDecl(_)));
     }
@@ -3278,11 +3151,11 @@ mod tests {
         // spellings; bare `I64`/`U64`/... are source-level unions, not
         // internal types, so `(I64)x` parses as a grouped expression at
         // M1 (recorded divergence — M2 re-derives this from symbols).
-        assert!(errs_of("(U0)x;").contains(&p_diag::PREFIX_CAST));
-        assert!(errs_of("(I64i)x;").contains(&p_diag::PREFIX_CAST));
+        assert!(errs_of("(U0)x;").contains(&DiagId::PrefixCast));
+        assert!(errs_of("(I64i)x;").contains(&DiagId::PrefixCast));
         // `(I64)x` is a group followed by an identifier: the reference
         // would reject it in sema, M1 reports the missing `;`.
-        assert!(errs_of("(I64)x;").contains(&p_diag::MISSING_SEMI));
+        assert!(errs_of("(I64)x;").contains(&DiagId::MissingSemi));
     }
 
     #[test]
@@ -3305,8 +3178,8 @@ mod tests {
         assert_eq!(*stars, 1);
         assert!(matches!(&**target, Expr::Member { .. }));
         // Errors.
-        assert!(errs_of("sizeof 5;").contains(&p_diag::INVALID_CLASS));
-        assert!(errs_of("sizeof(I64;").contains(&p_diag::MISSING_RPAREN));
+        assert!(errs_of("sizeof 5;").contains(&DiagId::SizeOfOperandNotType));
+        assert!(errs_of("sizeof(I64;").contains(&DiagId::MissingRParen));
     }
 
     #[test]
@@ -3316,7 +3189,7 @@ mod tests {
             panic!()
         };
         assert!(matches!(expr, Expr::Offset { .. }));
-        assert!(errs_of("offset(CFile);").contains(&p_diag::EXPECT_DOT));
+        assert!(errs_of("offset(CFile);").contains(&DiagId::OffsetNeedsDotMember));
     }
 
     #[test]
@@ -3345,7 +3218,7 @@ mod tests {
     fn ternary_is_rejected() {
         // HolyC has no `?:` — the `?` leaves the expression and the
         // statement's `;` check fails.
-        assert!(errs_of("a?b:c;").contains(&p_diag::MISSING_SEMI));
+        assert!(errs_of("a?b:c;").contains(&DiagId::MissingSemi));
     }
 
     #[test]

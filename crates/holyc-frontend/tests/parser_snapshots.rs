@@ -3,15 +3,16 @@
 //! citing its corpus ID (`research/holyc/conformance/0{2,3,4,5}-*.md`).
 //!
 //! A "snapshot" here is a source fixture plus the asserted AST shape (clean
-//! parses) or the asserted diagnostic IDs (rejected parses). Diagnostics
-//! are identified by their `HC-X###` form via `parser::p_diag`.
+//! parses) or the asserted diagnostic identities (rejected parses). Diagnostics
+//! are the typed [`holyc_frontend::diag::DiagId`] conditions.
 
+use holyc_frontend::diag::DiagId;
 use holyc_frontend::dialect::CompilerOptions;
 use holyc_frontend::lexer::Lexer;
+use holyc_frontend::parser::Parser;
 use holyc_frontend::parser::ast::{
     AssignOp, BinOp, BindKind, ClassMember, Expr, ExprLit, PostOp, Stmt, SwitchItem, UnOp,
 };
-use holyc_frontend::parser::{Parser, p_diag};
 
 /// Parse `src`; panics on any diagnostic (for clean-parse fixtures).
 fn unit_of(src: &str) -> holyc_frontend::parser::ast::Unit {
@@ -21,11 +22,7 @@ fn unit_of(src: &str) -> holyc_frontend::parser::ast::Unit {
     let u = p.parse_unit();
     let failed = p.failed();
     drop(p);
-    let diags: Vec<String> = lx
-        .diagnostics()
-        .iter()
-        .map(|d| d.id.formatted(d.class))
-        .collect();
+    let diags: Vec<String> = lx.diagnostics().iter().map(|d| d.id.formatted()).collect();
     assert!(
         diags.is_empty(),
         "expected clean parse of {src:?}, got {diags:?}"
@@ -35,7 +32,7 @@ fn unit_of(src: &str) -> holyc_frontend::parser::ast::Unit {
 }
 
 /// Parse `src`; returns the diagnostic IDs and the parse-failure flag.
-fn errs_of(src: &str) -> (Vec<holyc_frontend::diag::DiagnosticId>, bool) {
+fn errs_of(src: &str) -> (Vec<DiagId>, bool) {
     let mut lx = Lexer::new(CompilerOptions::default());
     lx.push_str_source("snap.hc", src);
     let mut p = Parser::new(&mut lx);
@@ -101,7 +98,7 @@ fn hc_stm_03_do_while_requires_semicolon() {
     // Missing trailing `;` → "Missing ';' at".
     let (ids, failed) = errs_of("U0 F() { do a=1; while (b) }");
     assert!(failed);
-    assert!(ids.contains(&p_diag::MISSING_SEMI));
+    assert!(ids.contains(&DiagId::MissingSemi));
 }
 
 // ---------------------------------------------------------------------------
@@ -174,7 +171,7 @@ fn hc_stm_05a_start_end_subswitch() {
     assert!(matches!(&sw.items[1], SwitchItem::End { .. }));
     let (ids, failed) = errs_of("U0 F(I64 x) { switch (x) { start: a=1; } }");
     assert!(failed);
-    assert!(ids.contains(&p_diag::MISSING_END));
+    assert!(ids.contains(&DiagId::MissingSwitchEnd));
 }
 
 #[test]
@@ -197,7 +194,7 @@ fn hc_stm_06_case_labels() {
     // `case 1..5:` → the DOT_DOT token hits "Expecting ':' at" (ID 45).
     let (ids, failed) = errs_of("U0 F(I64 x) { switch (x) { case 1..5: a=1; } }");
     assert!(failed);
-    assert!(ids.contains(&p_diag::EXPECT_COLON));
+    assert!(ids.contains(&DiagId::ExpectedColon));
 }
 
 // ---------------------------------------------------------------------------
@@ -214,7 +211,7 @@ fn hc_stm_12_try_catch() {
     assert!(matches!(&body.stmts[0], Stmt::Try { .. }));
     let (ids, failed) = errs_of("U0 F() { try { a=1; } }");
     assert!(failed);
-    assert!(ids.contains(&p_diag::MISSING_CATCH));
+    assert!(ids.contains(&DiagId::MissingCatch));
 }
 
 // ---------------------------------------------------------------------------
@@ -256,7 +253,7 @@ fn hc_stm_18_extern_not_allowed_in_fun() {
     // (ID 30, `Compiler/PrsStmt.HC`:994–995).
     let (ids, failed) = errs_of("U0 F() { extern I64 G(); }");
     assert!(failed);
-    assert!(ids.contains(&p_diag::NOT_ALLOWED_IN_FUN));
+    assert!(ids.contains(&DiagId::NotAllowedInFun));
 }
 
 #[test]
@@ -489,7 +486,7 @@ fn hc_fun_02_no_arrays_in_params() {
     // `Compiler/PrsVar.HC`:257).
     let (ids, failed) = errs_of("U0 F(I64 a[4]);");
     assert!(failed);
-    assert!(ids.contains(&p_diag::NO_ARRAYS_IN_ARGS));
+    assert!(ids.contains(&DiagId::ArrayParameter));
 }
 
 // ---------------------------------------------------------------------------
@@ -529,7 +526,7 @@ fn postfix_cast_only() {
     // typecasting at ", `PrsExp.HC`:728–731).
     let (ids, failed) = errs_of("x=(I64i)y;");
     assert!(failed);
-    assert!(ids.contains(&p_diag::PREFIX_CAST));
+    assert!(ids.contains(&DiagId::PrefixCast));
 }
 
 // ---------------------------------------------------------------------------
@@ -549,7 +546,7 @@ fn labels_and_goto() {
     // A label at file scope raises "No global labels at " (ID 28).
     let (ids, failed) = errs_of("top: a=1;");
     assert!(failed);
-    assert!(ids.contains(&p_diag::NO_GLOBAL_LABELS));
+    assert!(ids.contains(&DiagId::LabelAtGlobalScope));
 }
 
 // ---------------------------------------------------------------------------
@@ -562,10 +559,10 @@ fn break_and_return_contexts() {
     assert!(matches!(one(&u), Stmt::FunDecl(_)));
     let (ids, failed) = errs_of("break;");
     assert!(failed);
-    assert!(ids.contains(&p_diag::BREAK_NOT_ALLOWED));
+    assert!(ids.contains(&DiagId::BreakNotAllowed));
     let (ids, failed) = errs_of("return;");
     assert!(failed);
-    assert!(ids.contains(&p_diag::RETURN_NOT_IN_FUN));
+    assert!(ids.contains(&DiagId::ReturnValueOutsideFun));
 }
 
 // ---------------------------------------------------------------------------
@@ -795,7 +792,7 @@ fn hc_typ_03_f32_rejected() {
     ] {
         let (ids, failed) = errs_of(src);
         assert!(failed, "{src}");
-        assert!(ids.contains(&p_diag::EXPECT_TYPE), "{src}: {ids:?}");
+        assert!(ids.contains(&DiagId::ExpectedType), "{src}: {ids:?}");
     }
     // A unit-local `class F32 {...}` shadows the rejection (the name then
     // exists in the hash table, as in the reference). The class is declared
@@ -860,7 +857,7 @@ fn function_macro_define_rejected() {
     // the `[P]` diagnostic 60 at the `(` (`Compiler/Lex.HC` define path).
     let (ids, failed) = errs_of("#define FOO(a) a+1\nI64 y;\n");
     assert!(failed);
-    assert!(ids.contains(&holyc_frontend::diag::DiagnosticId(60)));
+    assert!(ids.contains(&DiagId::FunctionMacroDefine));
 }
 
 // ---------------------------------------------------------------------------

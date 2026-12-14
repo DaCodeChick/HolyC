@@ -43,13 +43,17 @@ both pipelines); M8 last.
    output policy; AArch64 runner provisioning (Q7). ✅ workflow written
    (both lanes + cross-checks + harness lane); local equivalents green;
    first GitHub execution + Q7 pending.
-4. Diagnostics skeleton: `Diagnostic { id, severity, span, args }`, JSON
-   rendering, dialect template table seed (82 conditions from ZC-DIFF-08 +
-   HC-ERR-*), `no_warn` scope placeholder. ✅ implemented with a 41/82
-   catalog seed (the corpus-grouped subset); remaining 41 extracted at
-   M1/M2 (M1 raised the catalog to 64 IDs — `HC-D042…64` parse-site and
-   lexer messages; the rest land with M2 sema wording — see
-   `research/notes/m1-implementation.md`); `no_warn` is a parser statement — arrives with M1 grammar.
+4. Diagnostics: ✅ implemented, then redesigned in the M1 corrective pass. A
+   single typed `DiagId` registry (`diag/ids.rs`) is now the source of truth
+   for each condition's stable code (`HC-D###` language / `HC-C###`
+   compiler), governance class, severity, and original message — replacing the
+   historical verbatim-message catalog, the `original_message` escape hatch,
+   and hand-maintained numeric constants. 69 conditions are catalogued (64
+   language + 5 compiler); conformance asserts diagnostic
+   identity/condition/severity/span, never reference wording. Each rejection
+   is classified as a language restriction or an implementation limitation.
+   Remaining runtime messages land with M2 sema. See
+   `research/notes/m1-corrective-pass.md`.
 5. Conformance harness skeleton: manifest schema (`03` §4), runner modes,
    report artifacts; **no tests migrated yet** (they arrive with their
    milestones). ✅ `holyc-conformance` runs the strict-subset manifests with
@@ -83,6 +87,17 @@ exactly why V2 is an M0 task. **M0 outcome: trigger 1 not fired —
 x86-64 cross and s390x BE), conditional on PIC (`01` §13.8 item 8).**
 
 ### M1 — Lexer & parser (HolyC)  **[P — implemented 2026-12-13; results in `research/notes/m1-implementation.md`]**
+
+> **M1 corrective pass (2026-12-13).** The frontend was decoupled from
+> reference-implementation fidelity per the `AGENTS.md` design principles
+> ("language compatibility is required; implementation fidelity is not").
+> Done and verified: the diagnostics redesign (typed `DiagId` registry, own
+> messages, identity-based conformance — see
+> `research/notes/m1-corrective-pass.md`) and the governance-doc updates.
+> Remaining, recorded there with design and open decisions: the data-carrying
+> `TokenKind` refactor, the AST idiomatic-Rust audit, and the inline
+> reference-citation cleanup of production comments (the parser module doc is
+> already rewritten).
 
 **Scope:** lexer with char bitmaps, literals (decimal/hex/binary, char
 constants, strings with documented escapes), nested `/* */` comments,

@@ -7,7 +7,7 @@
 
 use std::process::ExitCode;
 
-use holyc_frontend::diag::Dialect;
+use holyc_frontend::dialect::Dialect;
 
 /// Crate version, reported by `--version`.
 const VERSION: &str = env!("CARGO_PKG_VERSION");

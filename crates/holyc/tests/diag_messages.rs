@@ -1,82 +1,58 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Regression tests pinning each diagnostic's numeric ID to the reference
-//! message the catalog renders for it.
+//! End-to-end diagnostic-identity tests: each construct below must emit the
+//! expected diagnostic condition (its stable `HC-D###` code), and the run's
+//! exit status must reflect error severity.
 //!
-//! The parser's `p_diag` constants and the catalog in
-//! `holyc_frontend::diag::catalog` must agree on the ID of every condition.
-//! A past off-by-one in the statement/declaration-error region made the
-//! parser emit IDs that rendered the *wrong* reference message — a missing
-//! `end:` rendered "Missing 'catch' at", and `break` outside a loop rendered
-//! "Not in fun.  Can't return a val ". These cases pin the rendered ID *and*
-//! message together so the drift cannot recur silently: changing either side
-//! without the other fails here.
+//! These assert diagnostic *identity* and exit behavior — never message
+//! wording. Messages are original and are not part of the conformance
+//! surface (see `AGENTS.md`, Design principles); the stable codes are.
 
 use holyc::driver;
-use holyc_frontend::diag::Dialect;
+use holyc_frontend::dialect::Dialect;
 
-/// `(fixture source, expected `HC-D###` id, expected reference-message
-/// substring)`. Messages are verbatim from the catalog (including the
-/// reference's trailing spaces and the double space in ID 25).
-const CASES: &[(&str, &str, &str)] = &[
+/// `(fixture source, expected diagnostic code)`.
+const CASES: &[(&str, &str)] = &[
     (
         "U0 F(I64 x) { switch (x) { start: a=1; } }\n",
-        "HC-D021",
-        "Missing 'end' at ",
+        "HC-D021", // switch 'start:' group without 'end:'
     ),
-    ("U0 F() { try { a=1; } }\n", "HC-D022", "Missing 'catch' at"),
-    ("break;\n", "HC-D024", "'break' not allowed"),
-    ("return 1;\n", "HC-D025", "Not in fun.  Can't return a val "),
-    ("F32 x;\n", "HC-D034", "Expecting type at "),
-    (
-        "U0 Bad(U8 arr[10]) { }\n",
-        "HC-D030",
-        "No arrays in fun args at ",
-    ),
-    (
-        "class A { U8 a; };\nclass C : A, B { U8 c; };\n",
-        "HC-D015",
-        "Only one base class allowed at this time at ",
-    ),
-    ("top:\n", "HC-D027", "No global labels at "),
-    (
-        "U0 F() { extern void G(); }\n",
-        "HC-D029",
-        "Not allowed in fun",
-    ),
-    ("U0 F() { I64 ***** x; }\n", "HC-D032", "Too many *'s at "),
-    (
-        "U0 F() { x=(I64i)y; }\n",
-        "HC-D010",
-        "Use TempleOS postfix typecasting at ",
-    ),
-    (
-        "U0 F() { I64 i; do i++ while (i<10) }\n",
-        "HC-D044",
-        "Missing ';' at",
-    ),
-    (
-        "#define FOO(a) a+1\n",
-        "HC-D060",
-        "#define function macros are not supported ",
-    ),
+    ("U0 F() { try { a=1; } }\n", "HC-D022"), // try without catch
+    ("break;\n", "HC-D024"),                  // break outside loop/switch
+    ("return 1;\n", "HC-D025"),               // return-with-value at file scope
+    ("F32 x;\n", "HC-D034"),                  // unimplemented type -> expected type
+    ("U0 Bad(U8 arr[10]) { }\n", "HC-D030"),  // array parameter
+    ("class A { U8 a; };\nclass C : A, B { U8 c; };\n", "HC-D015"), // second base class
+    ("top:\n", "HC-D027"),                    // label at global scope
+    ("U0 F() { extern void G(); }\n", "HC-D029"), // global-only decl in function
+    ("U0 F() { I64 ***** x; }\n", "HC-D032"), // pointer too deep
+    ("U0 F() { x=(I64i)y; }\n", "HC-D010"),   // prefix cast
+    ("U0 F() { I64 i; do i++ while (i<10) }\n", "HC-D044"), // do..while missing trailing ';'
+    ("#define FOO(a) a+1\n", "HC-D060"),      // function-like #define
 ];
 
-/// Every case renders its catalogued reference message under the expected ID.
+/// Each case emits its expected diagnostic identity and exits nonzero.
 #[test]
-fn diagnostic_ids_render_reference_messages() {
-    for (src, want_id, want_msg) in CASES {
+fn constructs_emit_expected_diagnostic_identities() {
+    for (src, want) in CASES {
         let run = driver::parse_str("t.hc", src, Dialect::HolyC);
-        let got = run
-            .diagnostics
-            .first()
-            .unwrap_or_else(|| panic!("expected a diagnostic for {src:?}"));
         assert!(
-            got.contains(want_id),
-            "{src:?}: expected {want_id} in {got:?}"
+            run.diag_ids.iter().any(|id| id == want),
+            "{src:?}: expected {want} among {:?}\nrendered: {:?}",
+            run.diag_ids,
+            run.diagnostics
         );
-        assert!(
-            got.contains(want_msg),
-            "{src:?}: expected message {want_msg:?} in {got:?}"
+        assert_eq!(
+            run.exit_code(),
+            1,
+            "{src:?}: an error-severity diagnostic must exit 1"
         );
     }
+}
+
+/// A clean program emits no diagnostics and exits zero.
+#[test]
+fn clean_program_exits_zero() {
+    let run = driver::parse_str("t.hc", "U0 F(I64 x) { return x; }\n", Dialect::HolyC);
+    assert!(run.diag_ids.is_empty(), "unexpected: {:?}", run.diag_ids);
+    assert_eq!(run.exit_code(), 0);
 }

@@ -10,8 +10,8 @@
 
 use std::path::Path;
 
-use holyc_frontend::diag::{Dialect, Severity, render_human};
-use holyc_frontend::dialect::{CompileMode, CompilerOptions};
+use holyc_frontend::diag::{Severity, render_human};
+use holyc_frontend::dialect::{CompileMode, CompilerOptions, Dialect};
 use holyc_frontend::lexer::Lexer;
 use holyc_frontend::parser::{Parser, ast::Unit};
 
@@ -66,7 +66,7 @@ pub fn parse_str(name: &str, text: &str, dialect: Dialect) -> ParseRun {
     lx.push_str_source(name, text);
     let mut p = Parser::new(&mut lx);
     let unit = p.parse_unit();
-    finish(unit, p.failed(), &mut lx, dialect)
+    finish(unit, p.failed(), &mut lx)
 }
 
 /// Lexes and parses the file at `path`.
@@ -79,31 +79,27 @@ pub fn parse_file(path: &Path, dialect: Dialect) -> Option<ParseRun> {
     let _ = file;
     let mut p = Parser::new(&mut lx);
     let unit = p.parse_unit();
-    Some(finish(unit, p.failed(), &mut lx, dialect))
+    Some(finish(unit, p.failed(), &mut lx))
 }
 
 /// Renders the lexer's diagnostics and counts severities.
-fn finish(unit: Unit, parser_failed: bool, lx: &mut Lexer, dialect: Dialect) -> ParseRun {
+fn finish(unit: Unit, parser_failed: bool, lx: &mut Lexer) -> ParseRun {
     let names = lx.source().file_names();
     let diagnostics: Vec<String> = lx
         .diagnostics()
         .iter()
-        .map(|d| render_human(d, dialect, &names))
+        .map(|d| render_human(d, &names))
         .collect();
-    let diag_ids: Vec<String> = lx
-        .diagnostics()
-        .iter()
-        .map(|d| d.id.formatted(d.class))
-        .collect();
+    let diag_ids: Vec<String> = lx.diagnostics().iter().map(|d| d.id.formatted()).collect();
     let errors = lx
         .diagnostics()
         .iter()
-        .filter(|d| d.severity == Severity::Error)
+        .filter(|d| d.severity() == Severity::Error)
         .count();
     let warnings = lx
         .diagnostics()
         .iter()
-        .filter(|d| d.severity == Severity::Warning)
+        .filter(|d| d.severity() == Severity::Warning)
         .count();
     ParseRun {
         unit,

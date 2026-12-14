@@ -520,21 +520,28 @@ signature handling before any consumer exists.
 
 | Class | Contents | Governance |
 |---|---|---|
-| **D — language/reference** | the 82 catalogued conditions (ZC-DIFF-08), HC-ERR-*, conformance trigger messages (`"Missing 'end' at "`, `"switch range error at "`, `"Too many *'s at "`, `"Duplicate case at "`, `"Expecting '(' or '[' at "`, …) | stable IDs; per-dialect templates; exact reference message prefixes; conformance-tested |
+| **D — language** | the catalogued language conditions (HC-ERR-*, conformance triggers: unterminated `start:` group, switch-range limit, pointer-depth limit, duplicate case, …) | stable typed IDs and `HC-D###` codes; original, informative message wording (no verbatim reference text in production); conformance-tested by identity/condition/severity/span |
 | **C — compiler-original** | ICEs, CLI/option errors, permissive-typing edges with no reference counterpart (§5.3) | IDs marked `compiler-original`; never expected by D-class tests |
 | **R — runtime** | exception reporting (`PutExcept`/Panic-shaped output via host hooks), unhandled-exception termination | owned by `holyc-runtime` + host, not the compiler |
 | **T — target/capability** | unsupported-feature diagnostics from the capability table (AArch64 `asm{}`/`interrupt`/flag builtins, USE16/32 + RET/jmp-out in islands, non-adjacent `Carry` warning, `reg Rn`+asm warning) | emitted only when the feature is used |
 
-- **Permissiveness rule**: the reference silently accepts a great deal (no
-  type checking; asm "will not report certain invalid forms"; `%o`
-  silently discarded). Adding *new* warnings would change observable
-  compiler output, so D-class output stays exactly catalogued and C-class
-  extras are opt-in (`--extra-warnings`, off by default) — conformance
-goldens remain stable.
-- **Structure**: `Diagnostic { class, id, severity, span, args }`;
-  rendering is per-dialect (ZealC templates append file:line where
-  ZC-DIFF-09/10 say so). Human output preserves the reference message wording
-  as a prefix so golden tests can match documented strings exactly.
+- **Permissiveness rule**: the language silently accepts a great deal (no
+  type checking at parse time; some asm forms unchecked). Adding *new*
+  warnings would change observable compiler output, so D-class conditions stay
+  exactly catalogued and C-class extras are opt-in (`--extra-warnings`, off
+  by default) — conformance goldens remain stable.
+- **Structure**: `Diagnostic { class, id, severity, span, args }`, with
+  diagnostic identities drawn from a single typed registry (no hand-synced
+  numeric constants, so an emitter cannot drift from the catalog). Messages
+  are original and informative; conformance asserts diagnostic
+  **identity, condition, severity, and span** — never reference wording or
+  whitespace. Reference message wording, citations, and per-dialect template
+  deltas are research material (`research/`, `03`), not production output.
+- **Restrictions are classified**: each rejection is a *language restriction*
+  (HolyC lacks the construct — no ternary, no `continue`, no function-macro
+  `#define`) or an *implementation limitation* (a feature this compiler has
+  not implemented yet). Reference-implementation limitations are not adopted
+  as language rules without an explicit, recorded decision.
 - **Machine output**: JSON diagnostics for the harness (`03` §3).
 - **`no_warn`**: scope-based warning suppression parsed as a statement
   (HC-STM/`holyc/05`); error conditions are never suppressed.

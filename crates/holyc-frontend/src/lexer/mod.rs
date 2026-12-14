@@ -57,25 +57,19 @@ pub use token::{
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::diag::{
-    Arg, Diagnostic, DiagnosticClass, DiagnosticId, FileId, Position, Severity, Span,
-};
+use crate::diag::{Arg, DiagId, Diagnostic, FileId, Position, Severity, Span};
 use crate::dialect::CompileMode;
 use crate::dialect::CompilerOptions;
 
-/// Identifier length limit (`STR_LEN`; the reference raises
-/// `"Ident limited to STR_LEN chars at "` at `Compiler/Lex.HC`:476). The
-/// reference `STR_LEN` is 144 (`Kernel/KernelA.HH`:41) — an identifier of
-/// 144 chars raises the diagnostic regardless of what follows (the check
-/// fires before the next character is examined).
+/// Maximum identifier length. An identifier longer than this raises
+/// [`DiagId::IdentTooLong`]; the check fires as soon as the limit is exceeded,
+/// before the rest of the identifier is examined.
 pub const STR_LEN: usize = 144;
 
-/// Built-in type names and sizes (`Compiler/CInit.HC`
-/// `internal_types_table`, `INTERNAL_TYPES_NUM` 17).
+/// Built-in type names and their sizes in bytes.
 ///
-/// Note the audited quirk: bare `I16`/`U16` are **not** type names in the
-/// TempleOS table — only `I16i`/`U16i` (bare `I16`/`U16` exist as asm
-/// keywords). Recorded in the M1 implementation notes.
+/// Note the quirk: bare `I16`/`U16` are **not** built-in type names — only
+/// `I16i`/`U16i` are (bare `I16`/`U16` are reserved as asm keywords).
 pub const BUILTIN_TYPE_SIZES: &[(&str, u32)] = &[
     ("I0i", 0),
     ("I0", 0),
@@ -103,49 +97,6 @@ pub fn builtin_type_size(name: &str) -> Option<u32> {
         .iter()
         .find(|(n, _)| *n == name)
         .map(|&(_, s)| s)
-}
-
-/// C-class (compiler-original) diagnostic IDs used by this module.
-///
-/// Project numbering (rendered `HC-C###`); never expected by D-class
-/// conformance tests (`docs/01-architecture.md` §9).
-pub mod c_diag {
-    use crate::diag::DiagnosticId;
-
-    /// `#include` target could not be read.
-    pub const INCLUDE_OPEN: DiagnosticId = DiagnosticId(1);
-    /// `#include` nesting exceeded `CompilerOptions::max_include_depth`.
-    pub const INCLUDE_DEPTH: DiagnosticId = DiagnosticId(2);
-    /// `#define` expansion chain exceeded `CompilerOptions::max_define_depth`.
-    pub const DEFINE_DEPTH: DiagnosticId = DiagnosticId(3);
-    /// `#exe` encountered but deferred at M1.
-    pub const EXE_DEFERRED: DiagnosticId = DiagnosticId(4);
-    /// `offset(...)` inside a constant expression — deferred to M2 (needs
-    /// class layout).
-    pub const CONST_OFFSET_DEFERRED: DiagnosticId = DiagnosticId(5);
-}
-
-/// D-class catalog IDs referenced by this module (kept next to the emission
-/// sites for auditability).
-mod d_diag {
-    use crate::diag::DiagnosticId;
-
-    /// `"Ident limited to STR_LEN chars at "` (HC-LEX-09, catalog ID 1).
-    pub const IDENT_LIMIT: DiagnosticId = DiagnosticId(1);
-    /// `"Char const limited to 8 chars at "` (HC-LEX-21, catalog ID 2).
-    pub const CHAR_CONST_LIMIT: DiagnosticId = DiagnosticId(2);
-    /// `"Invalid lval at "` — unknown identifier in expression position.
-    pub const INVALID_LVAL: DiagnosticId = DiagnosticId(3);
-    /// `"Missing ')' at "` (catalog ID 42) — `defined(...)` paren mismatch.
-    pub const MISSING_RPAREN: DiagnosticId = DiagnosticId(42);
-    /// `"Missing expression at "` (catalog ID 52).
-    pub const MISSING_EXPRESSION: DiagnosticId = DiagnosticId(52);
-    /// `"Assert Failed "` (warning; HC-LEX-28, catalog ID 61).
-    #[allow(dead_code)] // emitted from M2 (evaluation)
-    pub const ASSERT_FAILED: DiagnosticId = DiagnosticId(61);
-    /// `"#define function macros are not supported "` (project decision,
-    /// docs/01 §7.1 — the M1 rejection gate; catalog ID 60).
-    pub const FUNC_MACRO: DiagnosticId = DiagnosticId(60);
 }
 
 /// Constant-expression value for `#if` evaluation.
@@ -215,8 +166,7 @@ fn default_reader(path: &Path) -> Option<Vec<u8>> {
 /// # Usage
 ///
 /// ```
-/// # use holyc_frontend::diag::Dialect;
-/// # use holyc_frontend::dialect::{CompileMode, CompilerOptions};
+/// # use holyc_frontend::dialect::{CompileMode, CompilerOptions, Dialect};
 /// # use holyc_frontend::lexer::{Lexer, TokenKind};
 /// let mut lx = Lexer::new(CompilerOptions::new(Dialect::HolyC, CompileMode::ParseOnly));
 /// lx.push_str_source("t.hc", "I64 x=1;");
@@ -359,10 +309,10 @@ impl Lexer {
         &self.opts
     }
 
-    /// Pushes a diagnostic from a sibling module (the parser records D-class
-    /// syntax errors through this; `docs/01-architecture.md` §9).
+    /// Pushes a diagnostic from a sibling module (the parser records syntax
+    /// errors through this).
     pub(crate) fn push_diagnostic(&mut self, d: Diagnostic) {
-        let severity = d.severity;
+        let severity = d.severity();
         self.diagnostics.push(d);
         match severity {
             Severity::Error => self.error_count += 1,
@@ -572,7 +522,7 @@ impl Lexer {
         loop {
             if buf.len() >= STR_LEN {
                 // HC-LEX-09.
-                self.lex_except(d_diag::IDENT_LIMIT, &[]);
+                self.lex_except(DiagId::IdentTooLong, &[]);
                 break;
             }
             let ch = self.gc();
@@ -600,7 +550,7 @@ impl Lexer {
             // expansion untouched.
             self.expansions_since_token += 1;
             if self.expansions_since_token > self.opts.max_define_depth {
-                self.c_error(c_diag::DEFINE_DEPTH, &[]);
+                self.c_error(DiagId::DefineDepthExceeded, &[]);
                 return Some(self.finish(TokenKind::Eof));
             }
             let id = self
@@ -888,7 +838,7 @@ impl Lexer {
         if ch != b'\'' {
             let c = self.gc();
             if c != 0 && c != b'\'' {
-                self.lex_except(d_diag::CHAR_CONST_LIMIT, &[]);
+                self.lex_except(DiagId::CharConstTooLong, &[]);
             }
         }
         let mut tok = self.finish(TokenKind::CharConst);
@@ -1098,58 +1048,32 @@ impl Lexer {
         }
     }
 
-    /// Emits a D-class catalog error at the current position (the reference
-    /// `LexExcept`). Sets `aborted` outside caught-expression contexts.
-    fn lex_except(&mut self, id: DiagnosticId, args: &[Arg]) {
+    /// Emits a language (D-class) error at the current position. Sets
+    /// `aborted` outside caught-expression contexts.
+    fn lex_except(&mut self, id: DiagId, args: &[Arg]) {
         let span = self.current_point_span();
-        self.diagnostics.push(Diagnostic::new(
-            DiagnosticClass::Language,
-            id,
-            Severity::Error,
-            Some(span),
-            args.to_vec(),
-        ));
+        self.diagnostics
+            .push(Diagnostic::new(id, Some(span), args.to_vec()));
         self.error_count += 1;
         if !self.recoverable {
             self.aborted = true;
         }
     }
 
-    /// Emits a D-class catalog warning (the reference `LexWarn`).
-    #[allow(dead_code)] // M2 emits warning-class conditions
-    fn lex_warn(&mut self, id: DiagnosticId, args: &[Arg]) {
+    /// Emits a language (D-class) warning at the current position.
+    #[allow(dead_code)] // warning-class conditions are emitted from M2
+    fn lex_warn(&mut self, id: DiagId, args: &[Arg]) {
         let span = self.current_point_span();
-        self.diagnostics.push(Diagnostic::new(
-            DiagnosticClass::Language,
-            id,
-            Severity::Warning,
-            Some(span),
-            args.to_vec(),
-        ));
+        self.diagnostics
+            .push(Diagnostic::new(id, Some(span), args.to_vec()));
         self.warning_count += 1;
     }
 
-    /// Emits a C-class (compiler-original) diagnostic and aborts.
-    fn c_error(&mut self, id: DiagnosticId, args: &[Arg]) {
+    /// Emits a compiler-original (C-class) diagnostic and aborts.
+    fn c_error(&mut self, id: DiagId, args: &[Arg]) {
         let span = self.current_point_span();
-        let message = match id {
-            c_diag::INCLUDE_OPEN => "cannot open include file ",
-            c_diag::INCLUDE_DEPTH => "maximum include depth exceeded ",
-            c_diag::DEFINE_DEPTH => "maximum #define expansion depth exceeded ",
-            c_diag::EXE_DEFERRED => "#exe is deferred at M1 ",
-            c_diag::CONST_OFFSET_DEFERRED => "offset() in constant expression is deferred to M2 ",
-            _ => "compiler error ",
-        }
-        .to_string();
-        let mut d = Diagnostic::original(
-            DiagnosticClass::Compiler,
-            id,
-            Severity::Error,
-            Some(span),
-            message,
-        );
-        d.args = args.to_vec();
-        self.diagnostics.push(d);
+        self.diagnostics
+            .push(Diagnostic::new(id, Some(span), args.to_vec()));
         self.error_count += 1;
         self.aborted = true;
     }
@@ -1227,7 +1151,7 @@ impl Lexer {
         let name = tok.str_value().to_string();
         let defaulted = ext_dft(&name, self.opts.dialect_spec.include_default_ext);
         if self.src.depth() >= self.opts.max_include_depth {
-            self.c_error(c_diag::INCLUDE_DEPTH, &[]);
+            self.c_error(DiagId::IncludeDepthExceeded, &[]);
             return None;
         }
         let path = self.src.resolve_include(&defaulted);
@@ -1239,7 +1163,7 @@ impl Lexer {
                 None
             }
             None => {
-                self.c_error(c_diag::INCLUDE_OPEN, &[Arg::Text(defaulted)]);
+                self.c_error(DiagId::IncludeOpen, &[Arg::Text(defaulted)]);
                 None
             }
         }
@@ -1319,7 +1243,7 @@ impl Lexer {
             .skip_while(|b| is_non_eol_white(*b))
             .collect();
         if trimmed.first() == Some(&b'(') {
-            self.lex_except(d_diag::FUNC_MACRO, &[]);
+            self.lex_except(DiagId::FunctionMacroDefine, &[]);
         }
         self.defines
             .insert(name, String::from_utf8_lossy(&body).into_owned());
@@ -1339,7 +1263,7 @@ impl Lexer {
     /// `#exe` — deferred at M1 (C-class diagnostic; compile aborts).
     fn directive_exe(&mut self) -> Option<Token> {
         let _ = self.scan();
-        self.c_error(c_diag::EXE_DEFERRED, &[]);
+        self.c_error(DiagId::ExeUnsupported, &[]);
         None
     }
 
@@ -1829,7 +1753,7 @@ impl Lexer {
                 let v = self.eval_or()?;
                 let close = self.next_token();
                 if close.kind != TokenKind::Punct(Punct::RParen) {
-                    self.lex_except(d_diag::MISSING_RPAREN, &[]);
+                    self.lex_except(DiagId::MissingRParen, &[]);
                     return None;
                 }
                 Some(v)
@@ -1840,13 +1764,13 @@ impl Lexer {
                     Some((Keyword::Defined, 43)) => self.eval_defined(),
                     Some((Keyword::SizeOf, 13)) => self.eval_sizeof(),
                     Some((Keyword::Offset, 26)) => {
-                        self.c_error(c_diag::CONST_OFFSET_DEFERRED, &[]);
+                        self.c_error(DiagId::ConstOffsetUnsupported, &[]);
                         None
                     }
                     _ => {
                         // Unknown identifier: defines were expanded at scan
                         // time, so anything left is undefined.
-                        self.lex_except(d_diag::INVALID_LVAL, &[]);
+                        self.lex_except(DiagId::NotAssignable, &[]);
                         None
                     }
                 }
@@ -1861,7 +1785,7 @@ impl Lexer {
             }
             TokenKind::Punct(Punct::Dollar) => Some(ConstVal::Int(0)),
             _ => {
-                self.lex_except(d_diag::MISSING_EXPRESSION, &[]);
+                self.lex_except(DiagId::MissingExpression, &[]);
                 None
             }
         }
@@ -1885,7 +1809,7 @@ impl Lexer {
         for _ in 0..parens {
             let c = self.next_token();
             if c.kind != TokenKind::Punct(Punct::RParen) {
-                self.lex_except(d_diag::MISSING_RPAREN, &[]);
+                self.lex_except(DiagId::MissingRParen, &[]);
                 return None;
             }
         }
@@ -1905,12 +1829,12 @@ impl Lexer {
             TokenKind::Ident => match builtin_type_size(tok.ident_name()) {
                 Some(s) => i64::from(s),
                 None => {
-                    self.lex_except(d_diag::INVALID_LVAL, &[]);
+                    self.lex_except(DiagId::NotAssignable, &[]);
                     return None;
                 }
             },
             _ => {
-                self.lex_except(d_diag::MISSING_EXPRESSION, &[]);
+                self.lex_except(DiagId::MissingExpression, &[]);
                 return None;
             }
         };
@@ -1923,7 +1847,7 @@ impl Lexer {
         for _ in 0..parens {
             let c = self.next_token();
             if c.kind != TokenKind::Punct(Punct::RParen) {
-                self.lex_except(d_diag::MISSING_RPAREN, &[]);
+                self.lex_except(DiagId::MissingRParen, &[]);
                 return None;
             }
         }
@@ -2030,7 +1954,7 @@ fn const_arith(a: ConstVal, b: ConstVal, op: ArithOp) -> Option<ConstVal> {
         ArithOp::Mul => x.wrapping_mul(y),
         ArithOp::Div => {
             if y == 0 {
-                return None; // caller reports; see c_diag::CONST_DIV_ZERO
+                return None; // division by zero in a constant expression; the caller handles it
             }
             x.wrapping_div(y)
         }
@@ -2107,8 +2031,8 @@ impl Iterator for TokenIter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::diag::Dialect;
     use crate::dialect::CompileMode;
+    use crate::dialect::Dialect;
 
     fn lex_all(src: &str) -> (Vec<Token>, Lexer) {
         let mut lx = Lexer::new(CompilerOptions::default());
@@ -2304,7 +2228,7 @@ mod tests {
     fn char_const_limit() {
         let (_, lx) = lex_all("'abcdefghi'");
         assert_eq!(lx.error_count(), 1);
-        assert_eq!(lx.diagnostics()[0].id, DiagnosticId(2));
+        assert_eq!(lx.diagnostics()[0].id, DiagId::CharConstTooLong);
     }
 
     /// Ident limit diagnostic (HC-LEX-09 / catalog ID 1).
@@ -2313,7 +2237,7 @@ mod tests {
         let long = "x".repeat(STR_LEN + 1);
         let (_, lx) = lex_all(&long);
         assert_eq!(lx.error_count(), 1);
-        assert_eq!(lx.diagnostics()[0].id, DiagnosticId(1));
+        assert_eq!(lx.diagnostics()[0].id, DiagId::IdentTooLong);
     }
 
     /// Function-macro `#define` rejection (project decision, catalog 60).
@@ -2321,7 +2245,7 @@ mod tests {
     fn func_macro_rejected() {
         let (_, lx) = lex_all("#define SQ(x) ((x)*(x))\n");
         assert_eq!(lx.error_count(), 1);
-        assert_eq!(lx.diagnostics()[0].id, DiagnosticId(60));
+        assert_eq!(lx.diagnostics()[0].id, DiagId::FunctionMacroDefine);
     }
 
     /// `#define` body mechanics: continuation, comment strip, backslash
@@ -2433,7 +2357,7 @@ mod tests {
         lx.push_str_source("main.hc", "#include \"nope\"\n");
         let _: Vec<Token> = lx.token_names().collect();
         assert_eq!(lx.error_count(), 1);
-        assert_eq!(lx.diagnostics()[0].class, DiagnosticClass::Compiler);
+        assert_eq!(lx.diagnostics()[0].id, DiagId::IncludeOpen);
         assert!(lx.aborted());
     }
 
@@ -2455,7 +2379,7 @@ mod tests {
         lx.push_str_source("main.hc", "#include \"loop\"\n");
         let _: Vec<Token> = lx.token_names().collect();
         assert!(lx.aborted());
-        assert_eq!(lx.diagnostics()[0].id, crate::lexer::c_diag::INCLUDE_DEPTH);
+        assert_eq!(lx.diagnostics()[0].id, DiagId::IncludeDepthExceeded);
     }
 
     /// Self-referential `#define` chains hit the define-depth guard.
@@ -2463,7 +2387,7 @@ mod tests {
     fn define_depth_guard() {
         let (_, lx) = lex_all("#define R R\nR");
         assert!(lx.aborted());
-        assert_eq!(lx.diagnostics()[0].id, crate::lexer::c_diag::DEFINE_DEPTH);
+        assert_eq!(lx.diagnostics()[0].id, DiagId::DefineDepthExceeded);
     }
 
     /// Span positions track lines/columns.

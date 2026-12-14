@@ -1,0 +1,521 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! The diagnostic registry: every diagnostic this compiler can emit, defined
+//! once.
+//!
+//! [`DiagId`] is a typed enumeration of diagnostic conditions. It is the
+//! single source of truth for a diagnostic's stable code, governance class,
+//! severity, message, and the language condition that triggers it — emitters
+//! reference a variant, so there are no hand-maintained numeric constants that
+//! can drift out of sync (see `AGENTS.md`, Design principles).
+//!
+//! # Messages are ours
+//!
+//! Diagnostic text is original and informative. It deliberately does **not**
+//! reproduce any reference compiler's wording, punctuation, or trailing
+//! whitespace; conformance asserts diagnostic *identity, condition, severity,
+//! and span*, never message text. Historical reference wording and source
+//! citations live in the research corpus, not here.
+//!
+//! # Restrictions vs. limitations
+//!
+//! Each rejection is one of:
+//!
+//! - a **language restriction** — HolyC genuinely lacks the construct (no
+//!   ternary, no `continue`, no function-like `#define`); or
+//! - an **implementation limitation** — a feature this compiler has not
+//!   implemented yet (marked as such on the variant).
+//!
+//! A reference-implementation limitation is never adopted as a language rule
+//! without an explicit decision; the variants below record which is which.
+
+use crate::diag::{DiagnosticClass, Severity};
+
+/// A typed diagnostic identity.
+///
+/// Each variant is one diagnostic condition. The discriminant is an internal
+/// ordinal; the externally visible code is [`DiagId::code`] combined with
+/// [`DiagId::class`] (rendered [`DiagId::formatted`], e.g. `HC-D021`). Codes
+/// are stable: once assigned, a variant's code never changes meaning.
+///
+/// [`DiagnosticClass`]: crate::diag::DiagnosticClass
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u16)]
+#[non_exhaustive]
+pub enum DiagId {
+    // ---- D-class: lexical ----
+    /// Identifier exceeds the maximum length.
+    IdentTooLong,
+    /// Character constant exceeds the supported size.
+    CharConstTooLong,
+
+    // ---- D-class: expression / statement / declaration conditions ----
+    /// Assignment left-hand side is not assignable.
+    NotAssignable,
+    /// `&` applied to a non-addressable expression.
+    NotAddressable,
+    /// Indexing applied to a scalar.
+    NotIndexable,
+    /// `sizeof`/`offset` operand is not a class type.
+    NotAClass,
+    /// Unknown class member.
+    UnknownMember,
+    /// `sizeof` applied to something without a defined size.
+    SizeUndefined,
+    /// `offset()` used without a member selector.
+    OffsetNeedsMember,
+    /// C-style prefix cast used instead of the postfix form.
+    PrefixCast,
+    /// `&` applied to an extern function.
+    AddrOfExternFun,
+    /// Forward-reference violation.
+    IllegalForwardRef,
+    /// Variadic-family call missing its format header.
+    MissingFormatHeader,
+    /// A reserved or unfinished construct was used.
+    FeatureNotImplemented,
+    /// More than one base class on a class declaration.
+    MultipleBaseClasses,
+    /// `_extern`/`_import` misused without a system-symbol label.
+    ExpectSystemLabel,
+    /// `import` is not needed in this compile mode.
+    ImportNotNeeded,
+    /// Data-heap global initialization in AOT mode.
+    GlobalDataHeapAot,
+    /// Switch case range is invalid.
+    SwitchRangeInvalid,
+    /// Duplicate case value in a switch.
+    DuplicateCase,
+    /// `start:` group without a matching `end:`.
+    MissingSwitchEnd,
+    /// `try` without `catch`.
+    MissingCatch,
+    /// Kernel try-helper (`SysTry`/`SysUntry`) misuse.
+    MissingSysTryHeader,
+    /// `break` outside a loop or switch.
+    BreakNotAllowed,
+    /// `return` with a value outside a function.
+    ReturnValueOutsideFun,
+    /// Duplicate label.
+    DuplicateLabel,
+    /// Label at global scope.
+    LabelAtGlobalScope,
+    /// `goto` to an undefined label.
+    UndefinedLabel,
+    /// A global-only statement appears inside a function.
+    NotAllowedInFun,
+    /// Array-typed function parameter.
+    ArrayParameter,
+    /// Invalid (non-constant) array dimension.
+    InvalidArraySize,
+    /// Pointer depth exceeds the dialect limit.
+    PointerTooDeep,
+    /// `static union` declaration.
+    StaticUnionUnsupported,
+    /// Missing or unknown type name.
+    ExpectedType,
+    /// Duplicate global definition.
+    Redefinition,
+
+    // ---- D-class: assembler directives ----
+    /// `ORG` inside a function asm block.
+    OrgInFunAsm,
+    /// Second `ORG` directive.
+    MultipleOrg,
+    /// `ORG` not first in its block.
+    OrgNotFirst,
+    /// `ALIGN` inside a function asm block.
+    AlignInFunAsm,
+    /// `ALIGN` that is not a power of two.
+    AlignNotPowerOfTwo,
+    /// `ALIGN` exceeding the compile-mode limit.
+    AlignTooLarge,
+
+    // ---- D-class: syntax / punctuation ----
+    /// Unterminated `(`.
+    MissingRParen,
+    /// Missing `,` in a list.
+    ExpectedComma,
+    /// Statement not terminated by `;`.
+    MissingSemi,
+    /// Missing `:` on case/default/label.
+    ExpectedColon,
+    /// Missing `(`.
+    ExpectedLParen,
+    /// An identifier was required but absent.
+    ExpectedIdentifier,
+    /// Unterminated `[`.
+    MissingRBrack,
+    /// Missing `{`.
+    ExpectedLBrace,
+    /// Unterminated `{`.
+    MissingRBrace,
+    /// Function-pointer declarator missing `)`.
+    ExpectedRParen,
+    /// No expression where one is required.
+    MissingExpression,
+    /// `do` without its `while`.
+    MissingWhile,
+    /// Member-offset setter missing `=`.
+    ExpectedEquals,
+    /// Switch subject missing `(` or `[`.
+    ExpectedSwitchHeader,
+    /// Function-pointer declarator missing `*`.
+    ExpectedStar,
+    /// `_extern`/`_import` target is not a system symbol.
+    ExpectedSystemSymbol,
+    /// Undefined identifier in statement position.
+    UndefinedIdentifier,
+    /// Bare asm opcode outside an asm block.
+    AsmOpcodeOutsideBlock,
+    /// Function-like `#define` (a language restriction: HolyC has none).
+    FunctionMacroDefine,
+    /// `#assert` expression not true.
+    AssertFailed,
+    /// `offset(X)` operand missing a `.member` link.
+    OffsetNeedsDotMember,
+    /// `sizeof`/`offset` operand does not start with a type/class name.
+    SizeOfOperandNotType,
+    /// `sizeof`/`offset` member path missing the member name.
+    SizeOfMemberMissing,
+
+    // ---- C-class: compiler-original ----
+    /// An `#include` target could not be opened.
+    IncludeOpen,
+    /// `#include` nesting exceeded the configured limit.
+    IncludeDepthExceeded,
+    /// `#define` expansion chain exceeded the configured limit.
+    DefineDepthExceeded,
+    /// `#exe` is not supported by this compiler.
+    ExeUnsupported,
+    /// `offset()` in a constant expression is not supported.
+    ConstOffsetUnsupported,
+}
+
+// One table defines each diagnostic's stable code, class, severity, message,
+// and triggering condition. The enum variants and every accessor below are
+// generated from it, so the registry cannot drift out of sync.
+macro_rules! diagnostics {
+    ($( $variant:ident => code $code:expr, class $class:ident, severity $sev:ident,
+        message $msg:literal, condition $cond:literal ; )*) => {
+        impl DiagId {
+            /// Every diagnostic in the registry, in declaration order.
+            pub const ALL: &'static [DiagId] = &[ $( Self::$variant, )* ];
+
+            /// The stable, class-local numeric code. Combined with
+            /// [`DiagId::class`] it forms the externally visible identifier.
+            #[must_use]
+            pub const fn code(self) -> u16 {
+                match self { $( Self::$variant => $code, )* }
+            }
+
+            /// The governance class of this diagnostic.
+            #[must_use]
+            pub const fn class(self) -> DiagnosticClass {
+                match self { $( Self::$variant => DiagnosticClass::$class, )* }
+            }
+
+            /// Whether this diagnostic stops the build or annotates it.
+            #[must_use]
+            pub const fn severity(self) -> Severity {
+                match self { $( Self::$variant => Severity::$sev, )* }
+            }
+
+            /// The original, informative diagnostic message (no placeholders;
+            /// location is appended by the renderer).
+            #[must_use]
+            pub const fn message(self) -> &'static str {
+                match self { $( Self::$variant => $msg, )* }
+            }
+
+            /// The language condition that triggers this diagnostic.
+            #[must_use]
+            pub const fn condition(self) -> &'static str {
+                match self { $( Self::$variant => $cond, )* }
+            }
+
+            /// The stable externally visible code, e.g. `HC-D021` or `HC-C001`.
+            #[must_use]
+            pub fn formatted(self) -> String {
+                format!("HC-{}{:03}", self.class().tag(), self.code())
+            }
+        }
+    };
+}
+
+diagnostics! {
+    // ---- D-class: lexical (HC-D001…) ----
+    IdentTooLong => code 1, class Language, severity Error,
+        message "identifier is too long",
+        condition "identifier exceeds the maximum length";
+    CharConstTooLong => code 2, class Language, severity Error,
+        message "character constant is too long",
+        condition "character constant exceeds the supported size";
+    NotAssignable => code 3, class Language, severity Error,
+        message "expression is not assignable",
+        condition "assignment left-hand side is not an lvalue";
+    NotAddressable => code 4, class Language, severity Error,
+        message "operand of '&' is not addressable",
+        condition "'&' applied to a non-addressable expression";
+    NotIndexable => code 5, class Language, severity Error,
+        message "operand of '[]' is not an array or pointer",
+        condition "indexing applied to a scalar";
+    NotAClass => code 6, class Language, severity Error,
+        message "sizeof/offset requires a class type",
+        condition "sizeof/offset operand is not a class";
+    UnknownMember => code 7, class Language, severity Error,
+        message "class has no such member",
+        condition "unknown class member";
+    SizeUndefined => code 8, class Language, severity Error,
+        message "sizeof does not apply here: the size is not defined",
+        condition "sizeof of something without a defined size";
+    OffsetNeedsMember => code 9, class Language, severity Error,
+        message "offset() requires a member access",
+        condition "offset() used without a member selector";
+    PrefixCast => code 10, class Language, severity Error,
+        message "use a postfix cast: write `value (Type)` rather than `(Type)value`",
+        condition "C-style prefix cast used instead of the postfix form";
+    AddrOfExternFun => code 11, class Language, severity Error,
+        message "cannot take the address of an extern function",
+        condition "'&' applied to an extern function";
+    IllegalForwardRef => code 12, class Language, severity Error,
+        message "invalid forward reference",
+        condition "forward-reference violation";
+    MissingFormatHeader => code 13, class Language, severity Error,
+        message "call is missing its format-string header",
+        condition "variadic-family call without the required header";
+    FeatureNotImplemented => code 14, class Language, severity Error,
+        message "this language feature is not implemented",
+        condition "reserved or unfinished construct";
+    MultipleBaseClasses => code 15, class Language, severity Error,
+        message "a class can have at most one base class",
+        condition "more than one base class on a class declaration";
+    ExpectSystemLabel => code 16, class Language, severity Error,
+        message "_extern/_import requires a system-symbol label",
+        condition "_extern/_import misused";
+    ImportNotNeeded => code 17, class Language, severity Error,
+        message "import is not needed in this compile mode",
+        condition "import used in JIT mode";
+    GlobalDataHeapAot => code 18, class Language, severity Error,
+        message "a data-heap global cannot be initialized in AOT mode",
+        condition "data-heap global initialization in AOT mode";
+    SwitchRangeInvalid => code 19, class Language, severity Error,
+        message "switch case range is invalid",
+        condition "case span too large or lower bound above upper bound";
+    DuplicateCase => code 20, class Language, severity Error,
+        message "duplicate case value in switch",
+        condition "repeated case value";
+    MissingSwitchEnd => code 21, class Language, severity Error,
+        message "switch 'start:' group is missing its 'end:'",
+        condition "start: group without a matching end:";
+    MissingCatch => code 22, class Language, severity Error,
+        message "try block is missing its catch block",
+        condition "try without catch";
+    MissingSysTryHeader => code 23, class Language, severity Error,
+        message "SysTry()/SysUntry() require the standard header form",
+        condition "kernel try-helper misuse";
+    BreakNotAllowed => code 24, class Language, severity Error,
+        message "'break' is only valid inside a loop or switch",
+        condition "break outside a loop or switch";
+    ReturnValueOutsideFun => code 25, class Language, severity Error,
+        message "cannot return a value outside a function",
+        condition "return with a value at file scope";
+    DuplicateLabel => code 26, class Language, severity Error,
+        message "duplicate label",
+        condition "duplicate goto label";
+    LabelAtGlobalScope => code 27, class Language, severity Error,
+        message "label is not allowed at global scope",
+        condition "global label inside function asm";
+    UndefinedLabel => code 28, class Language, severity Error,
+        message "goto target label is undefined",
+        condition "goto to a missing label";
+    NotAllowedInFun => code 29, class Language, severity Error,
+        message "this declaration is not allowed inside a function",
+        condition "global-only statement inside a function";
+    ArrayParameter => code 30, class Language, severity Error,
+        message "a parameter cannot be an array",
+        condition "array-typed function parameter";
+    InvalidArraySize => code 31, class Language, severity Error,
+        message "array dimension must be a compile-time constant",
+        condition "non-constant or invalid array dimension";
+    PointerTooDeep => code 32, class Language, severity Error,
+        message "pointer has too many levels",
+        condition "pointer depth exceeds the dialect limit";
+    StaticUnionUnsupported => code 33, class Language, severity Error,
+        message "static unions are not supported",
+        condition "static union declaration";
+    ExpectedType => code 34, class Language, severity Error,
+        message "expected a type name",
+        condition "missing or unknown type name";
+    Redefinition => code 35, class Language, severity Error,
+        message "symbol is already defined",
+        condition "duplicate global definition";
+    OrgInFunAsm => code 36, class Language, severity Error,
+        message "ORG is not allowed in a function asm block",
+        condition "ORG directive in a function asm block";
+    MultipleOrg => code 37, class Language, severity Error,
+        message "only one ORG directive is allowed",
+        condition "second ORG directive";
+    OrgNotFirst => code 38, class Language, severity Error,
+        message "ORG must be the first directive in its block",
+        condition "ORG directive not first in its block";
+    AlignInFunAsm => code 39, class Language, severity Error,
+        message "ALIGN is not allowed in a function asm block",
+        condition "ALIGN directive in a function asm block";
+    AlignNotPowerOfTwo => code 40, class Language, severity Error,
+        message "ALIGN must be a power of two",
+        condition "ALIGN that is not a power of two";
+    AlignTooLarge => code 41, class Language, severity Error,
+        message "ALIGN is too large for this compile mode",
+        condition "ALIGN exceeding the compile-mode limit";
+    MissingRParen => code 42, class Language, severity Error,
+        message "missing ')'",
+        condition "unterminated parenthesized expression, call, or control header";
+    ExpectedComma => code 43, class Language, severity Error,
+        message "expected ','",
+        condition "missing comma in an argument or statement list";
+    MissingSemi => code 44, class Language, severity Error,
+        message "missing ';'",
+        condition "statement not terminated by ';'";
+    ExpectedColon => code 45, class Language, severity Error,
+        message "expected ':'",
+        condition "missing ':' on case/default/label/start/end";
+    ExpectedLParen => code 46, class Language, severity Error,
+        message "expected '('",
+        condition "control keyword or function-pointer type without '('";
+    ExpectedIdentifier => code 47, class Language, severity Error,
+        message "expected an identifier",
+        condition "identifier required but absent";
+    MissingRBrack => code 48, class Language, severity Error,
+        message "missing ']'",
+        condition "unterminated array dimension or subscript";
+    ExpectedLBrace => code 49, class Language, severity Error,
+        message "expected '{'",
+        condition "block, aggregate initializer, or switch body without '{'";
+    MissingRBrace => code 50, class Language, severity Error,
+        message "missing '}'",
+        condition "unterminated block, aggregate initializer, or switch body";
+    ExpectedRParen => code 51, class Language, severity Error,
+        message "expected ')' in function-pointer declarator",
+        condition "function-pointer declarator missing ')'";
+    MissingExpression => code 52, class Language, severity Error,
+        message "expected an expression",
+        condition "expression position holding no expression";
+    MissingWhile => code 53, class Language, severity Error,
+        message "do requires a matching while",
+        condition "do..while without its while clause";
+    ExpectedEquals => code 54, class Language, severity Error,
+        message "expected '=' after a member offset",
+        condition "class member-offset setter without '='";
+    ExpectedSwitchHeader => code 55, class Language, severity Error,
+        message "switch expects '(' or '['",
+        condition "switch subject without '(' or '['";
+    ExpectedStar => code 56, class Language, severity Error,
+        message "function-pointer declarator expects '*'",
+        condition "function-pointer declarator '(*' missing the '*'";
+    ExpectedSystemSymbol => code 57, class Language, severity Error,
+        message "_extern/_import requires a system symbol",
+        condition "_extern/_import target is not a system symbol";
+    UndefinedIdentifier => code 58, class Language, severity Error,
+        message "undefined identifier",
+        condition "statement-initial identifier that is not a known symbol";
+    AsmOpcodeOutsideBlock => code 59, class Language, severity Error,
+        message "asm opcodes must appear inside an asm block",
+        condition "bare asm opcode keyword outside an asm block";
+    FunctionMacroDefine => code 60, class Language, severity Error,
+        message "function-like #define macros are not supported",
+        condition "function-like #define form (a language restriction: HolyC has none)";
+    AssertFailed => code 61, class Language, severity Warning,
+        message "assertion failed",
+        condition "#assert expression not true";
+    OffsetNeedsDotMember => code 62, class Language, severity Error,
+        message "offset() requires a '.member' access",
+        condition "offset() operand path without a '.member' link";
+    SizeOfOperandNotType => code 63, class Language, severity Error,
+        message "sizeof/offset expects a type or class name",
+        condition "sizeof/offset operand does not start with an identifier";
+    SizeOfMemberMissing => code 64, class Language, severity Error,
+        message "expected a member name after '.'",
+        condition "sizeof/offset member path without an identifier after '.'";
+
+    // ---- C-class: compiler-original (HC-C001…) ----
+    IncludeOpen => code 1, class Compiler, severity Error,
+        message "cannot open include file",
+        condition "#include target could not be read";
+    IncludeDepthExceeded => code 2, class Compiler, severity Error,
+        message "maximum include depth exceeded",
+        condition "#include nesting exceeded the configured limit";
+    DefineDepthExceeded => code 3, class Compiler, severity Error,
+        message "maximum #define expansion depth exceeded",
+        condition "#define expansion chain exceeded the configured limit";
+    ExeUnsupported => code 4, class Compiler, severity Error,
+        message "#exe is not supported by this compiler",
+        condition "#exe encountered (implementation limitation)";
+    ConstOffsetUnsupported => code 5, class Compiler, severity Error,
+        message "offset() in a constant expression is not supported",
+        condition "offset() inside a constant expression (implementation limitation)";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every D-class code is unique within its class and dense from 1.
+    #[test]
+    fn language_codes_are_dense_and_unique() {
+        let language: Vec<DiagId> = DiagId::ALL
+            .iter()
+            .copied()
+            .filter(|v| v.class() == DiagnosticClass::Language)
+            .collect();
+        let mut codes: Vec<u16> = language.iter().map(|v| v.code()).collect();
+        codes.sort_unstable();
+        let n = codes.len();
+        codes.dedup();
+        assert_eq!(codes.len(), n, "duplicate Language code");
+        // Dense from 1..=n.
+        assert_eq!(codes.first(), Some(&1));
+        assert_eq!(codes.last(), Some(&(n as u16)));
+        assert!(
+            n >= 64,
+            "expected at least 64 Language diagnostics, got {n}"
+        );
+    }
+
+    /// Codes are unique within each class (D and C overlap numerically but
+    /// never within a class).
+    #[test]
+    fn codes_unique_within_class() {
+        for class in [DiagnosticClass::Language, DiagnosticClass::Compiler] {
+            let variants: Vec<DiagId> = DiagId::ALL
+                .iter()
+                .copied()
+                .filter(|v| v.class() == class)
+                .collect();
+            let mut codes: Vec<u16> = variants.iter().map(|v| v.code()).collect();
+            let n = codes.len();
+            codes.sort_unstable();
+            codes.dedup();
+            assert_eq!(codes.len(), n, "duplicate {class:?} code");
+        }
+    }
+
+    /// Messages are non-empty and carry no trailing whitespace (the renderer
+    /// appends location; messages never encode historical spacing).
+    #[test]
+    fn messages_are_clean() {
+        for v in DiagId::ALL {
+            let m = v.message();
+            assert!(!m.is_empty(), "{v:?} has no message");
+            assert_eq!(m, m.trim_end(), "{v:?} message has trailing whitespace");
+            assert!(!v.condition().is_empty(), "{v:?} has no condition");
+        }
+    }
+
+    /// Formatted codes have the stable `HC-<class><3-digit>` shape.
+    #[test]
+    fn formatted_codes() {
+        assert_eq!(DiagId::MissingSwitchEnd.formatted(), "HC-D021");
+        assert_eq!(DiagId::IdentTooLong.formatted(), "HC-D001");
+        assert_eq!(DiagId::IncludeOpen.formatted(), "HC-C001");
+    }
+}

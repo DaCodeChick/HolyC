@@ -30,11 +30,7 @@ fn parse_clean(name: &str, src: &str) -> holyc_frontend::parser::ast::Unit {
     let u = p.parse_unit();
     let failed = p.failed();
     drop(p);
-    let diags: Vec<String> = lx
-        .diagnostics()
-        .iter()
-        .map(|d| d.id.formatted(d.class))
-        .collect();
+    let diags: Vec<String> = lx.diagnostics().iter().map(|d| d.id.formatted()).collect();
     assert!(
         diags.is_empty() && !failed,
         "{name}: expected a clean parse, got diags={diags:?} failed={failed}"

@@ -412,11 +412,11 @@ fn run_parse_manifest(m: &Manifest) -> Outcome {
         .to_path_buf();
     let source = manifest_dir.join(&m.source);
     let dialect = match m.dialect {
-        DialectApp::HolyC => holyc_frontend::diag::Dialect::HolyC,
-        DialectApp::ZealC => holyc_frontend::diag::Dialect::ZealC,
+        DialectApp::HolyC => holyc_frontend::dialect::Dialect::HolyC,
+        DialectApp::ZealC => holyc_frontend::dialect::Dialect::ZealC,
         // Differential parse manifests run the HolyC pass; ZealC deltas are
         // M6 (no premature dialect behavior at M1).
-        DialectApp::Both => holyc_frontend::diag::Dialect::HolyC,
+        DialectApp::Both => holyc_frontend::dialect::Dialect::HolyC,
     };
     let run = match crate::driver::parse_file(&source, dialect) {
         Some(r) => r,

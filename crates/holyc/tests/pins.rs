@@ -17,6 +17,6 @@ fn pinned_crates_resolve() {
     }
     // Workspace crates in the driver's dependency graph.
     use holyc_mir as _; // declared per §11; no public items until M3
-    assert!(!holyc_frontend::diag::CATALOG.is_empty());
+    assert!(!holyc_frontend::diag::DiagId::ALL.is_empty());
     assert!(holyc_codegen::target::TargetInfo::parse("x86_64-unknown-linux-gnu").is_ok());
 }

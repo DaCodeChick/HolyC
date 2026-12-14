@@ -1,25 +1,27 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Diagnostics infrastructure (`docs/01-architecture.md` §9).
 //!
-//! Four diagnostic classes with different governance:
+//! Diagnostics are identified by a typed [`DiagId`] — the single source of
+//! truth for each condition's stable code, governance class, severity, and
+//! original message. Four governance classes exist:
 //!
-//! | Class | Contents | Governance |
-//! |-------|----------|------------|
-//! | [`DiagnosticClass::Language`] (D) | the catalogued reference conditions ([`CATALOG`]) | stable IDs; per-dialect templates; exact reference message wording; conformance-tested |
-//! | [`DiagnosticClass::Compiler`] (C) | ICEs, CLI/option errors, compiler-original diagnostics | marked compiler-original; never expected by D-class tests |
-//! | [`DiagnosticClass::Runtime`] (R) | exception reporting owned by `holyc-runtime` + host | not emitted by the compiler |
-//! | [`DiagnosticClass::Target`] (T) | unsupported-feature diagnostics from the capability table | emitted only when the feature is used |
+//! | Class | Contents |
+//! |-------|----------|
+//! | [`DiagnosticClass::Language`] (D) | catalogued language conditions; conformance-tested by identity |
+//! | [`DiagnosticClass::Compiler`] (C) | internal compiler conditions (resource limits, unsupported directives) |
+//! | [`DiagnosticClass::Runtime`] (R) | exception reporting owned by the runtime + host (never emitted by the compiler) |
+//! | [`DiagnosticClass::Target`] (T) | unsupported-feature diagnostics from the capability table |
 //!
-//! Permissiveness rule (D9): the reference silently accepts a great deal, so
-//! D-class output stays exactly catalogued and C-class extras are opt-in
-//! (`--extra-warnings`, off by default) — conformance goldens remain stable.
+//! Message text is original and informative — it never reproduces reference
+//! wording or whitespace (`AGENTS.md`, Design principles). Conformance
+//! asserts diagnostic identity, condition, severity, and span.
 
-mod catalog;
 mod diagnostic;
+mod ids;
 mod render;
 mod span;
 
-pub use catalog::{CATALOG, CatalogEntry, lookup};
-pub use diagnostic::{Arg, Diagnostic, DiagnosticClass, DiagnosticId, Severity};
-pub use render::{Dialect, render_human, render_json, render_json_array};
+pub use diagnostic::{Arg, Diagnostic, DiagnosticClass, Severity};
+pub use ids::DiagId;
+pub use render::{render_human, render_json, render_json_array};
 pub use span::{FileId, Position, Span};

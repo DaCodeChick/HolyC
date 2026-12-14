@@ -156,7 +156,7 @@ fn hc_lex_09_identifier_length_limit() {
     assert_eq!(lx.error_count(), 1);
     assert_eq!(
         lx.diagnostics()[0].id,
-        holyc_frontend::diag::DiagnosticId(1)
+        holyc_frontend::diag::DiagId::IdentTooLong
     );
     // Exactly 144 chars followed by a terminator also raises (the check
     // precedes the examining character).

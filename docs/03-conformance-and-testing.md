@@ -96,9 +96,12 @@ corpus's ⚠ marker in metadata.
 
 ## 5. Negative and diagnostic coverage policy
 
-- Every one of the 82 catalogued conditions (ZC-DIFF-08) gets ≥1 trigger
-  test with the exact documented message prefix (`"Missing 'end' at "` etc.)
-  and per-dialect template check where ZC-DIFF-09/10 apply.
+- Every catalogued language condition gets ≥1 trigger test that asserts the
+  diagnostic **identity (`HC-D###` code), condition, severity, and source
+  span** — never the reference message wording or its whitespace. Diagnostic
+  messages are original and informative (AGENTS.md, Design principles);
+  historical reference wording and citations live in `research/`, not in the
+  test or in `src/`.
 - Rejection tests mirror acceptance tests: e.g. `dft` is *not* accepted
   source spelling (keyword id 24 is `default`); `#define` function-macro form
   is rejected; ternary/`continue`/bit-fields/F32 are rejected or documented
@@ -110,7 +113,7 @@ corpus's ⚠ marker in metadata.
   adding *new* validation errors is a conformance violation (§01 §9 rule).
   T-class capability diagnostics are tested as emitted-only-on-use.
 - Exit-status tests: error count > 0 → nonzero exit; warnings alone → zero
-  exit (matching reference `error_cnt`/`warning_cnt` behavior).
+  exit (error/warning counts drive the compiler exit status).
 - `no_warn` scope tests: warning suppressed in scope, errors not.
 
 ## 6. CI and gates
