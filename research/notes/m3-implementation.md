@@ -147,10 +147,12 @@ Verified against the read-only reference (`TempleOS/Compiler`, revision in
 
 **Compatibility gap found and corrected:** this compiler had *no*
 member-duplicate condition at all — ordinary repeats were silently
-accepted (the reference errors). Added `HC-C011 DuplicateMember` (Compiler
-class, Error) emitted in the layout pass for a member name already
-present in the class **or its base chain**; `pad`, `reserved`, and
-anonymous (nameless) members are exempt. Member lookup already resolved
+accepted (the reference errors). Added `HC-D070 DuplicateMember` (Language
+class, Error — the restriction is a language rule, not an implementation
+limitation; a brief `HC-C011` Compiler-class allocation during the session
+was reclassified and the number retired, never reused), emitted in the
+layout pass for a member name already present in the class **or its base
+chain**; `pad`, `reserved`, and anonymous (nameless) members are exempt. Member lookup already resolved
 last-declaration-wins (`member_index`), matching the reference. Layout
 already gave every declaration an independent offset.
 

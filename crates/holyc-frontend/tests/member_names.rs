@@ -65,7 +65,7 @@ fn repeated_reserved_is_clean() {
 }
 
 /// Repeated exempt names and an ordinary repeat in the same class: only
-/// the ordinary duplicate is diagnosed (HC-C011, error severity).
+/// the ordinary duplicate is diagnosed (HC-D070, error severity).
 #[test]
 fn exempt_repeats_do_not_mask_ordinary_duplicates() {
     let src =
@@ -160,8 +160,8 @@ fn lookup_resolves_to_the_last_repeat() {
 
 // -- Ordinary duplicates are diagnosed -------------------------------------
 
-/// An ordinary repeated member name is the reference's duplicate-member
-/// condition (HC-C011): a hard error, not a silent acceptance.
+/// An ordinary repeated member name is the language's duplicate-member
+/// condition (HC-D070): a hard error, not a silent acceptance.
 #[test]
 fn ordinary_duplicate_member_is_diagnosed() {
     let src = "class A { U8 a; U8 a; };\n";

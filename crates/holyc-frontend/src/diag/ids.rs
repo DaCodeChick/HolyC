@@ -38,6 +38,10 @@
 //!   `ExpectedSystemSymbol` (`HC-D057`) condition; code 16 stays unused.
 //! - Language code 33 — moved to the Compiler class as `HC-C033`
 //!   (`StaticUnionUnsupported`); the Language number stays unused.
+//! - `HC-C011` (`DuplicateMember`) — allocated briefly during the M3
+//!   session, then reclassified to the Language class as `HC-D070` (the
+//!   duplicate-member restriction is a language rule, not an
+//!   implementation limitation); the Compiler number stays unused.
 //! - Language codes 67/68 (return-value warnings) — retired as invented
 //!   conditions: the language defines no return-value diagnostic for a
 //!   function that completes without returning, or returns a value from
@@ -239,10 +243,10 @@ pub enum DiagId {
     /// unresolved or erroneous constant is diagnosed, never fabricated).
     UnresolvedConstant,
     /// A class member re-declares a member name already present in the
-    /// class or its base (the reference compiler's duplicate-member
-    /// condition). The `pad` and `reserved` identifiers are exempt:
-    /// repeated declarations of either are the layout-control idiom,
-    /// and both names remain ordinary identifiers.
+    /// class or its base (`HC-D070`): a language rule — the reference
+    /// compiler raises the same condition. The `pad` and `reserved`
+    /// identifiers are exempt: repeated declarations of either are the
+    /// layout-control idiom, and both names remain ordinary identifiers.
     DuplicateMember,
 }
 
@@ -499,6 +503,9 @@ diagnostics! {
     DefineImportedSymbol => code 69, class Language, severity Error,
         message "cannot define a symbol that was declared import",
         condition "a symbol declared import is later defined in this unit";
+    DuplicateMember => code 70, class Language, severity Error,
+        message "duplicate class member {}",
+        condition "a class member re-declares a member name already present in the class or its base — a language rule (the reference compiler raises it); the `pad` and `reserved` identifiers are exempt (repeated declarations are the layout-control idiom — both names stay ordinary identifiers)";
 
     // ---- C-class: compiler-original (HC-C001…) ----
     IncludeOpen => code 1, class Compiler, severity Error,
@@ -531,9 +538,10 @@ diagnostics! {
     UnresolvedConstant => code 10, class Compiler, severity Error,
         message "constant expression could not be resolved",
         condition "a constant-expression position cannot be resolved at compile time (M3 const-eval)";
-    DuplicateMember => code 11, class Compiler, severity Error,
-        message "duplicate class member {}",
-        condition "a class member re-declares a member name already present in the class or its base; the reference compiler exempts the `pad` and `reserved` identifiers (repeated declarations are the layout-control idiom — both names stay ordinary identifiers)";
+    // Code 11 is retired: it carried `DuplicateMember` briefly during
+    // the M3 session before the condition was correctly classified as a
+    // language rule (it is now `HC-D070`). The Compiler number stays
+    // unused — never reassigned, never reused.
     // Code 33 keeps its number from the original catalogue placement;
     // the condition was never emitted, so no `HC-D033` code ever became
     // externally visible. Static unions are a language construct this
@@ -623,5 +631,9 @@ mod tests {
         assert_eq!(DiagId::MissingSwitchEnd.formatted(), "HC-D021");
         assert_eq!(DiagId::IdentTooLong.formatted(), "HC-D001");
         assert_eq!(DiagId::IncludeOpen.formatted(), "HC-C001");
+        // The duplicate-member restriction is a language rule (HC-D070);
+        // the brief HC-C011 allocation is retired and never reused.
+        assert_eq!(DiagId::DuplicateMember.formatted(), "HC-D070");
+        assert_eq!(DiagId::DuplicateMember.class(), DiagnosticClass::Language);
     }
 }
