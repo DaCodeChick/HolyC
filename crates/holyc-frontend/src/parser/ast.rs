@@ -53,22 +53,30 @@ pub struct Ident {
     pub span: Span,
 }
 
-/// Binding mode of a declaration: the `extern`-family keywords and the
-/// plain form.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum BindKind {
+/// Binding of a declaration: the `extern`-family keyword with the payload
+/// its syntax carries.
+///
+/// Each payload lives only in the variant that admits it: `_extern`/
+/// `_import` carry the differently named system sym, `_intern` carries the
+/// opcode expression; the plain forms carry none. Invalid combinations (a
+/// target without a `_`-family keyword, an opcode without `_intern`) are
+/// unrepresentable.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Bind {
     /// Plain declaration (no `extern`-family keyword).
     Plain,
     /// `extern` — bind to existing sym (JIT) / forward reference.
     Extern,
     /// `import` — bind at `Load()` time.
     Import,
-    /// `_extern` — bind to a *differently named* existing sym (C↔asm).
-    UnderscoreExtern,
-    /// `_import` — differently named, imported at `Load()`.
-    UnderscoreImport,
-    /// `_intern` — bind to a built-in opcode (first: the opcode value).
-    Intern,
+    /// `_extern` — bind to a *differently named* existing sym (C↔asm);
+    /// payload: the system sym (must start with `_`).
+    UnderscoreExtern(Ident),
+    /// `_import` — differently named, imported at `Load()`; payload: the
+    /// system sym (must start with `_`).
+    UnderscoreImport(Ident),
+    /// `_intern` — bind to a built-in opcode; payload: the opcode value.
+    Intern(Expr),
 }
 
 /// One array dimension (`[n]` or bare `[]`).
@@ -166,6 +174,13 @@ pub struct Param {
 
 /// Function declaration flags — the leading flag keywords before a
 /// declaration; each is an independent bit.
+///
+/// `argpop` and `noargpop` are recorded independently: both keywords may
+/// appear on one declaration, and the language resolves the pair where it
+/// matters — a function that does *not* pop its args is one flagged
+/// `noargpop`, even when `argpop` is also present. `interrupt` implies
+/// `noargpop`; the implication is applied when the flags collapse into a
+/// [`FunDecl`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FunFlags {
     /// `public`.
@@ -203,12 +218,9 @@ impl FunFlags {
 pub struct FunDecl {
     /// Declaration flags.
     pub flags: FunFlags,
-    /// Binding mode (`extern`/`import`/… family; `Plain` for definitions).
-    pub bind: BindKind,
-    /// System-sym target for `_extern`/`_import` (the *different* name).
-    pub target: Option<Ident>,
-    /// `_intern` opcode value.
-    pub opcode: Option<Expr>,
+    /// Binding keyword and its syntax-carried payload (`Plain` for
+    /// definitions).
+    pub bind: Bind,
     /// Return type.
     pub ret: Ty,
     /// Function name (`None` for function-pointer declarators).
@@ -392,12 +404,9 @@ pub enum Stmt {
 /// An `extern`-family binding declaration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExternDecl {
-    /// Binding keyword.
-    pub kind: BindKind,
-    /// System sym for `_extern`/`_import` (must start with `_`).
-    pub target: Option<Ident>,
-    /// `_intern` opcode expression.
-    pub opcode: Option<Expr>,
+    /// Binding keyword and its syntax-carried payload (the `_`-family
+    /// system sym or the `_intern` opcode ride along).
+    pub bind: Bind,
     /// The bound declarations (function via `(`, else variables).
     pub decls: Vec<ExternItem>,
     /// Source span.

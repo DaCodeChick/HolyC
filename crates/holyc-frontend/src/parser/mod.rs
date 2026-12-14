@@ -442,18 +442,20 @@ impl<'a> Parser<'a> {
                         _ => None,
                     },
                     Keyword::Extern => self
-                        .parse_extern(BindKind::Extern, flags)
+                        .parse_extern(Keyword::Extern, flags)
                         .map(|s| One(Box::new(s))),
                     Keyword::Import => self
-                        .parse_extern(BindKind::Import, flags)
+                        .parse_extern(Keyword::Import, flags)
                         .map(|s| One(Box::new(s))),
                     Keyword::UnderscoreExtern => self
-                        .parse_extern(BindKind::UnderscoreExtern, flags)
+                        .parse_extern(Keyword::UnderscoreExtern, flags)
                         .map(|s| One(Box::new(s))),
                     Keyword::UnderscoreImport => self
-                        .parse_extern(BindKind::UnderscoreImport, flags)
+                        .parse_extern(Keyword::UnderscoreImport, flags)
                         .map(|s| One(Box::new(s))),
-                    Keyword::UnderscoreIntern => self.parse_intern(flags).map(|s| One(Box::new(s))),
+                    Keyword::UnderscoreIntern => self
+                        .parse_extern(Keyword::UnderscoreIntern, flags)
+                        .map(|s| One(Box::new(s))),
                     // `sizeof`/`offset`/`defined` lead expression statements.
                     Keyword::SizeOf | Keyword::Offset | Keyword::Defined => {
                         self.parse_expr_stmt().map(|s| One(Box::new(s)))
@@ -553,7 +555,7 @@ impl<'a> Parser<'a> {
         self.push_back(t1);
         if is_decl {
             return Some(Many(Self::decl_to_stmts(
-                self.parse_decl(BindKind::Plain, flags)?,
+                self.parse_decl(Bind::Plain, flags)?,
             )));
         }
         if is_label {
@@ -1096,7 +1098,7 @@ impl<'a> Parser<'a> {
     /// (current position). Handles functions (`(` after name), variable
     /// lists, function-pointer declarators and inline `class`/`union`
     /// retypes.
-    fn parse_decl(&mut self, bind: BindKind, flags: FlagAcc) -> Option<DeclOut> {
+    fn parse_decl(&mut self, bind: Bind, flags: FlagAcc) -> Option<DeclOut> {
         // In-function declarations use the locals list semantics (`}`
         // terminates without `;`).
         let list_mode = if self.in_fun {
@@ -1244,8 +1246,6 @@ impl<'a> Parser<'a> {
                         f
                     },
                     bind,
-                    target: None,
-                    opcode: None,
                     ret,
                     name,
                     params,
@@ -1862,72 +1862,61 @@ impl<'a> Parser<'a> {
     /// declarations. Sys-sym validation for the `_`-family targets is M2
     /// (M1 checks identifier presence only); the "import not needed"
     /// check is an AOT-mode concern — deferred.
-    fn parse_extern(&mut self, kind: BindKind, flags: FlagAcc) -> Option<Stmt> {
+    fn parse_extern(&mut self, kw: Keyword, flags: FlagAcc) -> Option<Stmt> {
         let start = self.tok(); // keyword
         if self.in_fun {
             self.err(DiagId::NotAllowedInFun);
             return None;
         }
-        // `_extern`/`_import`: leading system-sym identifier.
-        let target = match kind {
-            BindKind::UnderscoreExtern | BindKind::UnderscoreImport => {
+        // Build the binding with its syntax-carried payload: the
+        // differently named system sym (`_`-family) or the opcode value
+        // (`_intern`).
+        let bind = match kw {
+            Keyword::Extern => Bind::Extern,
+            Keyword::Import => Bind::Import,
+            Keyword::UnderscoreIntern => Bind::Intern(self.parse_expr()?),
+            Keyword::UnderscoreExtern | Keyword::UnderscoreImport => {
                 if !matches!(self.peek_ref().kind, TokenKind::Ident(_)) {
                     self.err(DiagId::ExpectedSystemSymbol);
                     return None;
                 }
-                Some(Self::ident_from(&self.tok())?)
+                let target = Self::ident_from(&self.tok())?;
+                if kw == Keyword::UnderscoreExtern {
+                    Bind::UnderscoreExtern(target)
+                } else {
+                    Bind::UnderscoreImport(target)
+                }
             }
-            _ => None,
+            // Only the five extern-family keywords reach this funnel.
+            _ => return None,
         };
-        // `_intern`: opcode expression first.
-        let opcode = if kind == BindKind::Intern {
-            Some(self.parse_expr()?)
-        } else {
-            None
-        };
-        let decls = self.parse_extern_items(kind, target.as_ref(), opcode, flags)?;
+        let decls = self.parse_extern_items(bind.clone(), flags)?;
         Some(Stmt::Extern(ExternDecl {
-            kind,
-            target,
-            opcode: None,
+            bind,
             decls,
             span: self.last_span_of(&start.span),
         }))
     }
 
     /// Parses the declaration tail of an `extern`-family statement.
-    fn parse_extern_items(
-        &mut self,
-        kind: BindKind,
-        target: Option<&Ident>,
-        opcode: Option<Expr>,
-        flags: FlagAcc,
-    ) -> Option<Vec<ExternItem>> {
+    fn parse_extern_items(&mut self, bind: Bind, flags: FlagAcc) -> Option<Vec<ExternItem>> {
         // `extern class Foo {...};` forward form.
         if matches!(self.peek_kw(), Some(Keyword::Class) | Some(Keyword::Union))
             && let DeclOut::Class(cd) = self.parse_class()?
         {
             return Some(vec![ExternItem::Class(cd)]);
         }
-        // Type-name token, then the shared declaration machinery.
+        // Type-name token, then the shared declaration machinery. The
+        // binding (payload included) rides into the declared function.
         if !matches!(self.peek_ref().kind, TokenKind::Ident(_)) {
             self.err(DiagId::ExpectedType);
             return None;
         }
-        match self.parse_decl(kind, flags)? {
-            DeclOut::Fun(mut f) => {
-                f.target = target.cloned();
-                f.opcode = opcode;
-                Some(vec![ExternItem::Fun(*f)])
-            }
+        match self.parse_decl(bind, flags)? {
+            DeclOut::Fun(f) => Some(vec![ExternItem::Fun(*f)]),
             DeclOut::Vars(v) => Some(v.into_iter().map(ExternItem::Var).collect::<Vec<_>>()),
             DeclOut::Class(cd) => Some(vec![ExternItem::Class(cd)]),
         }
-    }
-
-    /// `_intern opcode Type decls;`.
-    fn parse_intern(&mut self, flags: FlagAcc) -> Option<Stmt> {
-        self.parse_extern(BindKind::Intern, flags)
     }
 
     /// Converts a parsed declaration into its statement list (variable
@@ -2822,16 +2811,29 @@ mod tests {
         let Stmt::Extern(e) = &u.stmts[0] else {
             panic!()
         };
-        assert_eq!(e.kind, BindKind::Extern);
+        assert!(matches!(e.bind, Bind::Extern));
         assert!(matches!(&e.decls[0], ExternItem::Fun(_)));
         let Stmt::Extern(e) = &u.stmts[2] else {
             panic!()
         };
-        assert_eq!(&*e.target.as_ref().unwrap().name, "_Sys");
+        let Bind::UnderscoreExtern(id) = &e.bind else {
+            panic!()
+        };
+        assert_eq!(&*id.name, "_Sys");
         let Stmt::Extern(e) = &u.stmts[3] else {
             panic!()
         };
         assert!(matches!(&e.decls[0], ExternItem::Fun(_)));
+        // The opcode payload rides the binding, on both the statement and
+        // the declared function.
+        let Bind::Intern(op) = &e.bind else {
+            panic!("expected `_intern` binding, got {:?}", e.bind)
+        };
+        assert!(matches!(op, Expr::Lit(ExprLit::Int(42))));
+        let ExternItem::Fun(f) = &e.decls[0] else {
+            panic!()
+        };
+        assert_eq!(f.bind, e.bind);
         let Stmt::Extern(e) = &u.stmts[4] else {
             panic!()
         };

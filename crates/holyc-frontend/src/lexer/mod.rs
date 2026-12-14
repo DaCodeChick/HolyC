@@ -380,6 +380,11 @@ impl Lexer {
     }
 
     /// Peeks the next token without consuming it (fills the one-slot cache).
+    ///
+    /// # Panics
+    ///
+    /// Never: the cache is filled and assigned immediately above when
+    /// empty, so the `expect` cannot fire.
     pub fn peek_token(&mut self) -> &Token {
         if self.look.is_none() {
             let t = if self.aborted {
@@ -730,9 +735,10 @@ impl Lexer {
             }
         }
         // Byte-exact content: valid UTF-8 stays; otherwise Latin-1 code
-        // points (round-trips byte-exactly; recorded divergence).
-        let text = String::from_utf8(buf.clone())
-            .unwrap_or_else(|_| buf.iter().map(|&b| char::from(b)).collect());
+        // points (round-trips byte-exactly; recorded divergence). The error
+        // owns the buffer, so the fallback path needs no clone.
+        let text = String::from_utf8(buf)
+            .unwrap_or_else(|e| e.into_bytes().iter().map(|&b| char::from(b)).collect());
         self.finish(TokenKind::Str(text.into_boxed_str()))
     }
 

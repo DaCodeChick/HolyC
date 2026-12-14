@@ -11,7 +11,7 @@ use holyc_frontend::dialect::CompilerOptions;
 use holyc_frontend::lexer::Lexer;
 use holyc_frontend::parser::Parser;
 use holyc_frontend::parser::ast::{
-    AssignOp, BinOp, BindKind, ClassMember, Expr, ExprLit, PostOp, Stmt, SwitchItem, UnOp,
+    AssignOp, BinOp, Bind, ClassMember, Expr, ExprLit, PostOp, Stmt, SwitchItem, UnOp,
 };
 
 /// Parse `src`; panics on any diagnostic (for clean-parse fixtures).
@@ -259,12 +259,15 @@ fn hc_stm_18_extern_not_allowed_in_fun() {
 #[test]
 fn hc_stm_19a_underscore_extern_import() {
     // HC-STM-19a: `_extern`/`_import` bind a system sym; the target must
-    // start with `_` ("Expecting system sym at ", ID 57 — M2 validates the
-    // sym itself; M1 parses the shape).
+    // start with `_` (M1 checks the shape and reports
+    // [`holyc_frontend::diag::DiagId::ExpectedSystemSymbol`] otherwise —
+    // M2 validates the sym itself).
     let u = unit_of("_extern _Sys I64 Foo();");
     let Stmt::Extern(e) = one(&u) else { panic!() };
-    assert_eq!(e.kind, BindKind::UnderscoreExtern);
-    assert!(e.target.is_some());
+    let Bind::UnderscoreExtern(id) = &e.bind else {
+        panic!("expected `_extern` binding with target, got {:?}", e.bind)
+    };
+    assert_eq!(&*id.name, "_Sys");
 }
 
 // ---------------------------------------------------------------------------

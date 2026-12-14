@@ -137,8 +137,14 @@ State and error propagation were audited next:
   is language behaviour and stays; the dangling-frame lookup that could index
   `files[usize::MAX]` was replaced with a total file lookup (a frame whose
   file is unregistered reads as exhausted, never panics).
-- Panics remain only in `#[cfg(test)]` test helpers — acceptable per the
-  testing contract.
+- **Error propagation.** The `failed` latch (record the first diagnostic,
+  suppress all later ones, unwind every level) is an **implementation choice**
+  reproducing the single-error-per-compile observable behaviour of the
+  reference compilers and matching the conformance manifests (each expects
+  exactly one diagnostic); the language itself does not mandate a diagnostic
+  count. An earlier record called it "language-required" — corrected on
+  review. Multi-error recovery remains a possible later tool-contract
+  change; it would need a conformance re-baseline.
 
 ---
 
@@ -163,7 +169,62 @@ reference wording quoted in the `holy-asm` module doc was paraphrased.
 
 ---
 
-## 6. Verification status (final)
+## 6. Review follow-up (commit `ae93bbe`)
+
+Six findings from reviewing the corrective-pass commit, adjudicated against
+the tree and the read-only reference sources:
+
+1. **`FunDecl` bind/target/opcode — fixed.** The triple permitted invalid
+   combinations (e.g. `Plain` + a target) and `ExternDecl::opcode` was a
+   dead field (always `None`; the `_intern` opcode was silently dropped for
+   variable-list bindings). Replaced `BindKind` + `target` + `opcode` on
+   both `FunDecl` and `ExternDecl` with a single data-carrying
+   `parser::ast::Bind` enum (`UnderscoreExtern(Ident)` /
+   `UnderscoreImport(Ident)` / `Intern(Expr)` / payload-less variants) —
+   invalid combinations are now unrepresentable and the opcode payload is
+   retained on both the statement and the declared function (regression
+   test added).
+2. **`FunFlags::argpop`/`noargpop` — simultaneous flags are legitimate;
+   kept as independent bools, semantics documented.** Source-derived [S]:
+   the reference flag mask (`FSG_FUN_FLAGS2` includes *both* pop bits,
+   `CompilerA.HH`:367–368) retains both bits when both keywords appear, and
+   the consumers resolve the pair —
+   `(ARGPOP || RET1) && !NOARGPOP` (`OptPass789A.HC`:411–412,
+   `PrsExp.HC`:572–573, `PrsStmt.HC`:870). Both-keywords input is valid and
+   the AST faithfully records what was written; the `interrupt` ⇒ `noargpop`
+   implication is applied at flag collapse. `FunFlags` docs now state this.
+3. **Shared `Param` across parameters/members/variables — justified for
+   M1; revisit at M2 sema.** The struct records syntax uniformly; the
+   context restrictions (parameters reject dims — enforced with
+   `DiagId::ArrayParameter`; `static_` only on variables) are parser-
+   enforced invariants, so no parsed AST violates them. Splitting into three
+   types now would churn the shared declaration machinery and snapshot tests
+   before M2 defines what each context actually needs to carry. Recorded as
+   a deliberate deferral, not an oversight.
+4. **`failed` latch — claim corrected.** It is an implementation choice
+   (single-error-per-compile observable behaviour matching the reference and
+   the conformance manifests), **not** a language requirement. §4 above and
+   this record now say so; behaviour unchanged.
+5. **Static unions `HC-D033` → `HC-C033` — verified.** `ids.rs` carries
+   `StaticUnionUnsupported` as `code 33, class Compiler` with the
+   classification rationale; the Language density test reserves code 33;
+   the only remaining `HC-D033` mentions are the explanatory comments and
+   this record. Classification evidence [S]: the reference's own rejection is
+   an implementation message ("Static unions are not implemented",
+   `PrsVar.HC`:541), confirming a limitation rather than a language rule.
+6. **Panic paths and cloning — independently re-audited.** Production
+   `panic!`/`unwrap`/`expect`: exactly one `expect` remains (`Lexer::
+   peek_token`, invariant established two statements above and now documented
+   under `# Panics`); `source.rs` has no direct indexing left; all other
+   hits are `#[cfg(test)]`. One production clone removed (`lex_string`'s
+   `buf.clone()` — the `Utf8Error` owns the buffer on the fallback path).
+   The remaining clones in lexer/parser all carry AST ownership (type names
+   per declarator, declared-type registry, register specs across branches)
+   or the peeked-token borrow boundary — consistent with owner decision 2.
+
+---
+
+## 7. Verification status (final)
 
 Executed against the current tree, all clean:
 
