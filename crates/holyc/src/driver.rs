@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! M1 parse-only driver: lex + parse one translation unit and render the
-//! collected diagnostics.
+//! Driver: lex + parse one translation unit and render the collected
+//! diagnostics; the semantic lane additionally runs M2 semantic analysis.
 //!
-//! Shared by the `holyc --parse-only` CLI mode (the `docs/03` §4 conformance
-//! fast lane) and the conformance harness's `kind = "parse"` manifests.
-//! Nothing beyond lexing, directives, and parsing happens here: semantic
-//! analysis lands with M2 and the pipeline modes stay honestly unavailable
-//! until their milestones.
+//! Shared by the `holyc --parse-only` / `--sema` CLI modes (the `docs/03`
+//! §4 conformance lanes) and the conformance harness's `unit`/`diag`/`sema`
+//! manifests. MIR lowering and codegen stay honestly unavailable until
+//! their milestones.
 
 use std::path::Path;
 
@@ -14,6 +13,7 @@ use holyc_frontend::diag::{Severity, render_human, render_json_array};
 use holyc_frontend::dialect::{CompileMode, CompilerOptions, Dialect};
 use holyc_frontend::lexer::Lexer;
 use holyc_frontend::parser::{Parser, ast::Unit};
+use holyc_frontend::sema;
 
 /// Outcome of one parse-only run.
 #[derive(Debug)]
@@ -68,25 +68,78 @@ pub fn dialect_for_path(path: &Path) -> Dialect {
 /// Lexes and parses `text` under `name` (a virtual file name for spans and
 /// diagnostics).
 pub fn parse_str(name: &str, text: &str, dialect: Dialect) -> ParseRun {
-    let opts = CompilerOptions::new(dialect, CompileMode::ParseOnly);
+    run(name, text, dialect, CompileMode::ParseOnly, false)
+}
+
+/// Lexes, parses, and semantically analyzes `text` under `name`.
+///
+/// The semantic lane runs under `mode` (which drives `#ifaot`/`#ifjit` and
+/// the `import`-in-JIT condition); sema itself is mode-independent beyond
+/// that. Sema runs only on cleanly parsed units: the parser latches at its
+/// first error and returns a partial tree, and analyzing a partial tree
+/// would cascade spurious semantic diagnostics (recorded project decision).
+pub fn sema_str(name: &str, text: &str, dialect: Dialect, mode: CompileMode) -> ParseRun {
+    run(name, text, dialect, mode, true)
+}
+
+/// One driver run: parse (optionally + sema) with rendered diagnostics.
+fn run(name: &str, text: &str, dialect: Dialect, mode: CompileMode, semantic: bool) -> ParseRun {
+    let opts = CompilerOptions::new(dialect, mode);
     let mut lx = Lexer::new(opts);
     lx.push_str_source(name, text);
-    let mut p = Parser::new(&mut lx);
-    let unit = p.parse_unit();
-    finish(unit, p.failed(), &mut lx)
+    let (unit, parser_failed) = {
+        let mut p = Parser::new(&mut lx);
+        (p.parse_unit(), p.failed())
+    };
+    if semantic {
+        let clean = !lx
+            .diagnostics()
+            .iter()
+            .any(|d| d.severity() == Severity::Error);
+        if clean {
+            // The analysis result is not retained by the driver: M2's
+            // consumer surface is diagnostics + exit status; the layout/
+            // signature queries are exercised through the frontend API.
+            let _ = sema::analyze(&unit, &mut lx);
+        }
+    }
+    finish(unit, parser_failed, &mut lx)
 }
 
 /// Lexes and parses the file at `path`.
 ///
 /// Returns `None` when the file cannot be read (the caller reports it).
 pub fn parse_file(path: &Path, dialect: Dialect) -> Option<ParseRun> {
-    let opts = CompilerOptions::new(dialect, CompileMode::ParseOnly);
+    run_file(path, dialect, CompileMode::ParseOnly, false)
+}
+
+/// Lexes, parses, and semantically analyzes the file at `path`.
+///
+/// Returns `None` when the file cannot be read (the caller reports it).
+pub fn sema_file(path: &Path, dialect: Dialect, mode: CompileMode) -> Option<ParseRun> {
+    run_file(path, dialect, mode, true)
+}
+
+/// One file-backed driver run.
+fn run_file(path: &Path, dialect: Dialect, mode: CompileMode, semantic: bool) -> Option<ParseRun> {
+    let opts = CompilerOptions::new(dialect, mode);
     let mut lx = Lexer::new(opts);
     let file = lx.push_file(path)?;
     let _ = file;
-    let mut p = Parser::new(&mut lx);
-    let unit = p.parse_unit();
-    Some(finish(unit, p.failed(), &mut lx))
+    let (unit, parser_failed) = {
+        let mut p = Parser::new(&mut lx);
+        (p.parse_unit(), p.failed())
+    };
+    if semantic {
+        let clean = !lx
+            .diagnostics()
+            .iter()
+            .any(|d| d.severity() == Severity::Error);
+        if clean {
+            let _ = sema::analyze(&unit, &mut lx);
+        }
+    }
+    Some(finish(unit, parser_failed, &mut lx))
 }
 
 /// Renders the lexer's diagnostics and counts severities.

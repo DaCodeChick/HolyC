@@ -1,0 +1,12 @@
+# implementation limitation: a class containing itself.
+# Gate: HC-C009.
+id = "HC-C009"
+dialect = "holyC"
+kind = "sema"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/recursive.hc"
+expect_exit = 1
+expect_diag = ["HC-C009"]
+expect_diag_spans = ["2:11"]

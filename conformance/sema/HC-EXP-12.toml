@@ -1,0 +1,12 @@
+# assignment lvalue, address-of, and index operand checks.
+# Gate: HC-EXP-12.
+id = "HC-EXP-12"
+dialect = "holyC"
+kind = "sema"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/lvalues.hc"
+expect_exit = 1
+expect_diag = ["HC-D003", "HC-D004", "HC-D005"]
+expect_diag_spans = ["4:5", "5:5", "6:6"]

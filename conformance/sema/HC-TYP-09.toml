@@ -1,0 +1,11 @@
+# clean semantic program: packed layout, inheritance, sizeof/offset folding, member chains, intrinsics, variadics, implicit calls, top-level statements (F19).
+# Gate: HC-TYP-09.
+id = "HC-TYP-09"
+dialect = "holyC"
+kind = "sema"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/layout-clean.hc"
+expect_exit = 0
+expect_diag = []

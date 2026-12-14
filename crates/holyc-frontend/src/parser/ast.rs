@@ -168,8 +168,49 @@ pub struct Param {
     /// `static` local-variable flag; false for parameters, members and
     /// non-static variables.
     pub static_: bool,
+    /// Reflective metadata clauses trailing a class member declaration
+    /// (`I64 percentile format "percent";`). Empty for every context
+    /// except class members — metadata is reflective data, not code.
+    pub meta: Vec<MemberMeta>,
     /// Source span.
     pub span: Span,
+}
+
+/// One reflective metadata clause on a class member: a name with an
+/// optional string or expression value (`format "..."`, `data expr`).
+#[derive(PartialEq)]
+pub struct MemberMeta {
+    /// The metadata keyword/identifier.
+    pub name: Ident,
+    /// The optional value: a string literal or an expression.
+    pub value: Option<MetaValue>,
+}
+
+impl Clone for MemberMeta {
+    fn clone(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            value: self.value.clone(),
+        }
+    }
+}
+
+/// The value of a [`MemberMeta`] clause.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MetaValue {
+    /// A string-literal value.
+    Str(Box<str>),
+    /// An expression value.
+    Expr(Expr),
+}
+
+impl std::fmt::Debug for MemberMeta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemberMeta")
+            .field("name", &self.name)
+            .field("value", &self.value)
+            .finish()
+    }
 }
 
 /// Function declaration flags — the leading flag keywords before a
@@ -243,6 +284,10 @@ pub struct FunDecl {
 /// member-function declaration syntax, so a function member is
 /// [`ClassMember::Var`] whose [`Param::ty`] base is [`TyBase::FunPtr`].
 #[derive(Debug, Clone, PartialEq)]
+// Boxing `Var` would add an allocation per class member with no
+// measured benefit: member lists are small and parsed in batches; the
+// size difference is compile-time-only cost (recorded decision).
+#[allow(clippy::large_enum_variant)]
 pub enum ClassMember {
     /// Variable member (or fun-pointer member — see above).
     Var(Param),
@@ -269,6 +314,13 @@ pub struct ClassDecl {
     pub kind: ClassKind,
     /// Class name.
     pub name: Ident,
+    /// Optional single base class (`class Child : Parent`).
+    pub base: Option<Ident>,
+    /// Optional *front type*: the type written in front of the
+    /// `class`/`union` keyword (`I64i union I64 { ... }`). It is recorded
+    /// metadata — the type name a sub-integer union presents itself as —
+    /// and does not change the member layout.
+    pub pre_type: Option<Ty>,
     /// Members in declaration order.
     pub members: Vec<ClassMember>,
     /// Variables of this class declared right after the body

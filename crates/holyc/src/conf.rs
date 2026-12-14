@@ -19,7 +19,7 @@
 //! ```text
 //! id          = "SELFTEST-01"        # required; corpus ID verbatim for real tests
 //! dialect     = "holyC"              # holyC | zealc | both
-//! kind        = "command"            # command | unit | diag (M1); later kinds M2+
+//! kind        = "command"            # command | unit | diag (M1) | sema (M2); later kinds M3+
 //! targets     = ["any"]              # x86_64 | aarch64 | any
 //! evidence    = "source-derived"     # source-derived | verified
 //! status      = "active"             # active | deferred | advisory
@@ -364,9 +364,19 @@ pub fn run_manifest(m: &Manifest, parse_only: bool) -> Outcome {
         }
         return run_parse_manifest(m);
     }
+    if m.kind == "sema" {
+        // The semantic lane (lex + parse + M2 sema) runs in the default
+        // runner mode; `--parse-only` refuses it explicitly.
+        if parse_only {
+            return Outcome::Skipped(
+                "kind sema requires the default runner mode (not --parse-only)".into(),
+            );
+        }
+        return run_sema_manifest(m);
+    }
     if m.kind != "command" {
         return Outcome::Skipped(format!(
-            "kind {:?} requires the compiler pipeline (roadmap M3+); M1 executes kind = \"command\" and kind = \"unit\"/\"diag\" (with --parse-only)",
+            "kind {:?} requires the compiler pipeline (roadmap M3+); the runner executes kind = \"command\", kind = \"unit\"/\"diag\" (with --parse-only), and kind = \"sema\" (default mode)",
             m.kind
         ));
     }
@@ -442,6 +452,61 @@ fn run_parse_manifest(m: &Manifest) -> Outcome {
         ));
     }
     if !m.expect_diag.is_empty() && run.diag_ids != m.expect_diag {
+        failures.push(format!(
+            "diag: expected {:?}, got {:?}",
+            m.expect_diag, run.diag_ids
+        ));
+    }
+    if !m.expect_diag_spans.is_empty() && run.diag_spans != m.expect_diag_spans {
+        failures.push(format!(
+            "diag spans: expected {:?}, got {:?}",
+            m.expect_diag_spans, run.diag_spans
+        ));
+    }
+    if failures.is_empty() {
+        Outcome::Pass
+    } else {
+        Outcome::Fail(failures)
+    }
+}
+
+/// Runs one `kind = "sema"` manifest in-process: lex + parse + M2 semantic
+/// analysis (JIT compile mode — the mode drives `#ifaot`/`#ifjit` and the
+/// `import`-in-JIT condition; Aot-only conditions are covered by frontend
+/// tests), then the same exit-status and diagnostic assertions as the parse
+/// lane.
+fn run_sema_manifest(m: &Manifest) -> Outcome {
+    if m.source.is_empty() {
+        return Outcome::Fail(vec!["sema test without `source`".into()]);
+    }
+    // An empty `expect_diag` asserts a clean run (exact-list comparison).
+    let manifest_dir = Path::new(&m.path)
+        .parent()
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    let source = manifest_dir.join(&m.source);
+    let dialect = match m.dialect {
+        DialectApp::HolyC => holyc_frontend::dialect::Dialect::HolyC,
+        DialectApp::ZealC => holyc_frontend::dialect::Dialect::ZealC,
+        // Differential semantic manifests run the HolyC pass; ZealC deltas
+        // arrive with the differential suite (M6).
+        DialectApp::Both => holyc_frontend::dialect::Dialect::HolyC,
+    };
+    let run =
+        match crate::driver::sema_file(&source, dialect, holyc_frontend::dialect::CompileMode::Jit)
+        {
+            Some(r) => r,
+            None => return Outcome::Fail(vec![format!("cannot read source {}", source.display())]),
+        };
+    let mut failures = Vec::new();
+    let code = run.exit_code();
+    if code != m.expect_exit {
+        failures.push(format!(
+            "exit: expected {}, got {} (diagnostics: {:?})",
+            m.expect_exit, code, run.diagnostics
+        ));
+    }
+    if run.diag_ids != m.expect_diag {
         failures.push(format!(
             "diag: expected {:?}, got {:?}",
             m.expect_diag, run.diag_ids

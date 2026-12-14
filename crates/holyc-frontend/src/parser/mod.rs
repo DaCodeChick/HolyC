@@ -118,6 +118,10 @@ enum DeclOut {
     Vars(Vec<Param>),
     /// Class declaration (with optional trailing var list).
     Class(Box<ClassDecl>),
+    /// An inline `class`/`union` retype declaration *and* its variable
+    /// list (`I64i union I64 { ... } a, b;`): the class declaration is
+    /// emitted first, then the variables declared with its type.
+    ClassVars(Box<ClassDecl>, Vec<Param>),
 }
 
 /// Declarator-list context.
@@ -1219,9 +1223,10 @@ impl<'a> Parser<'a> {
         if !self.reject_unimplemented_type(&type_tok) {
             return None;
         }
-        let mut base = Self::ident_from(&type_tok)?;
+        let base = Self::ident_from(&type_tok)?;
         let mut out: Vec<Param> = Vec::new();
         let base_span = type_tok.span;
+        let mut retype_class: Option<Box<ClassDecl>> = None;
         loop {
             // `reg`/`noreg` prefix.
             let reg = self.parse_reg_prefix()?;
@@ -1235,14 +1240,26 @@ impl<'a> Parser<'a> {
                     return None;
                 }
             }
-            // Inline class/union retype — the class replaces the base;
-            // M1 drops the inline class declaration itself (recorded
-            // divergence).
+            // Inline class/union retype (`I64i union I64 { ... }`): the
+            // front type is recorded on the class as `pre_type` metadata
+            // and the class declaration is emitted alongside the variable
+            // list ([`DeclOut::ClassVars`]); the declared type for the
+            // trailing variables is the new class name.
             if matches!(self.peek_kw(), Some(Keyword::Union) | Some(Keyword::Class)) {
-                if let DeclOut::Class(cd) = self.parse_class()? {
-                    base = cd.name.clone();
+                let pre = Ty {
+                    stars,
+                    base: TyBase::Named(base.clone()),
+                    span: base_span,
+                };
+                if let DeclOut::Class(mut cd) = self.parse_class()? {
+                    cd.pre_type = Some(pre);
+                    // parse_class consumed `}` plus the optional trailing
+                    // var list or `;` — the retype declaration is
+                    // complete; its trailing vars keep the new class type.
+                    out.append(&mut cd.tail_vars);
+                    retype_class = Some(cd);
+                    break;
                 }
-                continue;
             }
             // Function-pointer declarator: `(*name)(params)`.
             if self.at_p(Punct::LParen) {
@@ -1300,6 +1317,7 @@ impl<'a> Parser<'a> {
                     init,
                     reg,
                     static_: flags.static_,
+                    meta: Vec::new(),
                     span: base_span,
                 });
                 if !self.list_separator(list_mode)? {
@@ -1380,13 +1398,17 @@ impl<'a> Parser<'a> {
                 init,
                 reg,
                 static_: flags.static_,
+                meta: Vec::new(),
                 span: base_span,
             });
             if !self.list_separator(list_mode)? {
                 break;
             }
         }
-        Some(DeclOut::Vars(out))
+        Some(match retype_class {
+            Some(cd) => DeclOut::ClassVars(cd, out),
+            None => DeclOut::Vars(out),
+        })
     }
 
     /// Span ending at the most recently consumed token, starting from
@@ -1622,6 +1644,7 @@ impl<'a> Parser<'a> {
                 init,
                 reg,
                 static_: false,
+                meta: Vec::new(),
                 span: base_span,
             });
         }
@@ -1650,6 +1673,7 @@ impl<'a> Parser<'a> {
             init,
             reg,
             static_: false,
+            meta: Vec::new(),
             span: base_span,
         })
     }
@@ -1748,12 +1772,13 @@ impl<'a> Parser<'a> {
             self.declared_types.push(name.name.clone());
         }
         // Optional single base class.
+        let mut base_cls: Option<Ident> = None;
         if self.eat_p(Punct::Colon) {
             if !matches!(self.peek_ref().kind, TokenKind::Ident(_)) {
                 self.err(DiagId::SizeOfOperandNotType);
                 return None;
             }
-            let _ = self.tok();
+            base_cls = Some(Self::ident_from(&self.tok())?);
             if self.at_p(Punct::Comma) {
                 self.err(DiagId::MultipleBaseClasses);
                 return None;
@@ -1775,6 +1800,8 @@ impl<'a> Parser<'a> {
         Some(DeclOut::Class(Box::new(ClassDecl {
             kind,
             name,
+            base: base_cls,
+            pre_type: None,
             members,
             tail_vars,
             span: self.last_span_of(&start.span),
@@ -1818,6 +1845,7 @@ impl<'a> Parser<'a> {
                 init,
                 reg: RegSpec::default(),
                 static_: false,
+                meta: Vec::new(),
                 span: class_name.span,
             });
             if !self.list_separator(ListMode::Globals)? {
@@ -1947,6 +1975,7 @@ impl<'a> Parser<'a> {
                         init: None,
                         reg: reg.clone(),
                         static_: false,
+                        meta: Vec::new(),
                         span: base_span,
                     }
                 } else {
@@ -1972,20 +2001,27 @@ impl<'a> Parser<'a> {
                         init: None,
                         reg: reg.clone(),
                         static_: false,
+                        meta: Vec::new(),
                         span: base_span,
                     }
                 };
-                members.push(ClassMember::Var(param));
                 // Member metadata: trailing `name [string|expr]` items —
-                // parsed and dropped (M2 records them).
+                // recorded on the member (reflective data, not code).
+                let mut meta = Vec::new();
                 while matches!(self.peek_ref().kind, TokenKind::Ident(_)) {
-                    let _ = self.tok();
-                    if matches!(self.peek_ref().kind, TokenKind::Str(_)) {
+                    let mname = Self::ident_from(&self.tok())?;
+                    let value = if let TokenKind::Str(s) = &self.peek_ref().kind.clone() {
+                        let s = s.clone();
                         let _ = self.tok();
+                        Some(ast::MetaValue::Str(s))
                     } else {
-                        let _ = self.parse_expr()?;
-                    }
+                        Some(ast::MetaValue::Expr(self.parse_expr()?))
+                    };
+                    meta.push(ast::MemberMeta { name: mname, value });
                 }
+                let mut param = param;
+                param.meta = meta;
+                members.push(ClassMember::Var(param));
                 // `,` continues the declarator list with the same type.
                 if self.eat_p(Punct::Comma) {
                     continue;
@@ -2063,6 +2099,11 @@ impl<'a> Parser<'a> {
             DeclOut::Fun(f) => Some(vec![ExternItem::Fun(*f)]),
             DeclOut::Vars(v) => Some(v.into_iter().map(ExternItem::Var).collect::<Vec<_>>()),
             DeclOut::Class(cd) => Some(vec![ExternItem::Class(cd)]),
+            DeclOut::ClassVars(cd, v) => {
+                let mut items = vec![ExternItem::Class(cd)];
+                items.extend(v.into_iter().map(ExternItem::Var));
+                Some(items)
+            }
         }
     }
 
@@ -2073,6 +2114,11 @@ impl<'a> Parser<'a> {
             DeclOut::Fun(f) => vec![Stmt::FunDecl(*f)],
             DeclOut::Vars(v) => v.into_iter().map(Stmt::VarDecl).collect(),
             DeclOut::Class(c) => vec![Stmt::ClassDecl(c)],
+            DeclOut::ClassVars(c, v) => {
+                let mut stmts = vec![Stmt::ClassDecl(c)];
+                stmts.extend(v.into_iter().map(Stmt::VarDecl));
+                stmts
+            }
         }
     }
 

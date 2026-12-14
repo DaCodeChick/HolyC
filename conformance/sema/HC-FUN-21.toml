@@ -1,0 +1,12 @@
+# return-family warnings (Warning severity — exit stays 0 per the exit-status rule).
+# Gate: HC-FUN-21.
+id = "HC-FUN-21"
+dialect = "holyC"
+kind = "sema"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/returns.hc"
+expect_exit = 0
+expect_diag = ["HC-D066", "HC-D068"]
+expect_diag_spans = ["3:5", "7:5"]

@@ -1,0 +1,11 @@
+# unused-local warning suppressed via no_warn / used; clean exit.
+# Gate: HC-ERR-02.
+id = "HC-ERR-02"
+dialect = "holyC"
+kind = "sema"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/unused.hc"
+expect_exit = 0
+expect_diag = []

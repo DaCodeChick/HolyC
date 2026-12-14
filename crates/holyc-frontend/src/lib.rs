@@ -9,9 +9,9 @@
 //! type.
 //!
 //! Currently implemented: the lexer + directives/conditional compilation
-//! (including the injectable source-stream stack), the parser + AST, and the
-//! dialect boundary ([`dialect`]). Semantic analysis lands in a later
-//! milestone.
+//! (including the injectable source-stream stack), the parser + AST, the
+//! dialect boundary ([`dialect`]), and semantic analysis ([`sema`],
+//! milestone M2).
 
 #![deny(rust_2018_idioms)]
 
@@ -19,6 +19,7 @@ pub mod diag;
 pub mod dialect;
 pub mod lexer;
 pub mod parser;
+pub mod sema;
 
 pub use diag::{Arg, DiagId, Diagnostic, DiagnosticClass, Severity};
 pub use dialect::{CompileMode, CompilerOptions, Dialect, DialectSpec};

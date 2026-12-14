@@ -1,0 +1,4 @@
+// ZealC differential seed: the sub-integer union front-type retype form
+// parses identically in both dialects; union layout is unsupported
+// (HC-C033 in both — the differential point is parse parity to sema).
+I64i union I64 { I64i i64; I64i neg_offset; I64i hi; I64i union_base; };

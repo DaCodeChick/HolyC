@@ -1,0 +1,12 @@
+# unresolved identifier: forward-reference violation.
+# Gate: HC-EXP-16.
+id = "HC-EXP-16"
+dialect = "holyC"
+kind = "sema"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/forward.hc"
+expect_exit = 1
+expect_diag = ["HC-D012"]
+expect_diag_spans = ["3:5"]

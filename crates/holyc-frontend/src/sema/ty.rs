@@ -1,0 +1,446 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! The semantic type system.
+//!
+//! Types are interned in a [`TypeStore`]: every semantic type is a small
+//! [`TypeId`] handle into the store, so types compare by identity, hash
+//! cheaply, and never recurse during comparison. The store also owns the
+//! class/union table (names, layouts, members).
+//!
+//! # Design notes
+//!
+//! - The built-in scalar set is exactly the seventeen language type names
+//!   (`research/holyc/03-types-classes-layout.md` §3.1). The plain
+//!   `I16`/`U16`/`I32`/`U32`/`I64`/`U64` spellings are **not** language
+//!   built-ins: in the reference they are sub-integer unions declared by
+//!   the kernel headers, an embedder concern. A unit that wants them
+//!   declares the union itself (`I64i union I64 { ... }` — the front-type
+//!   retype form, recorded on [`crate::parser::ast::ClassDecl::pre_type`]).
+//! - Pointers are a chain of [`TypeDef::Ptr`]; the star count of a
+//!   declarator becomes that many links. Pointer value semantics follow
+//!   the reference's `RT_PTR == RT_I64` (signed, 8 bytes).
+//! - [`TypeDef::Error`] is the permissive fallback for unresolved type
+//!   names: analysis continues (HolyC does not type-check) and the
+//!   diagnostic — not the type — records the problem.
+//! - Aggregates carry what the layout engine computed (element sizes,
+//!   class ids); the packed-layout algorithm lives in
+//!   [`super::check`]'s class-registration pass.
+
+use std::collections::HashMap;
+
+use crate::parser::ast::ClassKind;
+
+/// An interned type identity.
+///
+/// Two [`TypeId`]s are equal iff they denote the same interned type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TypeId(u32);
+
+/// The uninitialized sentinel: an id no store can hand out (interning
+/// counts from zero; the sentinel is unreachable in practice and traps
+/// any accidental use through a store bounds-check).
+impl Default for TypeId {
+    fn default() -> Self {
+        Self(u32::MAX)
+    }
+}
+
+/// A class/union identity into the [`TypeStore`]'s class table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ClassId(pub(crate) u32);
+
+/// Signedness of a built-in scalar type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Signedness {
+    /// Zero-size no-value family (`U0`, `I0`, `U0i`, `I0i`): no arithmetic
+    /// signedness applies.
+    NoValue,
+    /// Signed integer.
+    Signed,
+    /// Unsigned integer.
+    Unsigned,
+    /// The single float type (`F64`, `F64i`).
+    Float,
+}
+
+/// One built-in scalar type: name, width, and signedness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BuiltinType {
+    /// The exact source spelling (case-sensitive).
+    pub name: &'static str,
+    /// Width in bytes.
+    pub size: u32,
+    /// Signedness class.
+    pub signedness: Signedness,
+}
+
+/// The seventeen language built-in type names, in the reference's
+/// internal-type-table order (HC-TYP-01).
+pub const BUILTIN_TYPES: &[BuiltinType] = &[
+    BuiltinType {
+        name: "I0i",
+        size: 0,
+        signedness: Signedness::NoValue,
+    },
+    BuiltinType {
+        name: "I0",
+        size: 0,
+        signedness: Signedness::NoValue,
+    },
+    BuiltinType {
+        name: "U0i",
+        size: 0,
+        signedness: Signedness::NoValue,
+    },
+    BuiltinType {
+        name: "U0",
+        size: 0,
+        signedness: Signedness::NoValue,
+    },
+    BuiltinType {
+        name: "I8i",
+        size: 1,
+        signedness: Signedness::Signed,
+    },
+    BuiltinType {
+        name: "I8",
+        size: 1,
+        signedness: Signedness::Signed,
+    },
+    BuiltinType {
+        name: "Bool",
+        size: 1,
+        signedness: Signedness::Signed,
+    },
+    BuiltinType {
+        name: "U8i",
+        size: 1,
+        signedness: Signedness::Unsigned,
+    },
+    BuiltinType {
+        name: "U8",
+        size: 1,
+        signedness: Signedness::Unsigned,
+    },
+    BuiltinType {
+        name: "I16i",
+        size: 2,
+        signedness: Signedness::Signed,
+    },
+    BuiltinType {
+        name: "U16i",
+        size: 2,
+        signedness: Signedness::Unsigned,
+    },
+    BuiltinType {
+        name: "I32i",
+        size: 4,
+        signedness: Signedness::Signed,
+    },
+    BuiltinType {
+        name: "U32i",
+        size: 4,
+        signedness: Signedness::Unsigned,
+    },
+    BuiltinType {
+        name: "I64i",
+        size: 8,
+        signedness: Signedness::Signed,
+    },
+    BuiltinType {
+        name: "U64i",
+        size: 8,
+        signedness: Signedness::Unsigned,
+    },
+    BuiltinType {
+        name: "F64i",
+        size: 8,
+        signedness: Signedness::Float,
+    },
+    BuiltinType {
+        name: "F64",
+        size: 8,
+        signedness: Signedness::Float,
+    },
+];
+
+/// Looks up a built-in type by exact source spelling.
+#[must_use]
+pub fn builtin_type(name: &str) -> Option<&'static BuiltinType> {
+    BUILTIN_TYPES.iter().find(|t| t.name == name)
+}
+
+/// The width of a pointer in bytes (the reference's `RT_PTR == RT_I64`).
+pub const PTR_SIZE: i64 = 8;
+
+/// One parameter of a function type: the parameter type plus its
+/// default-argument affordances (defaults are part of HolyC's call
+/// semantics, unlike C, so the function *type* carries them).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ParamType {
+    /// Parameter type.
+    pub ty: TypeId,
+    /// The parameter carries a default argument.
+    pub has_default: bool,
+    /// The default is the `lastclass` keyword.
+    pub default_is_lastclass: bool,
+}
+
+/// An interned type definition.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TypeDef {
+    /// A built-in scalar (index into [`BUILTIN_TYPES`]).
+    Builtin(u32),
+    /// A pointer to another type.
+    Ptr(TypeId),
+    /// An array: element type and element count (`None` is the
+    /// unspecified `[]` form, resolved when a dimension is known).
+    Array {
+        /// Element type.
+        elem: TypeId,
+        /// Element count, if known.
+        dim: Option<i64>,
+    },
+    /// A class or union (layout in the store's class table).
+    Class(ClassId),
+    /// A function pointer: return type, extra stars on the pointer,
+    /// parameter types, variadic marker.
+    FunPtr {
+        /// Return type.
+        ret: TypeId,
+        /// Pointer depth beyond the first level.
+        stars: u8,
+        /// Parameters in declaration order.
+        params: Vec<ParamType>,
+        /// `...` variadic terminator.
+        variadic: bool,
+    },
+    /// The permissive fallback for unresolved or erroneous types: analysis
+    /// continues; diagnostics record the problem.
+    Error,
+}
+
+/// One resolved class member.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemberInfo {
+    /// Member name.
+    pub name: Box<str>,
+    /// Member type (includes the declarator's stars).
+    pub ty: TypeId,
+    /// Byte offset within the class (can be negative under `$$=`).
+    pub offset: i64,
+    /// Total element count for array members (`None`: scalar or
+    /// unspecified).
+    pub dim: Option<i64>,
+    /// Total member size including array dimensions.
+    pub size: i64,
+    /// Reflective metadata clauses (`format "..."`, `data expr`).
+    pub meta: Vec<crate::parser::ast::MemberMeta>,
+}
+
+/// A resolved class or union: packed layout, members, and provenance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassInfo {
+    /// Class name.
+    pub name: Box<str>,
+    /// `class` or `union`.
+    pub kind: ClassKind,
+    /// The single base class, if any (its members and size are inherited:
+    /// the derived layout starts after the base).
+    pub base: Option<ClassId>,
+    /// The front-type name recorded from `Ty union Name { ... }`
+    /// (`I64i union I64`), retained as type-name metadata for `lastclass`
+    /// defaults and deferred reflection (architecture §13.6).
+    pub pre_type_name: Option<Box<str>>,
+    /// Total packed size in bytes (after the reference's final
+    /// negative-offset adjustment).
+    pub size: i64,
+    /// Members in declaration order (anonymous nested unions are
+    /// flattened; their members share the enclosing union base).
+    pub members: Vec<MemberInfo>,
+    /// Name → member index.
+    pub(crate) member_index: HashMap<Box<str>, usize>,
+    /// `extern class Name;` forward declaration: the layout is unknown
+    /// (size 0, no members) until a definition lands.
+    pub is_extern: bool,
+    /// Set when layout failed (recursion or overflow): the class record
+    /// exists so diagnostics are emitted once, but the layout is invalid.
+    pub layout_failed: bool,
+}
+
+impl ClassInfo {
+    /// Looks up a member by name.
+    #[must_use]
+    pub fn member(&self, name: &str) -> Option<&MemberInfo> {
+        self.member_index.get(name).map(|&i| &self.members[i])
+    }
+}
+
+/// The interned type store: types and classes live here.
+#[derive(Debug, Clone, Default)]
+pub struct TypeStore {
+    types: Vec<TypeDef>,
+    intern: HashMap<TypeDef, TypeId>,
+    classes: Vec<ClassInfo>,
+    class_index: HashMap<Box<str>, ClassId>,
+    /// Classes whose layout is currently being computed (recursion guard).
+    in_progress: Vec<ClassId>,
+}
+
+impl TypeStore {
+    /// Creates an empty store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Interns a type definition, returning the existing id for duplicates.
+    pub fn intern(&mut self, def: TypeDef) -> TypeId {
+        if let Some(&id) = self.intern.get(&def) {
+            return id;
+        }
+        let id = TypeId(self.types.len() as u32);
+        self.types.push(def.clone());
+        self.intern.insert(def, id);
+        id
+    }
+
+    /// The definition behind a type id.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` did not come from this store (an internal
+    /// invariant: all ids originate here).
+    #[must_use]
+    pub fn get(&self, id: TypeId) -> &TypeDef {
+        &self.types[id.0 as usize]
+    }
+
+    /// The size of a type in bytes, or `None` for types with no defined
+    /// size (unspecified-dimension arrays, `Error`).
+    #[must_use]
+    pub fn size_of(&self, id: TypeId) -> Option<i64> {
+        match self.get(id) {
+            TypeDef::Builtin(i) => Some(i64::from(BUILTIN_TYPES[*i as usize].size)),
+            TypeDef::Ptr(_) => Some(PTR_SIZE),
+            TypeDef::Array { elem, dim } => {
+                let n = (*dim)?;
+                Some(self.size_of(*elem)?.checked_mul(n)?)
+            }
+            TypeDef::Class(c) => {
+                let info = self.class(*c)?;
+                if info.layout_failed {
+                    None
+                } else {
+                    Some(info.size)
+                }
+            }
+            TypeDef::FunPtr { .. } => Some(PTR_SIZE),
+            TypeDef::Error => None,
+        }
+    }
+
+    /// Registers a class, returning its id. Re-registering a name in the
+    /// same analysis is the caller's redefinition concern, not the
+    /// store's.
+    pub fn add_class(&mut self, info: ClassInfo) -> ClassId {
+        let id = ClassId(self.classes.len() as u32);
+        self.class_index.insert(info.name.clone(), id);
+        self.classes.push(info);
+        id
+    }
+
+    /// The class record for `id`.
+    #[must_use]
+    pub fn class(&self, id: ClassId) -> Option<&ClassInfo> {
+        self.classes.get(id.0 as usize)
+    }
+
+    /// The class record for `id`, mutably.
+    pub(crate) fn class_mut(&mut self, id: ClassId) -> Option<&mut ClassInfo> {
+        self.classes.get_mut(id.0 as usize)
+    }
+
+    /// Looks up a class by name.
+    #[must_use]
+    pub fn class_by_name(&self, name: &str) -> Option<ClassId> {
+        self.class_index.get(name).copied()
+    }
+
+    /// The class name for `id`.
+    #[must_use]
+    pub fn class_name(&self, id: ClassId) -> Option<&str> {
+        self.classes.get(id.0 as usize).map(|c| &*c.name)
+    }
+
+    /// Marks `id` as having its layout computed (recursion guard).
+    pub(crate) fn push_layout(&mut self, id: ClassId) {
+        self.in_progress.push(id);
+    }
+
+    /// Whether `id`'s layout is currently being computed (a member of
+    /// itself would recurse forever).
+    #[must_use]
+    pub fn layout_in_progress(&self, id: ClassId) -> bool {
+        self.in_progress.contains(&id)
+    }
+
+    /// Ends the layout computation for `id`.
+    pub(crate) fn pop_layout(&mut self) {
+        self.in_progress.pop();
+    }
+
+    /// A human-readable rendering of a type (diagnostics and golden
+    /// tests); resolves classes and built-ins by name.
+    #[must_use]
+    pub fn render(&self, id: TypeId) -> String {
+        let mut stars = 0;
+        let mut cur = id;
+        while let TypeDef::Ptr(p) = self.get(cur) {
+            stars += 1;
+            cur = *p;
+        }
+        let base = match self.get(cur) {
+            TypeDef::Builtin(i) => BUILTIN_TYPES[*i as usize].name.to_string(),
+            TypeDef::Class(c) => self.class_name(*c).unwrap_or("<class>").to_string(),
+            TypeDef::Array { elem, dim } => {
+                let n = dim.map_or(String::new(), |d| d.to_string());
+                format!("{}[{}]", self.render(*elem), n)
+            }
+            TypeDef::FunPtr { .. } => "(*)(...)".to_string(),
+            TypeDef::Error => "<error>".to_string(),
+            TypeDef::Ptr(_) => unreachable!("stars stripped above"),
+        };
+        format!("{}{}", "*".repeat(stars), base)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Interning is identity-stable and deduplicating.
+    #[test]
+    fn intern_dedups() {
+        let mut s = TypeStore::new();
+        let i64i = BUILTIN_TYPES.iter().position(|t| t.name == "I64i").unwrap() as u32;
+        let a = s.intern(TypeDef::Builtin(i64i));
+        let b = s.intern(TypeDef::Builtin(i64i));
+        assert_eq!(a, b);
+        let p = s.intern(TypeDef::Ptr(a));
+        assert_eq!(s.size_of(p), Some(PTR_SIZE));
+        assert_eq!(s.size_of(a), Some(8));
+    }
+
+    /// The built-in table matches the reference's seventeen entries.
+    #[test]
+    fn builtin_table_shape() {
+        assert_eq!(BUILTIN_TYPES.len(), 17);
+        assert_eq!(builtin_type("F64").unwrap().size, 8);
+        assert_eq!(builtin_type("Bool").unwrap().size, 1);
+        assert_eq!(builtin_type("U0").unwrap().size, 0);
+        // The plain kernel spellings are not built-ins (HC-TYP-01/04).
+        assert!(builtin_type("I64").is_none());
+        assert!(builtin_type("int").is_none());
+        assert!(builtin_type("F32").is_none());
+    }
+}

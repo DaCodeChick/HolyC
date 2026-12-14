@@ -1,0 +1,12 @@
+# duplicate case value; case range beyond the 0xFFFF jump-table limit.
+# Gate: HC-STM-06.
+id = "HC-STM-06"
+dialect = "holyC"
+kind = "sema"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/switchcases.hc"
+expect_exit = 1
+expect_diag = ["HC-D020", "HC-D019"]
+expect_diag_spans = ["6:5", "9:5"]

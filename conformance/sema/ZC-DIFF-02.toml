@@ -1,0 +1,12 @@
+# ZealC differential seed: the sub-integer union retype form parses to the same unsupported-layout diagnostic.
+# Gate: ZC-DIFF-02.
+id = "ZC-DIFF-02"
+dialect = "zealc"
+kind = "sema"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/zealc-union.zc"
+expect_exit = 1
+expect_diag = ["HC-C033"]
+expect_diag_spans = ["4:6"]

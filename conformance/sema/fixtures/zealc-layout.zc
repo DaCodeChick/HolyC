@@ -1,0 +1,13 @@
+// ZealC differential seed: packed class layout, sizeof/offset folding,
+// member chains through base classes, and top-level statements (F19).
+class Vec { I64i x; I64i y; };
+class V3 : Vec { U8 z; };
+V3 v;
+I64i Len(V3 *p) { return p->x + p->y + p->z; }
+I64i F() {
+    sizeof(V3);
+    offset(V3.z);
+    sizeof(V3.x);
+    return Len(&v);
+}
+"%d\n", F;

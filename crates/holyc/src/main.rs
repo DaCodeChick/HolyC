@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! `holyc` binary — CLI driver entry point.
 //!
-//! M1 surface: `--parse-only` runs the lexer + parser fast lane
-//! (`docs/03` §4) and renders diagnostics (human-readable by default,
-//! `--json` for the deterministic JSON form). The compilation pipeline
-//! modes stay honestly unavailable until their milestones.
+//! CLI surface: `--parse-only` runs the lexer + parser fast lane
+//! (`docs/03` §4) and `--sema` adds M2 semantic analysis; both render
+//! diagnostics (human-readable by default, `--json` for the deterministic
+//! JSON form). The compilation pipeline modes stay honestly unavailable
+//! until their milestones.
 
 use std::process::ExitCode;
 
@@ -17,7 +18,8 @@ fn usage(mut out: impl FnMut(&str)) {
     out("usage: holyc [OPTIONS] <input.hc|input.zc>");
     out("");
     out("options:");
-    out("  --parse-only        lex + parse only (M1 fast lane; no codegen yet)");
+    out("  --parse-only        lex + parse only (fast lane)");
+    out("  --sema              lex + parse + semantic analysis (M2 lane)");
     out("  --json              render diagnostics as a JSON array (with --parse-only)");
     out("  --dialect <d>       holyC | zealc (default: .zc → zealc, else holyC)");
     out("  -V, --version       print version and exit");
@@ -28,6 +30,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     let mut parse_only = false;
+    let mut semantic = false;
     let mut json = false;
     let mut dialect: Option<Dialect> = None;
     let mut input: Option<String> = None;
@@ -44,6 +47,7 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             "--parse-only" => parse_only = true,
+            "--sema" => semantic = true,
             "--json" => json = true,
             "--dialect" => match it.next().as_deref() {
                 Some("holyC") | Some("holyc") => dialect = Some(Dialect::HolyC),
@@ -80,9 +84,13 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
 
-    if !parse_only {
+    if parse_only && semantic {
+        eprintln!("holyc: --parse-only and --sema are mutually exclusive");
+        return ExitCode::FAILURE;
+    }
+    if !parse_only && !semantic {
         eprintln!(
-            "holyc: compilation is not implemented yet — only --parse-only runs at M1 \
+            "holyc: compilation is not implemented yet — run --parse-only or --sema \
              (see docs/04-roadmap.md)"
         );
         return ExitCode::FAILURE;
@@ -90,7 +98,12 @@ fn main() -> ExitCode {
 
     let path = std::path::Path::new(&input);
     let dialect = dialect.unwrap_or_else(|| holyc::driver::dialect_for_path(path));
-    let run = match holyc::driver::parse_file(path, dialect) {
+    let run = if semantic {
+        holyc::driver::sema_file(path, dialect, holyc_frontend::dialect::CompileMode::Jit)
+    } else {
+        holyc::driver::parse_file(path, dialect)
+    };
+    let run = match run {
         Some(r) => r,
         None => {
             eprintln!("holyc: cannot read {input}");

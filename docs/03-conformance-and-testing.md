@@ -40,7 +40,7 @@ IDs directly so every failing test points at a cited requirement.
 | HC-EXP-01…19 + 16a | operators, precedence, casts, no-short-circuit, range comparisons | M2 (semantics), M3 (execution) |
 | HC-STM-01…21 + 19a + 05a + 22 | statements, switch/sub-switch, goto, try/catch, lock, asm-in-fun, labeled stmts, **top-level auto-execution** | M3–M4 |
 | HC-FUN-01…21 + 22 (03/17 amended) | functions, default args (incl. non-trailing/empty slots), linkage, **intern-bound register/flag builtins** | M2–M3 |
-| HC-ERR-01…03 + 82-condition registry | diagnostics | M2 (golden), ongoing |
+| HC-ERR-01…03 + registry conditions | diagnostics | M2 (golden), ongoing |
 | HC-ARC-* / §2 no-gating note | runtime/OS/arch boundary behavior | M3+ (gating) |
 | T1–T23 | minimal executable test cases (T8/T9/T10 post-audit; T23 added) | M3–M4 execution gates |
 | TZ-01…TZ-22 | dialect-contrast cases | M6 |
@@ -57,7 +57,8 @@ the manifest with `status: deferred` so coverage is visible, not lost.
 | Kind | What it asserts | Runner mode | Example anchors |
 |------|-----------------|-------------|-----------------|
 | `unit` | lexer tokens, parser AST snapshots, sema symbol/layout tables | `--parse-only` / Rust unit tests | HC-LEX golden token streams; packed-layout offset tables (HC-TYP) |
-| `diag` | exact diagnostic conditions, messages (per-dialect templates), spans, exit codes, `no_warn` suppression | `--parse-only`, JSON diagnostics compared | all 82 conditions ≥1 trigger each (ZC-DIFF-08); T9 (unclosed `start:` group), T10 (range limit), HC-ERR-* |
+| `diag` | exact diagnostic identities (stable codes — never message wording), conditions, spans, exit codes, `no_warn` suppression | `--parse-only`, JSON diagnostics compared | every catalogued registry condition ≥1 trigger each (ZC-DIFF-08); T9 (unclosed `start:` group), T10 (range limit), HC-ERR-* |
+| `sema` | M2 semantic lane: diagnostic identities, conditions, spans, and exit status of lex+parse+sema (JIT mode) | default runner mode | `conformance/sema/` (HC-TYP/HC-FUN/HC-EXP/HC-STM/HC-ERR gates, ZC-DIFF seeds) |
 | `run` | program stdout/exit status | `--jit` and `--aot` (both must pass) | T1–T23; TZ subset |
 | `bytes` | exact emitted machine-code sequences | `holy-asm` goldens; optional `--emit-bytes` | ZC-INS-*, U3 kludge encoding, U10 REX-without-clamp fixtures, flag-fusion islands (`add; setc al; and eax,1`) |
 | `advisory` | expectations resting on **[U]** items or known fidelity gaps — run and report, never fail the gate | any | `i4` reg-retention example (§01 §5.5), `Carry` non-adjacent uses, `$$`-in-asm island position |

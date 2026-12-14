@@ -1,0 +1,12 @@
+# non-positive explicit array dimension.
+# Gate: HC-TYP-12.
+id = "HC-TYP-12"
+dialect = "holyC"
+kind = "sema"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/arraysz.hc"
+expect_exit = 1
+expect_diag = ["HC-D031"]
+expect_diag_spans = ["2:9"]

@@ -1,0 +1,12 @@
+# import in JIT mode (the sema lane runs JIT).
+# Gate: HC-FUN-14.
+id = "HC-FUN-14"
+dialect = "holyC"
+kind = "sema"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/imported.hc"
+expect_exit = 1
+expect_diag = ["HC-D017"]
+expect_diag_spans = ["2:8"]

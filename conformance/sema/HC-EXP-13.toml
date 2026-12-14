@@ -1,0 +1,12 @@
+# address-of an extern function.
+# Gate: HC-EXP-13.
+id = "HC-EXP-13"
+dialect = "holyC"
+kind = "sema"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/externfun.hc"
+expect_exit = 1
+expect_diag = ["HC-D011"]
+expect_diag_spans = ["4:5"]

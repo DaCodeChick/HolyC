@@ -12,7 +12,7 @@ are the plan of record for review.
 |---|------|-------------------|---------------|
 | M0 | Foundations | workspace, licenses, CI, diagnostics skeleton, harness skeleton, backend verification | V1–V7 closed ✅ 2026-12-12 (PROCEED); CI workflow in place (`.github/workflows/ci.yml`; unexecuted on GitHub — standing item, `m0-implementation.md` §12) |
 | M1 | Lexer & parser (HolyC) | tokens, directives, full grammar with quirks → AST | HC-LEX-01…31 golden; parser snapshots |
-| M2 | Semantic analysis | scopes, permissive types, layout, functions, diagnostics registry | HC-TYP/HC-FUN/HC-EXP (semantics)/HC-ERR; 82-condition triggers |
+| M2 | Semantic analysis | scopes, permissive types, layout, functions, diagnostics registry | HC-TYP/HC-FUN/HC-EXP (semantics)/HC-ERR; per-condition registry triggers |
 | M3 | MIR + JIT (x86-64 **and AArch64**) | lowering, const-eval, Cranelift JIT, host ABI, top-level init execution | T1–T7 subset + T24, HC-EXP-16a execution, HC-STM basic execution — both targets |
 | M4 | Control flow & exceptions | goto, library-level try/catch/throw (`SysTry`/`SysUntry` + runtime KExcept semantics), switch completeness, lock | T8–T23 execution; HC-STM-05…16, 19, 05a; TZ-16 |
 | M5 | AOT + cross-target parity | object emission, system linking, `#ifaot/#ifjit`, parity hardening | T-suite parity JIT vs AOT on both targets |
@@ -137,7 +137,7 @@ facade's lookahead depth explicit and tested (HC-LEX citations).
 
 > **AST structural-depth invariant (M2 requirement).** Every
 > parser-produced expression tree has bounded structural depth: the parser
-> enforces `CompilerOptions::max_ast_depth` (default 4096, `HC-C007`) at
+> enforces `CompilerOptions::max_ast_depth` (default 512, `HC-C007`) at
 > construction time, including for the iteratively parsed binary/postfix
 > levels whose flat chains would otherwise build O(N)-deep left-deep trees.
 > Recursive sema traversals, transforms, clones, comparisons, and
@@ -166,15 +166,20 @@ collection into the synthetic init block (F19); duplicate-label detection;
 pointer-star count enforcement via `DialectSpec`
 (`PTR_STARS_NUM`) — ✅ landed at M1 (the parser's type-declarator path
 enforces the `DialectSpec` value; only the semantic *type* interactions
-remain for M2); full 82-condition diagnostic registry wired to parse
-sites; `no_warn` scoping; warning/error counts → exit status; diagnostic
-classes D/C/R/T per `01` §9.
+remain for M2); diagnostic registry (the historical "82-condition" figure
+was the M0 seed survey count, per `m1-implementation.md`; the emitted
+registry is **76 conditions** — 66 Language + 10 Compiler — with retired
+codes 9/16/33 reserved; see `crates/holyc-frontend/src/diag/ids.rs`) wired
+to parse and sema sites; `no_warn` scoping; warning/error counts → exit status;
+diagnostic classes D/C/R/T per `01` §9.
 
 **Gates:** HC-TYP-01…23 (+ZC-DIFF-01 amendment as differential seed);
 HC-FUN-01…21 (sema-level); HC-EXP-01…19+16a (type/precedence level);
-HC-ERR-01…03; ≥1 trigger test per catalogued condition with exact documented
-message prefixes; layout goldens (`sizeof`/`offset` incl. note-1 multi-level
-access); exit-status tests.
+HC-ERR-01…03; ≥1 trigger test per catalogued condition asserting stable
+diagnostic *identity* (code, class, severity), condition, arguments, and
+exact spans — never message wording (messages are original and not part of
+the conformance surface, `AGENTS.md` design principles); layout goldens
+(`sizeof`/`offset` incl. note-1 multi-level access); exit-status tests.
 **Exit:** golden-diag suite green for the HolyC dialect; ZealC template
 deltas stubbed but untested (M6).
 **Risks:** permissive-typing edges where the corpus is silent → recorded

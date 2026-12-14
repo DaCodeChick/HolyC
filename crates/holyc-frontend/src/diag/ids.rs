@@ -32,6 +32,8 @@
 //!
 //! A retired diagnostic's code is **reserved**, never reassigned or reused:
 //!
+//! - `HC-D009` (`OffsetNeedsMember`) — retired as a duplicate of the emitted
+//!   `OffsetNeedsDotMember` (`HC-D062`) condition; code 9 stays unused.
 //! - `HC-D016` (`ExpectSystemLabel`) — retired as a duplicate of the emitted
 //!   `ExpectedSystemSymbol` (`HC-D057`) condition; code 16 stays unused.
 //! - Language code 33 — moved to the Compiler class as `HC-C033`
@@ -73,8 +75,9 @@ pub enum DiagId {
     UnknownMember,
     /// `sizeof` applied to something without a defined size.
     SizeUndefined,
-    /// `offset()` used without a member selector.
-    OffsetNeedsMember,
+    // Language code 9 (`OffsetNeedsMember`) is retired — it duplicated the
+    // emitted `OffsetNeedsDotMember` (`HC-D062`) condition; the number
+    // stays reserved and unused.
     /// C-style prefix cast used instead of the postfix form.
     PrefixCast,
     /// `&` applied to an extern function.
@@ -187,6 +190,17 @@ pub enum DiagId {
     SizeOfOperandNotType,
     /// `sizeof`/`offset` member path missing the member name.
     SizeOfMemberMissing,
+    /// Call argument count does not match the declaration.
+    CallArgumentCount,
+    /// Local variable declared but never referenced (suppressible with
+    /// `no_warn`).
+    UnusedLocalVariable,
+    /// Value-returning function may complete without a value.
+    MissingReturnValue,
+    /// `return expr` in a no-value function.
+    UnnecessaryReturnValue,
+    /// Definition of a symbol declared `import`.
+    DefineImportedSymbol,
 
     // ---- C-class: compiler-original ----
     /// An `#include` target could not be opened.
@@ -209,6 +223,13 @@ pub enum DiagId {
     ///
     /// [`CompilerOptions::max_ast_depth`]: crate::dialect::CompilerOptions::max_ast_depth
     AstDepthExceeded,
+    /// Class layout size computation overflowed the representable range
+    /// (implementation limitation: the reference compiler had no guard).
+    ClassLayoutOverflow,
+    /// A class type contains a value of itself, so its packed layout is
+    /// not finite (implementation limitation: the reference compiler had
+    /// no guard and miscompiled the input).
+    RecursiveClassLayout,
 }
 
 // One table defines each diagnostic's stable code, class, severity, message,
@@ -282,17 +303,17 @@ diagnostics! {
         message "operand of '[]' is not an array or pointer",
         condition "indexing applied to a scalar";
     NotAClass => code 6, class Language, severity Error,
-        message "sizeof/offset requires a class type",
-        condition "sizeof/offset operand is not a class";
+        message "expected a class type",
+        condition "a class context (sizeof/offset operand, base class, or member access) received a non-class operand";
     UnknownMember => code 7, class Language, severity Error,
         message "class has no such member",
         condition "unknown class member";
     SizeUndefined => code 8, class Language, severity Error,
         message "sizeof does not apply here: the size is not defined",
         condition "sizeof of something without a defined size";
-    OffsetNeedsMember => code 9, class Language, severity Error,
-        message "offset() requires a member access",
-        condition "offset() used without a member selector";
+    // Language code 9 (`OffsetNeedsMember`) is retired — it duplicated the
+    // emitted `OffsetNeedsDotMember` (code 62) condition; the number stays
+    // reserved and unused.
     PrefixCast => code 10, class Language, severity Error,
         message "use a postfix cast: write `value (Type)` rather than `(Type)value`",
         condition "C-style prefix cast used instead of the postfix form";
@@ -436,7 +457,7 @@ diagnostics! {
         condition "_extern/_import target is not a system symbol";
     UndefinedIdentifier => code 58, class Language, severity Error,
         message "undefined identifier",
-        condition "statement-initial identifier that is not a known symbol";
+        condition "identifier does not resolve to a known symbol (constant-expression subject, no_warn target)";
     AsmOpcodeOutsideBlock => code 59, class Language, severity Error,
         message "asm opcodes must appear inside an asm block",
         condition "bare asm opcode keyword outside an asm block";
@@ -455,6 +476,21 @@ diagnostics! {
     SizeOfMemberMissing => code 64, class Language, severity Error,
         message "expected a member name after '.'",
         condition "sizeof/offset member path without an identifier after '.'";
+    CallArgumentCount => code 65, class Language, severity Error,
+        message "call argument count does not match the declaration",
+        condition "call supplies too few arguments for the required parameters or more arguments than the declaration accepts";
+    UnusedLocalVariable => code 66, class Language, severity Warning,
+        message "unused local variable",
+        condition "local variable is declared but never referenced (suppressible with no_warn)";
+    MissingReturnValue => code 67, class Language, severity Warning,
+        message "function with a value return type may complete without returning a value",
+        condition "value-returning function has no path that returns a value";
+    UnnecessaryReturnValue => code 68, class Language, severity Warning,
+        message "return with a value in a function that returns no value",
+        condition "return with a value in a U0-family function";
+    DefineImportedSymbol => code 69, class Language, severity Error,
+        message "cannot define a symbol that was declared import",
+        condition "a symbol declared import is later defined in this unit";
 
     // ---- C-class: compiler-original (HC-C001…) ----
     IncludeOpen => code 1, class Compiler, severity Error,
@@ -478,6 +514,12 @@ diagnostics! {
     AstDepthExceeded => code 7, class Compiler, severity Error,
         message "expression structure too deep in {} (limit {})",
         condition "expression tree structural depth exceeded the compiler implementation limit";
+    ClassLayoutOverflow => code 8, class Compiler, severity Error,
+        message "class layout size computation overflowed",
+        condition "class or array size computation exceeded the representable range (implementation limitation)";
+    RecursiveClassLayout => code 9, class Compiler, severity Error,
+        message "class type contains itself; its layout is not finite",
+        condition "recursive class member layout (implementation limitation)";
     // Code 33 keeps its number from the original catalogue placement;
     // the condition was never emitted, so no `HC-D033` code ever became
     // externally visible. Static unions are a language construct this
@@ -506,13 +548,15 @@ mod tests {
         codes.dedup();
         assert_eq!(codes.len(), n, "duplicate Language code");
         // Dense from 1, except deliberately reserved numbers:
+        // - code 9 (`OffsetNeedsMember`) is **retired**: it duplicated the
+        //   condition of `OffsetNeedsDotMember` (code 62, the emitted one).
         // - code 16 (`ExpectSystemLabel`) is **retired**: it duplicated the
         //   condition of `ExpectedSystemSymbol` (code 57, the emitted one).
         //   Retired codes keep their number — never reassigned, never reused.
         // - code 33 moved to the Compiler class (`StaticUnionUnsupported` —
         //   an implementation limitation, not a language restriction); its
         //   number stays unused in the Language class.
-        const RESERVED_LANGUAGE_CODES: &[u16] = &[16, 33];
+        const RESERVED_LANGUAGE_CODES: &[u16] = &[9, 16, 33];
         let max = *codes.last().expect("non-empty Language class");
         let expected: Vec<u16> = (1..=max)
             .filter(|c| !RESERVED_LANGUAGE_CODES.contains(c))

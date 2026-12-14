@@ -1,4 +1,4 @@
-# Conformance harness (M0 skeleton + M1 parse lane)
+# Conformance harness (M0 skeleton + M1 parse lane + M2 semantic lane)
 
 Runner: `cargo run -p holyc --bin holyc-conformance -- [OPTIONS] <manifest-dir>`.
 Schema and runner implementation: `crates/holyc/src/conf.rs`.
@@ -9,7 +9,9 @@ Options:
   printed to stdout).
 - `--filter <substr>` — only run manifests whose ID contains `<substr>`.
 - `--parse-only` — enable the in-process `unit`/`diag` kinds (the `docs/03`
-  §4 fast lane). Without it those kinds are skipped with an explicit reason.
+  §4 fast lane). Without it those kinds are skipped with an explicit reason;
+  the `sema` kind is the inverse — it runs in the default mode and `--parse-only`
+  skips it with an explicit reason.
 - `-h` / `--help` — usage.
 
 The compiler-driven modes (`--jit`, `--aot`, `--bytes`) are recognized but
@@ -26,7 +28,7 @@ values, a second manifest consumer, or a parser bug:
 ```toml
 id          = "T9"                   # required; corpus ID verbatim for real tests
 dialect     = "holyC"                # holyC | zealc | both
-kind        = "unit"                 # command | unit | diag (M1); later kinds M2+
+kind        = "unit"                 # command | unit | diag (M1) | sema (M2); later kinds M3+
 targets     = ["any"]                # x86_64 | aarch64 | any
 evidence    = "source-derived"       # source-derived | verified
 status      = "active"               # active | deferred | advisory
@@ -50,6 +52,13 @@ Rules:
   list. A clean fixture therefore uses `expect_exit = 0`.
 - `kind = "diag"` is the same plus a **required** `expect_diag`; it pins the
   exact diagnostic conditions, IDs and order.
+- `kind = "sema"` (M2) runs the source through the lexer + parser + semantic
+  analysis in-process under the JIT compile mode (the mode drives
+  `#ifaot`/`#ifjit` and the `import`-in-JIT condition; Aot-only conditions are
+  covered by the frontend test suite), then asserts the same exit-status rule
+  and, via `expect_diag`, the exact ordered diagnostic-ID list (an empty list
+  asserts a clean run). Sema runs only on cleanly parsed units: a parse error
+  suppresses the semantic pass (recorded project decision).
 - `expect_diag_spans` (optional for `unit`/`diag`) pins the exact ordered
   `<line>:<col>` span starts of the diagnostics (`-` for a diagnostic
   without a span) — the span half of the identity/condition/severity/span

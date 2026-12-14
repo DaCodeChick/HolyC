@@ -1,0 +1,11 @@
+# ZealC differential seed: layout/sizeof/offset/top-level-statement parity.
+# Gate: ZC-DIFF-01.
+id = "ZC-DIFF-01"
+dialect = "zealc"
+kind = "sema"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/zealc-layout.zc"
+expect_exit = 0
+expect_diag = []

@@ -1,0 +1,12 @@
+# no_warn on an unknown name.
+# Gate: HC-ERR-01.
+id = "HC-ERR-01"
+dialect = "holyC"
+kind = "sema"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/nowarn-undef.hc"
+expect_exit = 1
+expect_diag = ["HC-D058"]
+expect_diag_spans = ["3:13"]
