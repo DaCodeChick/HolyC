@@ -1,4 +1,4 @@
-# call arity vs declaration: missing required arg; empty slot on required param; excess args.
+# defaults, empty slots, and full calls (clean run).
 # Gate: HC-FUN-03.
 id = "HC-FUN-03"
 dialect = "holyC"
@@ -6,7 +6,6 @@ kind = "sema"
 targets = ["any"]
 evidence = "source-derived"
 status = "active"
-source = "fixtures/arity.hc"
-expect_exit = 1
-expect_diag = ["HC-D065", "HC-D065", "HC-D065"]
-expect_diag_spans = ["6:8", "8:8", "9:8"]
+source = "fixtures/defaults.hc"
+expect_exit = 0
+expect_diag = []

@@ -1,4 +1,4 @@
-# class member without a defined size.
+# non-positive explicit array dimension.
 # Gate: HC-TYP-19.
 id = "HC-TYP-19"
 dialect = "holyC"
@@ -6,7 +6,7 @@ kind = "sema"
 targets = ["any"]
 evidence = "source-derived"
 status = "active"
-source = "fixtures/sizeofundef.hc"
+source = "fixtures/arraysz.hc"
 expect_exit = 1
-expect_diag = ["HC-D008"]
-expect_diag_spans = ["2:11"]
+expect_diag = ["HC-D031"]
+expect_diag_spans = ["5:9"]

@@ -1,5 +1,8 @@
-// HC-EXP: address-of an extern function.
-extern I64i HostFn();
-U0 F() {
-    &HostFn;
+// HC-EXP-13: &x requires an addressable object; a function symbol is
+// not an addressable object here.
+extern I64i Bar();
+U0 f() {
+    I64i v;
+    &v;
+    &Bar;
 }

@@ -1,4 +1,10 @@
-// ZealC differential seed: the sub-integer union front-type retype form
-// parses identically in both dialects; union layout is unsupported
-// (HC-C033 in both — the differential point is parse parity to sema).
+// ZC-DIFF-02: the OPTf_* option renumbering is compiler-internal with
+// no source-observable effect (catalog: research/zealc/02-language-
+// differences.md). This fixture anchors the ZealC-dialect pipeline on
+// the union front-type retype spelling the option table sits behind:
+// sub-integer union retype declarations must analyze cleanly in ZealC,
+// exactly as in HolyC. (A bodyless `I64i union I64 k;` declarator is
+// not a form the reference uses — the front-type union is a declaration,
+// not a reusable type spelling — so it is not exercised here.)
 I64i union I64 { I64i i64; I64i neg_offset; I64i hi; I64i union_base; };
+U16i union U16 { U8 u8[2]; };

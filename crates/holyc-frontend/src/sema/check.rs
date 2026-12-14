@@ -2,8 +2,8 @@
 //! The M2 semantic-analysis pass.
 //!
 //! One ordered pass over the parsed unit: classes, functions, and globals
-//! become visible at their declaration site (the reference's hash-table
-//! population order); function bodies are walked with lexical scopes;
+//! become visible at their declaration site; function bodies are walked
+//! with lexical scopes;
 //! expressions are evaluated permissively (an unresolved name yields the
 //! `Error` type fallback — HolyC does not type-check); diagnostics are
 //! emitted only for catalogued conditions.
@@ -24,7 +24,7 @@
 //! Statements: `UndefinedLabel`, `DuplicateLabel`, `SwitchRangeInvalid`,
 //! `DuplicateCase`, `ReturnValueOutsideFun` (parser), …
 //! Warnings: `UnusedLocalVariable` (suppressible via `no_warn`),
-//! `MissingReturnValue`, `UnnecessaryReturnValue`.
+//! return completion (HC-FUN-21 defines *no* diagnostic there).
 //! Layout limits (implementation limitations): `ClassLayoutOverflow`,
 //! `RecursiveClassLayout`.
 
@@ -39,6 +39,10 @@ use crate::parser::ast::{
 };
 use crate::sema::builtins::{self, IMPLICIT_PRINT, IMPLICIT_PUTCHARS};
 use crate::sema::constfold::{self, Const};
+use crate::sema::sem::{
+    CallSem, CallTarget, ClassLayoutState, ConvKind, Conversion, Deferred, DimState, ExprSem,
+    ExprSemId, LocalDecl, MemberSem, ScopeId, ScopeRecord, ValueCategory,
+};
 use crate::sema::symbols::{ExternRef, Intrinsic, Linkage, Scope, SymId, Symbol, VarSymbol};
 use crate::sema::ty::{
     BUILTIN_TYPES, ClassId, ClassInfo, MemberInfo, PTR_SIZE, Signedness, TypeDef, TypeId,
@@ -64,6 +68,17 @@ pub struct Analysis<'a> {
     /// The scope stack at the end of analysis: the global (root) scope
     /// is the only frame left (function bodies pop their scopes).
     scopes: Vec<Scope>,
+    /// The semantic expression table (one entry per evaluated
+    /// expression, in evaluation order).
+    expr_sem: Vec<ExprSem<'a>>,
+    /// AST-node address → semantic identity.
+    expr_ids: HashMap<usize, ExprSemId>,
+    /// Local and parameter declarations (provenance for M3 lowering).
+    local_decls: Vec<LocalDecl>,
+    /// The recorded scope chain.
+    scope_records: Vec<ScopeRecord>,
+    /// Deferred const-eval obligations (M3).
+    deferred: Vec<Deferred<'a>>,
 }
 
 impl<'a> Analysis<'a> {
@@ -108,6 +123,19 @@ impl<'a> Analysis<'a> {
         &self.init
     }
 
+    /// The no-value (`U0`-family) test: zero-size built-ins and the
+    /// permissive error type (an unresolved return type is not a
+    /// value-returning one). M3 consumes this to decide whether a call
+    /// site materializes a return slot.
+    #[must_use]
+    pub fn is_novalue_type(&self, ty: TypeId) -> bool {
+        match self.store.get(ty) {
+            TypeDef::Builtin(i) => BUILTIN_TYPES[*i as usize].size == 0,
+            TypeDef::Error => true,
+            _ => false,
+        }
+    }
+
     /// A class by name.
     #[must_use]
     pub fn class(&self, name: &str) -> Option<&ClassInfo> {
@@ -121,6 +149,87 @@ impl<'a> Analysis<'a> {
     pub fn class_size(&self, name: &str) -> Option<i64> {
         let info = self.class(name)?;
         (!info.layout_failed).then_some(info.size)
+    }
+
+    /// The semantic entry for one expression identity.
+    #[must_use]
+    pub fn expr_sem(&self, id: ExprSemId) -> Option<&ExprSem<'a>> {
+        self.expr_sem.get(id.0 as usize)
+    }
+
+    /// The number of analyzed expressions (the semantic table size).
+    #[must_use]
+    pub fn expr_count(&self) -> usize {
+        self.expr_sem.len()
+    }
+
+    /// The semantic identity of one AST expression, when the analyzer
+    /// evaluated it (unit-side provenance lookup: exact for the
+    /// analyzed unit, never spans, never pointers as identities).
+    #[must_use]
+    pub fn expr_identity(&self, e: &Expr) -> Option<ExprSemId> {
+        self.expr_ids.get(&(e as *const Expr as usize)).copied()
+    }
+
+    /// The local and parameter declarations of one function, in
+    /// declaration order.
+    pub fn local_decls(&self, fun: usize) -> impl Iterator<Item = &LocalDecl> {
+        self.local_decls
+            .iter()
+            .filter(move |d| self.scope_records[d.scope.0 as usize].fun == Some(fun))
+    }
+
+    /// The recorded scope chain (all scopes ever opened, including
+    /// function-body scopes popped during analysis).
+    #[must_use]
+    pub fn scope_records(&self) -> &[ScopeRecord] {
+        &self.scope_records
+    }
+
+    /// The deferred const-eval obligations (array dimensions, `$$=`
+    /// offsets, switch labels, global initializers, default arguments)
+    /// M3 must resolve.
+    #[must_use]
+    pub fn deferred(&self) -> &[Deferred<'a>] {
+        &self.deferred
+    }
+
+    /// The resolution state of one type's array dimension: known,
+    /// unspecified, or deferred to M3 const-eval.
+    #[must_use]
+    pub fn dim_state(&self, ty: TypeId) -> DimState<'a> {
+        match self.store.get(ty) {
+            TypeDef::Array { dim, deferred, .. } => match dim {
+                Some(n) if *n >= 0 => DimState::Known(u64::try_from(*n).unwrap_or(u64::MAX)),
+                _ if deferred.is_some() => self
+                    .deferred
+                    .iter()
+                    .find_map(|d| match d {
+                        Deferred::ArrayDim { ty: t, expr } if *t == ty => {
+                            Some(DimState::Deferred(expr))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(DimState::Unspecified),
+                _ => DimState::Unspecified,
+            },
+            _ => DimState::Unspecified,
+        }
+    }
+
+    /// The layout state of a named class/union: complete (published),
+    /// deferred (unresolved `$$=` inputs), or erroneous (recursion /
+    /// overflow). `None` for an unknown name.
+    #[must_use]
+    pub fn layout_state(&self, name: &str) -> Option<ClassLayoutState> {
+        let info = self.class(name)?;
+        Some(if info.layout_failed {
+            ClassLayoutState::Erroneous
+        } else if info.layout_deferred || info.is_extern {
+            ClassLayoutState::Deferred
+        } else {
+            ClassLayoutState::Complete
+        })
     }
 
     /// Resolves a `sizeof`-shaped query: the size in bytes of
@@ -221,14 +330,12 @@ fn no_span() -> crate::diag::Span {
 /// Per-function analysis context.
 #[derive(Debug, Default)]
 struct FunCtx {
-    /// Whether any `return expr` occurs in the body.
-    returns_value: bool,
-    /// The return type is the no-value (`U0`-family) kind.
-    ret_novalue: bool,
     /// Label names defined in the body (duplicate detection).
     labels: HashMap<Box<str>, ()>,
     /// `goto` targets pending resolution at body end.
     gotos: Vec<(Box<str>, crate::diag::Span)>,
+    /// The function's declared return type (`return` conversions).
+    ret: TypeId,
 }
 
 /// The semantic analyzer for one unit.
@@ -242,6 +349,21 @@ struct Analyzer<'a, 'lx> {
     externs: Vec<ExternRef>,
     init: InitBlock<'a>,
     fctx: Option<FunCtx>,
+    /// The semantic expression table: one entry per evaluated
+    /// expression, in evaluation order.
+    expr_sem: Vec<ExprSem<'a>>,
+    /// AST-node address → semantic identity (unit-side lookup).
+    expr_ids: HashMap<usize, ExprSemId>,
+    /// Local and parameter declarations in declaration order.
+    local_decls: Vec<LocalDecl>,
+    /// Recorded scope chain (persistent identities).
+    scope_records: Vec<ScopeRecord>,
+    /// Current scope identities, parallel to `scopes`.
+    scope_ids: Vec<ScopeId>,
+    /// Constant-position obligations deferred to M3 const-eval.
+    deferred: Vec<Deferred<'a>>,
+    /// The function currently being analyzed (scope provenance).
+    cur_fun: Option<usize>,
     /// Cached common type ids.
     ty_error: TypeId,
     ty_i64: TypeId,
@@ -273,6 +395,17 @@ impl Analyzer<'_, '_> {
             lx,
             store,
             symbols: Vec::new(),
+            expr_sem: Vec::new(),
+            expr_ids: HashMap::new(),
+            local_decls: Vec::new(),
+            // The root scope's chain record, parallel to `scopes`.
+            scope_records: vec![ScopeRecord {
+                parent: None,
+                fun: None,
+            }],
+            scope_ids: vec![ScopeId(0)],
+            deferred: Vec::new(),
+            cur_fun: None,
             scopes: vec![Scope::root()],
             functions: Vec::new(),
             globals: Vec::new(),
@@ -320,12 +453,19 @@ impl Analyzer<'_, '_> {
     fn push_scope(&mut self) -> usize {
         let parent = self.scopes.len() - 1;
         self.scopes.push(Scope::child(parent));
+        let id = ScopeId(self.scope_records.len() as u32);
+        let parent_id = self.scope_ids.last().copied();
+        self.scope_records.push(ScopeRecord {
+            parent: parent_id,
+            fun: self.cur_fun,
+        });
+        self.scope_ids.push(id);
         self.scopes.len() - 1
     }
 
     /// Pops the innermost scope, reporting unused locals (function
     /// bodies only: init-block variables live for the program's duration
-    /// and are not "locals" in the reference's sense).
+    /// and are not warning-scope "locals").
     fn pop_scope(&mut self) {
         debug_assert!(self.scopes.len() > 1, "root scope must not pop");
         let scope = &self.scopes[self.scopes.len() - 1];
@@ -350,6 +490,7 @@ impl Analyzer<'_, '_> {
             }
         }
         self.scopes.pop();
+        self.scope_ids.pop();
     }
 
     /// Resolves a name through the scope chain.
@@ -360,17 +501,6 @@ impl Analyzer<'_, '_> {
     /// Whether a name is a known type (built-in or declared class).
     fn is_type_name(&self, name: &str) -> bool {
         builtin_type(name).is_some() || self.store.class_by_name(name).is_some()
-    }
-
-    /// The no-value (`U0`-family) test: zero-size built-ins and the
-    /// permissive error type count as no-value (a `return expr` in an
-    /// unresolved-return-type function is not additionally flagged).
-    fn is_novalue(&self, ty: TypeId) -> bool {
-        match self.store.get(ty) {
-            TypeDef::Builtin(i) => BUILTIN_TYPES[*i as usize].size == 0,
-            TypeDef::Error => true,
-            _ => false,
-        }
     }
 }
 
@@ -397,6 +527,11 @@ pub fn analyze<'a>(unit: &'a Unit, lx: &mut Lexer) -> Analysis<'a> {
         externs: an.externs,
         init: an.init,
         scopes: an.scopes,
+        expr_sem: an.expr_sem,
+        expr_ids: an.expr_ids,
+        local_decls: an.local_decls,
+        scope_records: an.scope_records,
+        deferred: an.deferred,
     }
 }
 
@@ -412,8 +547,7 @@ impl<'a> Analyzer<'a, '_> {
     /// Registers the compiler-provided symbols in the root scope: float
     /// constants, the intrinsic family, and the implicit-call targets.
     /// A unit declaration of the same name shadows a built-in without a
-    /// redefinition diagnostic (the reference's hash table allows the
-    /// overwrite).
+    /// redefinition diagnostic (the shadow is an overwrite).
     fn register_builtins(&mut self) {
         for c in builtins::BUILTIN_FLOAT_CONSTS {
             let id = self.push_symbol(Symbol::FloatConst { value: c.value });
@@ -454,6 +588,7 @@ impl<'a> Analyzer<'a, '_> {
                 ty_name: None,
                 has_default: false,
                 default_is_lastclass: false,
+                default_expr: None,
             }],
             variadic: true,
             flags: FunFlags::default(),
@@ -528,7 +663,7 @@ impl<'a> Analyzer<'a, '_> {
 
     /// Resolves a full [`Ty`] (used for casts and return types, which
     /// carry no dimensions).
-    fn resolve_ty(&mut self, ty: &Ty) -> TypeId {
+    fn resolve_ty(&mut self, ty: &'a Ty) -> TypeId {
         match &ty.base {
             TyBase::Named(n) => self.resolve_named_ty(n, ty.stars, ty.span),
             TyBase::FunPtr(sig) => self.resolve_funptr_ty(sig),
@@ -536,7 +671,7 @@ impl<'a> Analyzer<'a, '_> {
     }
 
     /// Resolves a function-pointer type.
-    fn resolve_funptr_ty(&mut self, sig: &FunSig) -> TypeId {
+    fn resolve_funptr_ty(&mut self, sig: &'a FunSig) -> TypeId {
         let ret = self.resolve_ty(&sig.ret);
         let mut params = Vec::with_capacity(sig.params.len());
         for p in &sig.params {
@@ -561,10 +696,10 @@ impl<'a> Analyzer<'a, '_> {
 
     /// Resolves a declarator type including array dimensions. A
     /// dimension that does not fold to a constant becomes the
-    /// unspecified `[]` form (the M2 permissive rule: the reference
-    /// compile-time-executes arbitrary dimension expressions; M2 has no
-    /// execution engine — the M3 const-eval subsumes this).
-    fn decl_ty(&mut self, ty: &Ty, dims: &[ArrayDim]) -> TypeId {
+    /// unspecified `[]` form (the M2 permissive rule: arbitrary
+    /// dimension expressions are compile-time-executed by the language;
+    /// M2 has no execution engine — the M3 const-eval subsumes this).
+    fn decl_ty(&mut self, ty: &'a Ty, dims: &'a [ArrayDim]) -> TypeId {
         let mut result = self.resolve_ty(ty);
         for d in dims {
             let dim = d
@@ -572,7 +707,28 @@ impl<'a> Analyzer<'a, '_> {
                 .as_ref()
                 .and_then(|e| self.fold(e))
                 .map(|c| c.as_int());
-            result = self.store.intern(TypeDef::Array { elem: result, dim });
+            // An explicit dimension that does not fold is a deferred
+            // const-eval obligation (M3): the interned type carries the
+            // deferred identity, keeping such declarations distinct
+            // from each other and from a genuine `[]`.
+            let deferred = if dim.is_none() && d.count.is_some() {
+                Some(self.store.mint_deferred_dim())
+            } else {
+                None
+            };
+            result = self.store.intern(TypeDef::Array {
+                elem: result,
+                dim,
+                deferred,
+            });
+            if deferred.is_some()
+                && let Some(e) = &d.count
+            {
+                self.deferred.push(Deferred::ArrayDim {
+                    ty: result,
+                    expr: e,
+                });
+            }
         }
         result
     }
@@ -672,14 +828,17 @@ impl<'a> Analyzer<'a, '_> {
                     ctx.gotos.push((label.name.clone(), *span));
                 }
             }
-            Stmt::Return { value, span } => {
+            Stmt::Return { value, .. } => {
+                // HC-FUN-21: returning a value from a no-value function
+                // is *not* a catalogued condition — no such diagnostic
+                // exists; the value is simply discarded at M3.
                 if let Some(v) = value {
-                    self.expr(v);
-                    if let Some(ctx) = self.fctx.as_mut() {
-                        ctx.returns_value = true;
-                        if ctx.ret_novalue {
-                            self.diag(DiagId::UnnecessaryReturnValue, *span, Vec::new());
-                        }
+                    let rv = self.expr(v);
+                    // The return use site: record the conversion to the
+                    // declared return type.
+                    let ret = self.fctx.as_ref().map_or(rv.ty, |c| c.ret);
+                    if let (Some(conv), Some(sid)) = (self.conv_for(rv.ty, ret), rv.sem) {
+                        self.expr_sem[sid.0 as usize].conv = Some(conv);
                     }
                 }
             }
@@ -709,7 +868,18 @@ impl<'a> Analyzer<'a, '_> {
                 }
             }
             Stmt::VarDecl(p) => self.declare_local_var(p),
-            Stmt::FunDecl(_) | Stmt::ClassDecl(_) | Stmt::Extern(_) => {
+            // A class/union declaration inside a function body: the
+            // record is declared (its name lands in the root scope —
+            // class names namespace separately) and the trailing
+            // declarator list declares *locals* of the record type
+            // (`union { ... } x;` / `class C { ... } c;`).
+            Stmt::ClassDecl(cd) => {
+                self.declare_class(cd, Linkage::Defined, None);
+                for p in &cd.tail_vars {
+                    self.declare_local_var(p);
+                }
+            }
+            Stmt::FunDecl(_) | Stmt::Extern(_) => {
                 // Global-only declarations inside functions are rejected
                 // by the parser (NotAllowedInFun); unreachable here.
             }
@@ -747,15 +917,44 @@ impl<'a> Analyzer<'a, '_> {
 
     /// The `switch` statement: constant case-label collection, range
     /// validation (clamp + 0xFFFF limit), and duplicate detection.
-    /// Non-foldable case values are skipped from the checks (the
-    /// reference compile-time-executes them; M2 has no execution engine).
+    ///
+    /// # Range protocol (HC-STM-06…09)
+    ///
+    /// - Reversed range bounds are normalized (swapped) — `case 5...1`
+    ///   is `case 1...5`.
+    /// - A bare `case:` continues from the previous case value plus one
+    ///   (the first bare case starts at 0).
+    /// - After collection, `lo` in `1..=16` clamps to `0`, and the
+    ///   (widened) width must satisfy `0 < hi - lo + 1 <= 0xFFFF`.
+    /// - Duplicate values across case labels and ranges are errors,
+    ///   detected by interval sweep (never by materializing the range).
+    ///
+    /// # Case-less switches
+    ///
+    /// A switch with no `case`/bare-`case` label (a plain block, or
+    /// `default`-only) fails the range protocol — its bounds were never
+    /// initialized (`lo > hi`) — and raises
+    /// [`DiagId::SwitchRangeInvalid`]. This is recorded project behavior
+    /// (the switch-range error fires), not a guess.
+    ///
+    /// # Unresolved case values
+    ///
+    /// A case expression that does not fold to a constant defers the
+    /// switch's range and duplicate analysis entirely (a recorded
+    /// const-eval obligation, M3): unresolved labels never produce
+    /// fabricated diagnostics from sentinel bounds.
     fn stmt_switch(&mut self, sw: &'a ast::Switch, top: bool) {
         self.expr(&sw.value);
-        let mut prev: Option<i64> = None;
-        let mut lo = i64::MAX;
-        let mut hi = i64::MIN;
-        let mut values: Vec<(i64, crate::diag::Span)> = Vec::new();
+        // Resolved case intervals (inclusive bounds), in source order.
+        let mut intervals: Vec<(i64, i64, crate::diag::Span)> = Vec::new();
         let mut saw_case = false;
+        // The previous case's last value: a bare `case:` continues from
+        // it (HC-STM-06).
+        let mut prev: Option<i64> = None;
+        // Any unresolved label defers the analysis (below).
+        let mut unresolved = false;
+        // The unresolved label expressions (the deferred obligation).
+        let mut deferred_exprs: Vec<&'a Expr> = Vec::new();
         self.push_scope();
         for item in &sw.items {
             match item {
@@ -771,49 +970,49 @@ impl<'a> Analyzer<'a, '_> {
                     span,
                 } => {
                     saw_case = true;
-                    let l = self.fold(lo_e);
-                    let hi_v = hi_e.as_ref().and_then(|e| self.fold(e));
-                    if hi_v.is_some() {
-                        if let (Some(Const::Int(a)), Some(Const::Int(b))) = (&l, &hi_v) {
-                            let (a, b) = (*a, *b);
-                            // A case range contributes its endpoints to
-                            // lo/hi and its values to duplicate checking.
-                            lo = lo.min(a);
-                            hi = hi.max(b);
-                            if a <= b && b - a <= 0xFFFF {
-                                values.extend((a..=b).map(|v| (v, *span)));
-                            } else {
-                                values.push((a, *span));
-                                values.push((b, *span));
-                            }
+                    let a = self.fold(lo_e).map(|c| c.as_int());
+                    let b = match hi_e {
+                        Some(e) => Some(self.fold(e).map(|c| c.as_int())),
+                        None => a.map(Some),
+                    };
+                    match (a, b) {
+                        (Some(a), Some(Some(b))) => {
+                            // Reversed bounds are normalized (HC-STM-07).
+                            let (a, b) = if a <= b { (a, b) } else { (b, a) };
+                            intervals.push((a, b, *span));
                             prev = Some(b);
-                        } else if let Some(Const::Int(a)) = &l {
-                            let a = *a;
-                            lo = lo.min(a);
-                            hi = hi.max(a);
-                            values.push((a, *span));
-                            prev = Some(a);
                         }
-                    } else if let Some(Const::Int(a)) = &l {
-                        let a = *a;
-                        lo = lo.min(a);
-                        hi = hi.max(a);
-                        values.push((a, *span));
-                        prev = Some(a);
+                        (Some(_), Some(None)) | (Some(_), None) | (None, _) => {
+                            // The label or one of its bounds does not
+                            // fold: defer (never fabricate from sentinels).
+                            unresolved = true;
+                            deferred_exprs.push(lo_e);
+                            if let Some(e) = hi_e {
+                                deferred_exprs.push(e);
+                            }
+                        }
                     }
                     for s in stmts {
                         self.stmt(s, top);
                     }
                 }
                 SwitchItem::NullCase { stmts, span, .. } => {
-                    // The null case: "next higher int case" — one above
-                    // the previous value, or 0 for the first.
+                    // The bare case: one above the previous value, or 0
+                    // for the first (HC-STM-06).
                     saw_case = true;
-                    let v = prev.map_or(0, |p| p.wrapping_add(1));
-                    lo = lo.min(v);
-                    hi = hi.max(v);
-                    values.push((v, *span));
-                    prev = Some(v);
+                    match prev {
+                        Some(p) => match p.checked_add(1) {
+                            Some(v) => {
+                                intervals.push((v, v, *span));
+                                prev = Some(v);
+                            }
+                            None => unresolved = true,
+                        },
+                        None => {
+                            intervals.push((0, 0, *span));
+                            prev = Some(0);
+                        }
+                    }
                     for s in stmts {
                         self.stmt(s, top);
                     }
@@ -828,27 +1027,65 @@ impl<'a> Analyzer<'a, '_> {
         }
         self.pop_scope();
         if !saw_case {
-            return;
-        }
-        // The reference's range protocol: clamp `lo` into 0 when
-        // 0 < lo <= 16, then require 0 < hi-lo+1 <= 0xFFFF.
-        let lo0 = if (0..=16).contains(&lo) { 0 } else { lo };
-        let range_ok = lo0 <= hi && hi.checked_sub(lo0).is_some_and(|span| span < 0xFFFF);
-        if !range_ok {
-            let span = sw.items.first().map_or(sw.span, |i| match i {
-                SwitchItem::Case { span, .. } | SwitchItem::NullCase { span, .. } => *span,
-                other => other_span(other),
-            });
+            // Case-less switch: the range protocol rejects the
+            // uninitialized bounds (documented above).
+            let span = sw.items.first().map_or(sw.span, other_span);
             self.diag(DiagId::SwitchRangeInvalid, span, Vec::new());
             return;
         }
-        // Duplicate case values, in source order; each value carries
-        // the span of the case that contributed it.
-        let mut seen: HashMap<i64, ()> = HashMap::new();
-        for (v, span) in values {
-            if seen.insert(v, ()).is_some() {
-                self.diag(DiagId::DuplicateCase, span, vec![Arg::Int(v)]);
+        if unresolved {
+            // Deferred: the obligation carries the unresolved label
+            // expressions; M3 const-eval resolves them and re-runs this
+            // analysis. M2 emits nothing further for this switch.
+            self.deferred.push(Deferred::SwitchCases {
+                span: sw.span,
+                exprs: deferred_exprs,
+            });
+            return;
+        }
+        // Range bounds: the extreme resolved interval ends.
+        let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+        for &(a, b, _) in &intervals {
+            lo = lo.min(a);
+            hi = hi.max(b);
+        }
+        // The range protocol: clamp `lo` into 0 when `0 < lo <= 16`,
+        // then require `0 < hi-lo+1 <= 0xFFFF` — computed in a widened
+        // representation so extreme bounds never overflow.
+        let lo0 = if (1..=16).contains(&lo) { 0 } else { lo };
+        let width = (hi as i128) - (lo0 as i128) + 1;
+        if lo > hi || !(0 < width && width <= 0xFFFF) {
+            let span = intervals.first().map_or(sw.span, |&(_, _, sp)| sp);
+            self.diag(DiagId::SwitchRangeInvalid, span, Vec::new());
+            return;
+        }
+        // Duplicate values by interval sweep: sort by lower bound; an
+        // interval overlapping the running union contributes one
+        // diagnostic per overlap region (the overlapping lower bound and
+        // the later label's span).
+        let mut sorted: Vec<(i64, i64, usize, crate::diag::Span)> = intervals
+            .iter()
+            .enumerate()
+            .map(|(i, &(a, b, sp))| (a, b, i, sp))
+            .collect();
+        sorted.sort_by_key(|&(a, _, i, _)| (a, i));
+        let mut run_hi: Option<(i64, usize, crate::diag::Span)> = None;
+        for &(a, b, i, sp) in &sorted {
+            if let Some((rh, ri, rsp)) = run_hi
+                && a <= rh
+            {
+                // Overlap region starts at `a`.
+                self.diag(
+                    DiagId::DuplicateCase,
+                    if i >= ri { sp } else { rsp },
+                    vec![Arg::Int(a)],
+                );
+                if b > rh {
+                    run_hi = Some((b, i, sp));
+                }
+                continue;
             }
+            run_hi = Some((b.max(run_hi.map_or(b, |(rh, ..)| rh)), i, sp));
         }
     }
 }
@@ -869,37 +1106,58 @@ fn other_span(item: &SwitchItem) -> crate::diag::Span {
 // Classes and layouts
 // ---------------------------------------------------------------------------
 
+/// The result of laying out one member list.
+#[derive(Debug)]
+struct MembersOut {
+    /// Laid-out members in declaration order (anonymous nested unions
+    /// are flattened into the enclosing list).
+    members: Vec<MemberInfo>,
+    /// Whether any member failed to lay out (diagnosed once per cause).
+    failed: bool,
+    /// The running position after the list: the class mode's next-offset
+    /// (the furthest member end, possibly rewound by `$$=`) or the
+    /// union mode's furthest member end.
+    running: i64,
+    /// The union member base (union mode only; moved by `$$=`).
+    union_base: i64,
+    /// The largest negative `$$=` offset seen (added back into the final
+    /// size).
+    neg_offset: i64,
+    /// Whether a `$$=` offset stayed unresolved (the layout is deferred,
+    /// not final).
+    deferred: bool,
+}
+
 impl<'a> Analyzer<'a, '_> {
     /// Registers a class or union declaration (global scope) and lays it
     /// out bottom-up: the base class is always fully laid out first
     /// (declaration-order single pass — a base declared later is not yet
     /// visible and raises [`DiagId::NotAClass`]).
     ///
-    /// Layout rules (HC-TYP-02/06/16/17/18):
+    /// Layout rules (HC-TYP-05/09/17/18):
     /// - Members pack back-to-back at 1-byte alignment; no alignment gaps.
-    /// - `$$=expr;` sets the offset of the *next* member; the automatic
-    ///   offset resumes from the new position (negative offsets extend
-    ///   into the base class region).
+    /// - `$$=expr;` sets the running position (and thus the *next*
+    ///   member's offset); negative values extend into the region before
+    ///   the class base and are accumulated as the layout's negative
+    ///   offset, which is added back into the final size.
     /// - Derived classes inherit the base's layout: member offsets are
     ///   relative to the derived instance base and the base's size is
     ///   folded into the total.
-    /// - Union declarations have no layout (HC-TYP-18): members are
-    ///   skipped and the total size is zero.
+    /// - Unions (HC-TYP-17): every member sits at the union base (0, or
+    ///   the last `$$=` value); the union's size is the furthest member
+    ///   end from its base. Anonymous nested unions overlay at the
+    ///   enclosing list's running position.
     /// - `extern class Name;` forward declarations record an unknown
     ///   (zero) layout; a later definition fills it in silently.
-    fn declare_class(&mut self, cd: &'a ClassDecl, linkage: Linkage, _sys_name: Option<&str>) {
+    fn declare_class(
+        &mut self,
+        cd: &'a ClassDecl,
+        linkage: Linkage,
+        _sys_name: Option<&str>,
+    ) -> Option<ClassId> {
         let _ = linkage; // classes carry no per-binding linkage in M2.
         let name = cd.name.name.clone();
-        // Union: unsupported layout (HC-TYP-18); the record exists with
-        // zero size and no members.
         let is_union = cd.kind == ClassKind::Union;
-        if is_union {
-            self.diag(
-                DiagId::StaticUnionUnsupported,
-                cd.span,
-                vec![Arg::Text(name.to_string())],
-            );
-        }
         // Resolve the base class (a single base is supported; the parser
         // rejects multiple bases).
         let base = cd.base.as_ref().and_then(|b| self.class_id_of(b));
@@ -916,7 +1174,7 @@ impl<'a> Analyzer<'a, '_> {
         let upgrading_extern = self
             .scopes[0]
             .lookup(&self.scopes, &name)
-            .is_some_and(|id| matches!(self.sym(id), Symbol::Class(c) if self.store.class(*c).is_some_and(|ci| ci.is_extern) && !cd.members.is_empty() && !is_union));
+            .is_some_and(|id| matches!(self.sym(id), Symbol::Class(c) if self.store.class(*c).is_some_and(|ci| ci.is_extern) && !cd.members.is_empty()));
         if !upgrading_extern && self.store.class_by_name(&name).is_some() {
             self.diag(
                 DiagId::Redefinition,
@@ -938,8 +1196,8 @@ impl<'a> Analyzer<'a, '_> {
             }
             Some(cid) => {
                 // Redefinition of a defined class: the fresh declaration
-                // takes effect (the reference's hash table overwrites),
-                // under the redefinition diagnostic already emitted.
+                // takes effect (it overwrites), under the redefinition
+                // diagnostic already emitted.
                 cid
             }
             None => {
@@ -953,16 +1211,16 @@ impl<'a> Analyzer<'a, '_> {
                     member_index: HashMap::new(),
                     is_extern: linkage == Linkage::Extern,
                     layout_failed: false,
+                    layout_deferred: false,
                 });
                 let id = self.push_symbol(Symbol::Class(cid));
                 self.scopes[0].bind(name.clone(), id);
                 cid
             }
         };
-        if is_union {
-            return; // HC-TYP-18: zero size, no members.
-        }
-        // Derived members start after the base layout (inherited layout).
+        // The base class size seeds the running position for both kinds
+        // (a base's extent is laid out before this declaration's members,
+        // unions included).
         let base_size = match base {
             Some(b) => {
                 let ty = self.store.intern(TypeDef::Class(b));
@@ -971,21 +1229,15 @@ impl<'a> Analyzer<'a, '_> {
             None => 0,
         };
         self.store.push_layout(cid);
-        let (members, failed) = self.class_members(cd, cid, base_size);
+        // A named union's member base is 0 (the union-mode entry),
+        // independent of any base class's extent; a class's running
+        // position starts after the base.
+        let out = self.layout_members(&cd.members, cid, base_size, is_union, 0);
         self.store.pop_layout();
-        // Total size: the furthest member end (never below zero after
-        // the reference's negative-offset adjustment; the base size is
-        // already folded into the member offsets).
-        let base_size = base_size.min(0);
-        let member_end = members
-            .iter()
-            .map(|m| m.offset.checked_add(m.size).unwrap_or(i64::MAX))
-            .max()
-            .unwrap_or(0)
-            .max(0);
-        // Implementation limitation: the reference has no size guard;
-        // an overflowing total is rejected rather than wrapped.
-        let Some(size) = base_size.checked_add(member_end) else {
+        // Final size: the running position plus the accumulated negative
+        // `$$=` offset. Implementation limitation: an overflowing total
+        // is rejected rather than wrapped.
+        let Some(size) = out.running.checked_add(out.neg_offset) else {
             self.diag(
                 DiagId::ClassLayoutOverflow,
                 cd.name.span,
@@ -994,11 +1246,11 @@ impl<'a> Analyzer<'a, '_> {
             if let Some(ci) = self.store.class_mut(cid) {
                 ci.layout_failed = true;
             }
-            return;
+            return Some(cid);
         };
         if let Some(ci) = self.store.class_mut(cid) {
             ci.size = size;
-            ci.members = members;
+            ci.members = out.members;
             ci.member_index = ci
                 .members
                 .iter()
@@ -1006,8 +1258,10 @@ impl<'a> Analyzer<'a, '_> {
                 .map(|(i, m)| (m.name.clone(), i))
                 .filter(|(n, _)| !n.is_empty())
                 .collect();
-            ci.layout_failed = failed;
+            ci.layout_failed = out.failed;
+            ci.layout_deferred = out.deferred;
         }
+        Some(cid)
     }
 
     /// The plain rendered name of a front type (`I64i union I64` →
@@ -1036,26 +1290,89 @@ impl<'a> Analyzer<'a, '_> {
         self.store.class_by_name(&name.name)
     }
 
-    /// Resolves and lays out a class's member list. Returns the members
-    /// and whether layout failed (an unknown-size member type).
-    fn class_members(
+    /// Lays out one member list (a class/union declaration body or an
+    /// anonymous nested union) starting at `start`.
+    ///
+    /// Class mode: members pack at the running position; `$$=v` moves the
+    /// running position to `v` (negative values accumulate into
+    /// `neg_offset` and are added back into the final size). Union mode:
+    /// every member sits at the union base (0, or the last `$$=` value)
+    /// and the running position is the furthest member end. Anonymous
+    /// nested unions overlay at the current running position and advance
+    /// it by their extent.
+    fn layout_members(
         &mut self,
-        cd: &'a ClassDecl,
+        members: &'a [ClassMember],
         self_id: ClassId,
-        base_size: i64,
-    ) -> (Vec<MemberInfo>, bool) {
-        let mut members = Vec::new();
-        let mut failed = false;
-        let mut offset: i64 = base_size;
-        let mut explicit_next: Option<i64> = None;
-        for m in &cd.members {
+        start: i64,
+        union_mode: bool,
+        union_start: i64,
+    ) -> MembersOut {
+        let mut out = MembersOut {
+            members: Vec::new(),
+            failed: false,
+            running: start,
+            union_base: union_start,
+            neg_offset: 0,
+            deferred: false,
+        };
+        for (mi, m) in members.iter().enumerate() {
             match m {
                 ClassMember::Offset(e) => {
-                    explicit_next = self.fold(e).map(|c| c.as_int());
+                    if let Some(v) = self.fold(e).map(|c| c.as_int()) {
+                        // The negative-offset accumulation (checked: a
+                        // `$$=` magnitude beyond `i64::MAX` — only
+                        // reachable at `i64::MIN` — pins the accumulator
+                        // so the final size computation reports the
+                        // overflow diagnostic instead of wrapping).
+                        out.neg_offset = match v.checked_neg() {
+                            Some(neg) => out.neg_offset.max(neg),
+                            None => i64::MAX,
+                        };
+                        if union_mode {
+                            out.union_base = v;
+                        } else {
+                            out.running = v;
+                        }
+                    } else {
+                        // An unresolved `$$=` leaves the running
+                        // position untouched; the obligation is recorded
+                        // for the const-eval consumer (M3) and the
+                        // layout is marked deferred (never published as
+                        // final). The governed member is the next named
+                        // variable in the list.
+                        let member = members[mi + 1..].iter().find_map(|nm| match nm {
+                            ClassMember::Var(p) => p.name.as_ref().map(|n| n.name.clone()),
+                            _ => None,
+                        });
+                        self.deferred.push(Deferred::MemberOffset {
+                            class: self_id,
+                            member: member.unwrap_or_default(),
+                            expr: e,
+                        });
+                        out.deferred = true;
+                    }
                 }
-                // Nested anonymous unions: layout unsupported (HC-TYP-18,
-                // the enclosing declaration was diagnosed); skipped.
-                ClassMember::Union(_) => {}
+                // Anonymous nested union: its members join the enclosing
+                // member list (they land in the same member table, so
+                // `outer.inner_member` resolves directly), all overlaying
+                // at the enclosing list's
+                // running position (class mode) or the union base (union
+                // mode); the enclosing running position advances by the
+                // union's extent.
+                ClassMember::Union(inner) => {
+                    let base = if union_mode {
+                        out.union_base
+                    } else {
+                        out.running
+                    };
+                    let sub = self.layout_members(inner, self_id, base, true, base);
+                    out.failed |= sub.failed;
+                    // The sub-list's extent above its base.
+                    let extent = sub.running.saturating_sub(base).max(0);
+                    out.running = out.running.max(base.saturating_add(extent));
+                    out.members.extend(sub.members);
+                }
                 ClassMember::Var(p) => {
                     let name = p.name.clone().map(|n| n.name).unwrap_or_default();
                     let ty = self.decl_ty(&p.ty, &p.dims);
@@ -1069,22 +1386,35 @@ impl<'a> Analyzer<'a, '_> {
                             p.span,
                             vec![Arg::Text(name.to_string())],
                         );
-                        failed = true;
-                        explicit_next = None;
+                        out.failed = true;
                         continue;
                     }
-                    let off = explicit_next.take().unwrap_or(offset);
-                    let size = match self.member_size(ty, p.span, &name) {
-                        Some(s) => s,
-                        None => {
-                            failed = true;
-                            explicit_next = None;
-                            continue;
-                        }
+                    let off = if union_mode {
+                        out.union_base
+                    } else {
+                        out.running
                     };
-                    offset = off.saturating_add(size);
+                    let Some(size) = self.member_size(ty, p.span, &name) else {
+                        out.failed = true;
+                        continue;
+                    };
+                    let Some(end) = off.checked_add(size) else {
+                        // Implementation limitation: no wrapped layout.
+                        self.diag(
+                            DiagId::ClassLayoutOverflow,
+                            p.span,
+                            vec![Arg::Text(name.to_string())],
+                        );
+                        out.failed = true;
+                        continue;
+                    };
+                    out.running = if union_mode {
+                        out.running.max(end)
+                    } else {
+                        end
+                    };
                     let (dim, meta) = self.member_shape(ty, p);
-                    members.push(MemberInfo {
+                    out.members.push(MemberInfo {
                         name,
                         ty,
                         offset: off,
@@ -1095,7 +1425,7 @@ impl<'a> Analyzer<'a, '_> {
                 }
             }
         }
-        (members, failed)
+        out
     }
 
     /// The layout size of one member: undefined-size members (arrays
@@ -1135,6 +1465,21 @@ impl<'a> Analyzer<'a, '_> {
 // ---------------------------------------------------------------------------
 
 impl<'a> Analyzer<'a, '_> {
+    /// Whether a linkage is an `extern`-family binding form (the
+    /// `extern`/`import`/`_extern`/`_import`/`_intern` declarations).
+    /// Each symbol may be extern'd only once: a second extern-family
+    /// declaration of the same name is a redefinition.
+    const fn extern_family(linkage: Linkage) -> bool {
+        matches!(
+            linkage,
+            Linkage::Extern
+                | Linkage::Import
+                | Linkage::UnderscoreExtern
+                | Linkage::UnderscoreImport
+                | Linkage::Intern
+        )
+    }
+
     /// The linkage of a plain (non-`extern`-family) declaration from its
     /// `static`/`public` flags.
     fn plain_linkage(static_: bool, public: bool) -> Linkage {
@@ -1163,7 +1508,10 @@ impl<'a> Analyzer<'a, '_> {
         }
         // Array dimensions: an explicit non-positive dimension is an
         // invalid size (HC-TYP-12); an unspecified dimension is fine.
-        let ty = self.decl_ty(&p.ty, &p.dims);
+        let ty = match &p.inline_class {
+            Some(cd) => self.inline_var_ty(cd, p),
+            None => self.decl_ty(&p.ty, &p.dims),
+        };
         self.check_decl_dims(&p.dims, p.span);
         // Redefinition: an existing binding in the root scope. Built-in
         // shadowing is allowed silently; `import` names refuse
@@ -1174,20 +1522,31 @@ impl<'a> Analyzer<'a, '_> {
                 Symbol::FloatConst { .. } | Symbol::Intrinsic(_) => {
                     // Built-in shadow: allowed.
                 }
-                Symbol::Var(v) if v.linkage == Linkage::Import => {
+                Symbol::Var(v) if v.linkage == Linkage::Import && !Self::extern_family(linkage) => {
                     self.diag(
                         DiagId::DefineImportedSymbol,
                         p.span,
                         vec![Arg::Text(name.to_string())],
                     );
                 }
-                Symbol::Var(v) if v.linkage == Linkage::Extern => {
+                Symbol::Var(v)
+                    if Self::extern_family(v.linkage) && Self::extern_family(linkage) =>
+                {
+                    // Each symbol may be extern'd only once: a second
+                    // extern-family declaration is a redefinition.
+                    self.diag(
+                        DiagId::Redefinition,
+                        p.span,
+                        vec![Arg::Text(name.to_string())],
+                    );
+                }
+                Symbol::Var(v) if Self::extern_family(v.linkage) => {
                     // `extern`-then-define: the forward reference is
-                    // fulfilled (recorded decision).
+                    // fulfilled (recorded project decision).
                 }
                 Symbol::Class(_) => {
-                    // Class names namespace separately (recorded
-                    // decision; the reference's hash tables are per-kind).
+                    // Class names namespace separately from functions
+                    // and variables (recorded project decision).
                 }
                 _ => {
                     self.diag(
@@ -1199,6 +1558,14 @@ impl<'a> Analyzer<'a, '_> {
             }
         }
         let init_const = p.init.as_ref().and_then(|e| self.fold(e));
+        // A non-constant initializer is a deferred const-eval obligation
+        // (M3); the global is declared permissively either way.
+        if let (Some(e), None) = (&p.init, init_const) {
+            self.deferred.push(Deferred::GlobalInit {
+                global: self.globals.len(),
+                expr: e,
+            });
+        }
         let id = self.push_symbol(Symbol::Var(VarSymbol {
             ty,
             linkage,
@@ -1227,7 +1594,7 @@ impl<'a> Analyzer<'a, '_> {
     /// Validates declaration array dimensions: an explicit dimension
     /// that folds to zero or below is an invalid size (HC-TYP-12);
     /// non-foldable dimensions stay unspecified (M2 permissive rule).
-    fn check_decl_dims(&mut self, dims: &[ArrayDim], _span: crate::diag::Span) {
+    fn check_decl_dims(&mut self, dims: &'a [ArrayDim], _span: crate::diag::Span) {
         for d in dims {
             if let Some(e) = &d.count
                 && let Some(Const::Int(n)) = self.fold(e)
@@ -1238,6 +1605,22 @@ impl<'a> Analyzer<'a, '_> {
         }
     }
 
+    /// The type of a variable declared with an inline anonymous
+    /// `class`/`union` retype (`I64i union { ... } x;`): the anonymous
+    /// record is declared (laid out) and *is* the variable's type. A
+    /// `static` local inline union is the unsupported static-union
+    /// condition ([`DiagId::StaticUnionUnsupported`]); the variable is
+    /// typed permissively (`Error`) and analysis continues.
+    fn inline_var_ty(&mut self, cd: &'a ast::ClassDecl, p: &'a ast::Param) -> TypeId {
+        if p.static_ && cd.kind == ClassKind::Union {
+            self.diag(DiagId::StaticUnionUnsupported, p.span, Vec::new());
+            self.declare_class(cd, Linkage::Defined, None);
+            return self.ty_error;
+        }
+        self.declare_class(cd, Linkage::Defined, None)
+            .map_or(self.ty_error, |c| self.store.intern(TypeDef::Class(c)))
+    }
+
     /// Declares a local variable: binds in the current scope (shadowing
     /// is allowed), records the parameter-less `VarSymbol`.
     fn declare_local_var(&mut self, p: &'a ast::Param) {
@@ -1246,7 +1629,10 @@ impl<'a> Analyzer<'a, '_> {
             return;
         }
         self.check_decl_dims(&p.dims, p.span);
-        let ty = self.decl_ty(&p.ty, &p.dims);
+        let ty = match &p.inline_class {
+            Some(cd) => self.inline_var_ty(cd, p),
+            None => self.decl_ty(&p.ty, &p.dims),
+        };
         let id = self.push_symbol(Symbol::Var(VarSymbol {
             ty,
             linkage: Self::plain_linkage(p.static_, false),
@@ -1256,10 +1642,18 @@ impl<'a> Analyzer<'a, '_> {
             no_warn: false,
             used: false,
         }));
-        // Local redefinition in the same block: allowed (the reference
-        // overwrites); not a catalogued diagnostic for locals.
+        // Local redefinition in the same block: allowed (the fresh
+        // binding overwrites); not a catalogued diagnostic for locals.
         let depth = self.scopes.len();
-        self.scopes[depth - 1].bind(name, id);
+        self.scopes[depth - 1].bind(name.clone(), id);
+        if let Some(sid) = self.scope_ids.last().copied() {
+            self.local_decls.push(LocalDecl {
+                scope: sid,
+                name,
+                sym: id,
+                is_param: false,
+            });
+        }
         if let Some(i) = p.init.as_ref() {
             self.expr(i);
         }
@@ -1298,12 +1692,26 @@ impl<'a> Analyzer<'a, '_> {
                 let elem = self.resolve_ty(&p.ty);
                 self.store.intern(TypeDef::Ptr(elem))
             };
+            // A default argument that is not a folded constant is a
+            // deferred const-eval obligation (M3): the parameter still
+            // carries its default marker; only the execution is owed.
+            if has_default
+                && !lastclass
+                && let (Some(e), None) = (&p.init, self.fold(p.init.as_ref().unwrap()))
+            {
+                self.deferred.push(Deferred::ParamDefault {
+                    fun: self.functions.len(),
+                    param: params.len(),
+                    expr: e,
+                });
+            }
             params.push(FunParam {
                 name: p.name.clone().map(|n| n.name),
                 ty: base_ty,
                 ty_name: Some(Self::ty_plain_name(&p.ty)),
                 has_default,
                 default_is_lastclass: lastclass,
+                default_expr: p.init.as_ref(),
             });
         }
         let idx = self.functions.len();
@@ -1324,7 +1732,17 @@ impl<'a> Analyzer<'a, '_> {
         let is_new_binding = match existing {
             Some(id) => match self.sym(id) {
                 Symbol::Fun(old) => {
-                    if self.functions[*old].linkage == Linkage::Import {
+                    let prev = self.functions[*old].clone();
+                    if Self::extern_family(prev.linkage) && Self::extern_family(linkage) {
+                        // Each symbol may be extern'd only once: a
+                        // second extern-family declaration is a
+                        // redefinition.
+                        self.diag(
+                            DiagId::Redefinition,
+                            f.span,
+                            vec![Arg::Text(name.to_string())],
+                        );
+                    } else if prev.linkage == Linkage::Import && !prev.has_body {
                         // Defining an `import`-declared function:
                         // catalogued (HC-ERR).
                         self.diag(
@@ -1332,22 +1750,21 @@ impl<'a> Analyzer<'a, '_> {
                             f.span,
                             vec![Arg::Text(name.to_string())],
                         );
-                    } else if self.functions[*old].has_body {
+                    } else if prev.has_body {
                         self.diag(
                             DiagId::Redefinition,
                             f.span,
                             vec![Arg::Text(name.to_string())],
                         );
                     }
-                    // A definition replaces a prototype; a redundant
-                    // re-prototype of a definition is silent (the
-                    // reference tolerates repeated prototypes).
+                    // A definition replaces a prototype; a repeated
+                    // plain prototype of a definition is silent.
                     false
                 }
                 Symbol::FloatConst { .. } | Symbol::Intrinsic(_) | Symbol::Class(_) => {
-                    // Built-in/class shadow: the reference's hash table
-                    // namespaces classes separately from functions and
-                    // variables; a function named like a class coexists.
+                    // Built-in/class shadow: class names namespace
+                    // separately from functions and variables; a
+                    // function named like a class coexists.
                     true
                 }
                 Symbol::Var(v) if v.linkage == Linkage::Import => {
@@ -1384,16 +1801,15 @@ impl<'a> Analyzer<'a, '_> {
         }
     }
 
-    /// Walks one function body in its own scope; validates returns,
-    /// resolves `goto` targets, and reports missing/unnecessary returns.
+    /// Walks one function body in its own scope and resolves `goto`
+    /// targets against the body's label set.
     fn fun_body(&mut self, fun_idx: usize, body: &'a Block) {
         let outer = self.fctx.replace(FunCtx {
-            returns_value: false,
-            ret_novalue: false,
             labels: HashMap::new(),
             gotos: Vec::new(),
+            ret: self.functions[fun_idx].ret,
         });
-        let ret_novalue = self.is_novalue(self.functions[fun_idx].ret);
+        let outer_fun = self.cur_fun.replace(fun_idx);
         let (is_variadic, params) = {
             let info = &self.functions[fun_idx];
             (info.variadic, info.params.clone())
@@ -1411,27 +1827,33 @@ impl<'a> Analyzer<'a, '_> {
             }));
             param_ids.push((p.name.clone().unwrap_or_default(), id));
         }
-        if let Some(ctx) = self.fctx.as_mut() {
-            ctx.ret_novalue = ret_novalue;
-        }
         // Parameter scope.
         self.push_scope();
         {
             let top = self.scopes.len() - 1;
             for (n, id) in param_ids {
                 if !n.is_empty() {
-                    self.scopes[top].bind(n, id);
+                    self.scopes[top].bind(n.clone(), id);
+                    if let Some(sid) = self.scope_ids.last().copied() {
+                        self.local_decls.push(LocalDecl {
+                            scope: sid,
+                            name: n,
+                            sym: id,
+                            is_param: true,
+                        });
+                    }
                 }
             }
             if is_variadic {
                 // `argc`/`argv[]`: the synthesized variadic pair
-                // (PrsVar.HC's PrsDotDotDot; `argv` dimension 127 per
-                // the reference's "close enough" bound).
+                // (`argv` dimension 127: the language's documented
+                // variadic-argument bound).
                 let argc_ty = self.ty_i64;
                 let argv_elem = self.ty_i64;
                 let argv_ty = self.store.intern(TypeDef::Array {
                     elem: argv_elem,
                     dim: Some(127),
+                    deferred: None,
                 });
                 let argc = self.push_symbol(Symbol::Var(VarSymbol {
                     ty: argc_ty,
@@ -1454,17 +1876,27 @@ impl<'a> Analyzer<'a, '_> {
                 let top = self.scopes.len() - 1;
                 self.scopes[top].bind(Box::from("argc"), argc);
                 self.scopes[top].bind(Box::from("argv"), argv);
+                if let Some(sid) = self.scope_ids.last().copied() {
+                    self.local_decls.push(LocalDecl {
+                        scope: sid,
+                        name: Box::from("argc"),
+                        sym: argc,
+                        is_param: true,
+                    });
+                    self.local_decls.push(LocalDecl {
+                        scope: sid,
+                        name: Box::from("argv"),
+                        sym: argv,
+                        is_param: true,
+                    });
+                }
             }
         }
         self.block(body);
         self.pop_scope();
-        // Missing return value: a body that completes without any
-        // `return expr` in a value-returning function.
-        let returns_value = self.fctx.as_ref().is_some_and(|c| c.returns_value);
-        if !returns_value && !self.is_novalue(self.functions[fun_idx].ret) {
-            let span = self.functions[fun_idx].span;
-            self.diag(DiagId::MissingReturnValue, span, Vec::new());
-        }
+        // HC-FUN-21: falling off the end of a value-returning function
+        // yields an undefined value with **no diagnostic** — the
+        // reference emits none; M2 must not invent one.
         // `goto` resolution against the body's label set.
         if let Some(ctx) = self.fctx.take() {
             for (label, span) in ctx.gotos {
@@ -1478,6 +1910,7 @@ impl<'a> Analyzer<'a, '_> {
             }
         }
         self.fctx = outer;
+        self.cur_fun = outer_fun;
     }
 }
 
@@ -1515,8 +1948,8 @@ impl<'a> Analyzer<'a, '_> {
         for item in &e.decls {
             match item {
                 ExternItem::Fun(f) => {
-                    // `import` in JIT mode: the reference rejects it
-                    // (nothing to import into a freshly built JIT image).
+                    // `import` in JIT mode: rejected (there is nothing
+                    // to import into a freshly built JIT image).
                     if linkage == Linkage::Import && self.lx.opts().mode == CompileMode::Jit {
                         self.diag(DiagId::ImportNotNeeded, f.span, Vec::new());
                     }
@@ -1545,7 +1978,7 @@ impl<'a> Analyzer<'a, '_> {
     }
 
     /// Records an unresolved external reference (deduplicated by name:
-    /// the reference's extern table holds one entry per symbol).
+    /// the extern table holds one entry per symbol).
     fn record_extern(
         &mut self,
         name: &str,
@@ -1591,6 +2024,13 @@ struct Val {
     /// Whether the expression is a type name in value position (call
     /// reinterpretation: `x(Type)`).
     is_type: bool,
+    /// The resolved member identity, for member accesses.
+    member: Option<MemberSem>,
+    /// The resolved call target, for call-shaped expressions.
+    call: Option<CallSem>,
+    /// This expression's semantic-table identity (set by the
+    /// [`Analyzer::expr`] wrapper).
+    sem: Option<ExprSemId>,
 }
 
 impl Val {
@@ -1604,8 +2044,69 @@ impl Val {
 }
 
 impl<'a> Analyzer<'a, '_> {
-    /// Evaluates one expression permissively, returning its [`Val`].
+    /// Evaluates one expression permissively and records its semantic
+    /// resolution in the semantic table, returning the [`Val`].
     fn expr(&mut self, e: &'a Expr) -> Val {
+        let mut v = self.expr_inner(e);
+        let id = ExprSemId(self.expr_sem.len() as u32);
+        let category = if v.is_type {
+            ValueCategory::Type
+        } else if v.lvalue {
+            ValueCategory::Lvalue
+        } else {
+            ValueCategory::Rvalue
+        };
+        self.expr_sem.push(ExprSem {
+            ty: v.ty,
+            category,
+            konst: v.konst,
+            call: v.call.take(),
+            member: v.member.take(),
+            conv: None,
+            src: e,
+        });
+        self.expr_ids.insert(e as *const Expr as usize, id);
+        v.sem = Some(id);
+        v
+    }
+
+    /// The implicit conversion a use site requires from `from` to `to`
+    /// when the consumer demands a different representation (the
+    /// truncate-on-store / extend-on-load value model). `None`: the
+    /// value carries over as-is.
+    fn conv_for(&self, from: TypeId, to: TypeId) -> Option<Conversion> {
+        if from == to {
+            return None;
+        }
+        use crate::sema::ty::{Signedness, TypeDef};
+        let (fd, td) = (self.store.get(from), self.store.get(to));
+        if matches!(fd, TypeDef::Error) || matches!(td, TypeDef::Error) {
+            return None;
+        }
+        let mk = |kind: ConvKind| Some(Conversion { from, to, kind });
+        let scalar = |td: &TypeDef| -> Option<(u32, bool)> {
+            let TypeDef::Builtin(b) = td else { return None };
+            let bt = BUILTIN_TYPES.get(*b as usize)?;
+            Some((bt.size, bt.signedness == Signedness::Float))
+        };
+        let (fs, ff) = scalar(fd)?;
+        let (ts, tf) = scalar(td)?;
+        match (ff, tf) {
+            (true, true) => None,
+            (true, false) => mk(ConvKind::FloatInt),
+            (false, true) => mk(ConvKind::FloatInt),
+            (false, false) => match fs.cmp(&ts) {
+                // The destination is the consumer: wider is an extend,
+                // narrower is a truncate.
+                std::cmp::Ordering::Less => mk(ConvKind::Extend),
+                std::cmp::Ordering::Greater => mk(ConvKind::Truncate),
+                std::cmp::Ordering::Equal => None,
+            },
+        }
+    }
+
+    /// Evaluates one expression permissively, returning its [`Val`].
+    fn expr_inner(&mut self, e: &'a Expr) -> Val {
         match e {
             Expr::Lit(lit) => self.lit(lit.clone()),
             Expr::Ident(id) => self.ident(id),
@@ -1722,9 +2223,9 @@ impl<'a> Analyzer<'a, '_> {
                 }
             }
             None => {
-                // Unresolved identifier in an expression: the reference's
-                // "Illegal fwd ref" violation (PrsExp.HC:839). Analysis
-                // continues with the permissive fallback.
+                // Unresolved identifier in an expression: the illegal
+                // forward-reference violation. Analysis continues with
+                // the permissive fallback.
                 self.diag(
                     DiagId::IllegalForwardRef,
                     id.span,
@@ -1775,11 +2276,19 @@ impl<'a> Analyzer<'a, '_> {
         let mut cur = match self.root_type_for(&root) {
             Some(t) => t,
             None => {
-                self.diag(
-                    DiagId::NotAClass,
-                    target_span(target),
-                    vec![Arg::Text(root.clone())],
-                );
+                // A function (or intrinsic) symbol has no type: its
+                // `sizeof` is defined only through debug info, which
+                // this pipeline does not produce — the "size not
+                // defined" condition (HC-TYP-13).
+                if self.root_is_fun(&root) {
+                    self.diag(DiagId::SizeUndefined, target_span(target), Vec::new());
+                } else {
+                    self.diag(
+                        DiagId::NotAClass,
+                        target_span(target),
+                        vec![Arg::Text(root.clone())],
+                    );
+                }
                 return Val::of(self.ty_i64);
             }
         };
@@ -1833,6 +2342,14 @@ impl<'a> Analyzer<'a, '_> {
             }
             _ => None,
         }
+    }
+
+    /// Whether a sizeof/offset root name resolves to a function or
+    /// intrinsic symbol (whose `sizeof` is the debug-info size).
+    fn root_is_fun(&self, name: &str) -> bool {
+        self.scopes[0]
+            .lookup(&self.scopes, name)
+            .is_some_and(|id| matches!(self.sym(id), Symbol::Fun(_) | Symbol::Intrinsic(_)))
     }
 
     /// The type a sizeof/offset root name denotes (type first, then
@@ -1977,7 +2494,7 @@ impl<'a> Analyzer<'a, '_> {
                 let v = self.expr(inner);
                 // `!`, unary `+`/`-`, `~`: value-preserving; the result
                 // type follows the operand (permissive).
-                let konst = match (other, v.konst.clone()) {
+                let konst = match (other, v.konst) {
                     (crate::parser::ast::UnOp::Not, Some(Const::Int(n))) => {
                         Some(Const::Int(i64::from(n == 0)))
                     }
@@ -1992,7 +2509,7 @@ impl<'a> Analyzer<'a, '_> {
                 };
                 let konst = match konst {
                     Some(k) => Some(k),
-                    None => v.konst.clone(),
+                    None => v.konst,
                 };
                 Val { konst, ..v }
             }
@@ -2076,6 +2593,10 @@ impl<'a> Analyzer<'a, '_> {
         let t = self.expr(target);
         self.check_lvalue(&t, span);
         let v = self.expr(value);
+        // The value use site: record the conversion to the target type.
+        if let (Some(conv), Some(sid)) = (self.conv_for(v.ty, t.ty), v.sem) {
+            self.expr_sem[sid.0 as usize].conv = Some(conv);
+        }
         let konst = match (t.konst, v.konst) {
             (Some(Const::Int(a)), Some(Const::Int(b))) => {
                 constfold::fold_assign(op, a, b).map(Const::Int)
@@ -2093,8 +2614,19 @@ impl<'a> Analyzer<'a, '_> {
         let b = self.expr(base);
         self.expr(index);
         match self.store.get(b.ty) {
-            TypeDef::Array { elem, .. } => Val::of(*elem),
-            TypeDef::Ptr(p) => Val::of(*p),
+            // An indexed element is an lvalue (there is no const
+            // qualification: every array/pointer element is assignable,
+            // including sub-integer union byte access).
+            TypeDef::Array { elem, .. } => Val {
+                ty: *elem,
+                lvalue: true,
+                ..Val::default()
+            },
+            TypeDef::Ptr(p) => Val {
+                ty: *p,
+                lvalue: true,
+                ..Val::default()
+            },
             // Indexing a scalar: "Not array or ptr". The Error fallback
             // stays silent (already diagnosed).
             TypeDef::Error => b,
@@ -2130,11 +2662,21 @@ impl<'a> Analyzer<'a, '_> {
             }
         };
         match self.find_member(class_id, &name.name) {
-            Some(m) => Val {
-                ty: m.ty,
-                lvalue: true,
-                ..Val::default()
-            },
+            Some(m) => {
+                let member = self
+                    .find_member_with(class_id, &name.name)
+                    .map(|(c, i, m)| MemberSem {
+                        class: c,
+                        member: i,
+                        offset: m.offset,
+                    });
+                Val {
+                    ty: m.ty,
+                    lvalue: true,
+                    member,
+                    ..Val::default()
+                }
+            }
             None => {
                 self.diag(
                     DiagId::UnknownMember,
@@ -2154,6 +2696,20 @@ impl<'a> Analyzer<'a, '_> {
             let info = self.store.class(cid)?;
             if let Some(m) = info.member(name) {
                 return Some(m);
+            }
+            cur = info.base;
+        }
+        None
+    }
+
+    /// Finds a member with its owning class and index (the member may
+    /// live in a base class).
+    fn find_member_with(&self, class: ClassId, name: &str) -> Option<(ClassId, usize, MemberInfo)> {
+        let mut cur = Some(class);
+        while let Some(cid) = cur {
+            let info = self.store.class(cid)?;
+            if let Some(&idx) = info.member_index.get(name) {
+                return Some((cid, idx, info.members[idx].clone()));
             }
             cur = info.base;
         }
@@ -2199,32 +2755,51 @@ impl<'a> Analyzer<'a, '_> {
         if let Expr::Ident(id) = callee
             && self.is_type_name(&id.name)
         {
-            {
-                // Evaluate the callee operand for its diagnostics only.
-                if let Some(cid) = self.lookup(&id.name) {
-                    if matches!(
-                        self.sym(cid),
-                        Symbol::Var(_) | Symbol::Fun(_) | Symbol::Intrinsic(_)
-                    ) {
-                        // A value/function symbol of the same name wins:
-                        // fall through to the real call path below.
-                    } else {
-                        let target = self.resolve_named_ty(id, 0, id.span);
-                        return Val::of(target);
+            // A value/function symbol of the same name wins: fall
+            // through to the real call path below.
+            let shadowed = self.lookup(&id.name).is_some_and(|cid| {
+                matches!(
+                    self.sym(cid),
+                    Symbol::Var(_) | Symbol::Fun(_) | Symbol::Intrinsic(_)
+                )
+            });
+            if !shadowed {
+                // The cast shape: the parenthesized content is the
+                // target type, so the form carries exactly one argument
+                // slot. Arguments are still evaluated (their diagnostics
+                // — including unresolved identifiers — are preserved),
+                // and surplus slots are an arity violation.
+                for a in args {
+                    if let Some(e) = &a.expr {
+                        self.expr(e);
                     }
-                } else {
-                    let target = self.resolve_named_ty(id, 0, id.span);
-                    return Val::of(target);
                 }
+                if args.len() != 1 {
+                    self.diag(
+                        DiagId::CallArgumentCount,
+                        span,
+                        vec![Arg::Int(args.len() as i64), Arg::Int(1)],
+                    );
+                }
+                let target = self.resolve_named_ty(id, 0, id.span);
+                return Val {
+                    ty: target,
+                    is_type: true,
+                    call: Some(CallSem {
+                        target: CallTarget::Cast,
+                        defaulted: Vec::new(),
+                    }),
+                    ..Val::default()
+                };
             }
         }
         let cv = self.expr(callee);
-        // Evaluate arguments (empty slots contribute nothing).
-        for a in args {
-            if let Some(e) = &a.expr {
-                self.expr(e);
-            }
-        }
+        // Evaluate arguments (empty slots contribute nothing); the
+        // values feed the parameter-conversion recording below.
+        let arg_vals: Vec<Option<Val>> = args
+            .iter()
+            .map(|a| a.expr.as_ref().map(|e| self.expr(e)))
+            .collect();
         if let Some(idx) = cv.fun {
             // Snapshot the declaration shape (the function table is
             // borrowed immutably; diagnostics need `&mut self`).
@@ -2255,7 +2830,35 @@ impl<'a> Analyzer<'a, '_> {
             }
             // `lastclass` defaults: the parameter type is the previous
             // parameter's class, as a pointer (method-self convention).
-            return Val::of(ret);
+            // Record the parameter conversions and the defaults filled
+            // at this call site.
+            let param_tys: Vec<TypeId> = self.functions[idx].params.iter().map(|p| p.ty).collect();
+            for (j, av) in arg_vals.iter().flatten().enumerate() {
+                if let (Some(pt), Some(sid)) = (param_tys.get(j).copied(), av.sem)
+                    && let Some(conv) = self.conv_for(av.ty, pt)
+                {
+                    self.expr_sem[sid.0 as usize].conv = Some(conv);
+                }
+            }
+            let mut defaulted: Vec<usize> = empty
+                .iter()
+                .copied()
+                .filter(|&i| defaults.get(i).copied().unwrap_or(false))
+                .collect();
+            for (i, &d) in defaults.iter().enumerate().skip(args.len().min(n_params)) {
+                if d {
+                    defaulted.push(i);
+                }
+            }
+            defaulted.sort_unstable();
+            defaulted.dedup();
+            return Val {
+                call: Some(CallSem {
+                    target: CallTarget::Function(idx),
+                    defaulted,
+                }),
+                ..Val::of(ret)
+            };
         }
         if let Some(i) = cv.intrinsic {
             let sig = builtins::intrinsic_sig(i);
@@ -2271,10 +2874,22 @@ impl<'a> Analyzer<'a, '_> {
             // declared here; their lowering is architecture-specific
             // (M7+). Sema records nothing more.
             let _ = i.is_flag_dependent();
-            let ret_size = sig.ret_size;
-            let ret_signed = sig.ret_signedness;
-            let ty = self.scalar_by(ret_size, ret_signed);
-            return Val::of(ty);
+            let ty = match sig.ret {
+                builtins::RetKind::Scalar { size, signedness } => self.scalar_by(size, signedness),
+                // `GetRBP() -> U8 *`: a genuine pointer type over the
+                // byte built-in, not a same-width integer substitute.
+                builtins::RetKind::PtrU8 => {
+                    let u8 = self.store.intern(TypeDef::Builtin(builtin_idx("U8")));
+                    self.store.intern(TypeDef::Ptr(u8))
+                }
+            };
+            return Val {
+                call: Some(CallSem {
+                    target: CallTarget::Intrinsic(i),
+                    defaulted: Vec::new(),
+                }),
+                ..Val::of(ty)
+            };
         }
         // Function-pointer variable call.
         let fp = match self.store.get(cv.ty) {
@@ -2306,7 +2921,13 @@ impl<'a> Analyzer<'a, '_> {
                         vec![Arg::Int(args.len() as i64), Arg::Int(n_params as i64)],
                     );
                 }
-                Val::of(ret)
+                Val {
+                    call: Some(CallSem {
+                        target: CallTarget::Indirect,
+                        defaulted: Vec::new(),
+                    }),
+                    ..Val::of(ret)
+                }
             }
             None => {
                 // An unresolvable callee: permissive (the callee
@@ -2361,7 +2982,7 @@ impl<'a> Analyzer<'a, '_> {
     /// documented constant subset (literals, arithmetic, casts,
     /// `sizeof`/`offset`, `defined`, and `$$` inside class layout).
     /// Returns `None` for anything outside the subset.
-    fn fold(&mut self, e: &Expr) -> Option<Const> {
+    fn fold(&mut self, e: &'a Expr) -> Option<Const> {
         match e {
             Expr::Lit(lit) => match lit {
                 crate::parser::ast::ExprLit::Int(n) => Some(Const::Int(*n)),

@@ -13,9 +13,8 @@
 //! subset (array dimensions, `sizeof`/`offset`, `defined`, switch case
 //! labels), and diagnostics. It is **not** MIR: there is no lowering, no
 //! instruction selection, and no evaluation of non-constant expressions
-//! (compile-time execution of arbitrary expressions — the reference's
-//! `LexExpressionI64` behavior — arrives with the M3 const-eval engine;
-//! M2 folds only the documented constant subset).
+//! (compile-time execution of arbitrary expressions arrives with the M3
+//! const-eval engine; M2 folds only the documented constant subset).
 //!
 //! # Permissiveness
 //!
@@ -65,12 +64,17 @@
 mod builtins;
 mod check;
 mod constfold;
+mod sem;
 mod symbols;
 mod ty;
 
 pub use builtins::{BUILTIN_FLOAT_CONSTS, IntrinsicSig, float_const};
 pub use check::{Analysis, analyze};
 pub use constfold::Const;
+pub use sem::{
+    CallSem, CallTarget, ClassLayoutState, ConvKind, Conversion, Deferred, DimState, ExprSem,
+    ExprSemId, LocalDecl, MemberSem, ScopeId, ScopeRecord, ValueCategory,
+};
 pub use symbols::{ExternRef, Intrinsic, Linkage, Scope, SymId, VarSymbol};
 pub use ty::{
     BUILTIN_TYPES, BuiltinType, ClassId, ClassInfo, MemberInfo, PTR_SIZE, ParamType, Signedness,
@@ -90,7 +94,7 @@ pub struct FunInfo<'a> {
     /// Return type.
     pub ret: TypeId,
     /// Parameters in declaration order.
-    pub params: Vec<FunParam>,
+    pub params: Vec<FunParam<'a>>,
     /// `...` variadic terminator (the `argc`/`argv` pair is materialized
     /// in the function's scope during analysis).
     pub variadic: bool,
@@ -109,7 +113,7 @@ pub struct FunInfo<'a> {
 
 /// One resolved parameter.
 #[derive(Debug, Clone)]
-pub struct FunParam {
+pub struct FunParam<'a> {
     /// Parameter name (`None`: an empty default-arg slot or anonymous
     /// member).
     pub name: Option<Box<str>>,
@@ -123,6 +127,9 @@ pub struct FunParam {
     /// The default is the `lastclass` keyword (bound to the previous
     /// argument's class name).
     pub default_is_lastclass: bool,
+    /// The default-argument source expression (provenance; M3 executes
+    /// non-constant defaults during const-eval).
+    pub default_expr: Option<&'a crate::parser::ast::Expr>,
 }
 
 /// A resolved global (or class-tail) variable.

@@ -38,6 +38,10 @@
 //!   `ExpectedSystemSymbol` (`HC-D057`) condition; code 16 stays unused.
 //! - Language code 33 — moved to the Compiler class as `HC-C033`
 //!   (`StaticUnionUnsupported`); the Language number stays unused.
+//! - Language codes 67/68 (return-value warnings) — retired as invented
+//!   conditions: the language defines no return-value diagnostic for a
+//!   function that completes without returning, or returns a value from
+//!   a no-value function. The numbers stay unused.
 //!
 //! The registry tests pin the reserved numbers so density cannot silently
 //! absorb them.
@@ -195,10 +199,6 @@ pub enum DiagId {
     /// Local variable declared but never referenced (suppressible with
     /// `no_warn`).
     UnusedLocalVariable,
-    /// Value-returning function may complete without a value.
-    MissingReturnValue,
-    /// `return expr` in a no-value function.
-    UnnecessaryReturnValue,
     /// Definition of a symbol declared `import`.
     DefineImportedSymbol,
 
@@ -482,12 +482,6 @@ diagnostics! {
     UnusedLocalVariable => code 66, class Language, severity Warning,
         message "unused local variable",
         condition "local variable is declared but never referenced (suppressible with no_warn)";
-    MissingReturnValue => code 67, class Language, severity Warning,
-        message "function with a value return type may complete without returning a value",
-        condition "value-returning function has no path that returns a value";
-    UnnecessaryReturnValue => code 68, class Language, severity Warning,
-        message "return with a value in a function that returns no value",
-        condition "return with a value in a U0-family function";
     DefineImportedSymbol => code 69, class Language, severity Error,
         message "cannot define a symbol that was declared import",
         condition "a symbol declared import is later defined in this unit";
@@ -527,7 +521,7 @@ diagnostics! {
     // not a language restriction.
     StaticUnionUnsupported => code 33, class Compiler, severity Error,
         message "static unions are not supported by this compiler",
-        condition "static union declaration (implementation limitation)";
+        condition "static inline union variable declaration (implementation limitation)";
 }
 
 #[cfg(test)]
@@ -556,7 +550,7 @@ mod tests {
         // - code 33 moved to the Compiler class (`StaticUnionUnsupported` —
         //   an implementation limitation, not a language restriction); its
         //   number stays unused in the Language class.
-        const RESERVED_LANGUAGE_CODES: &[u16] = &[9, 16, 33];
+        const RESERVED_LANGUAGE_CODES: &[u16] = &[9, 16, 33, 67, 68];
         let max = *codes.last().expect("non-empty Language class");
         let expected: Vec<u16> = (1..=max)
             .filter(|c| !RESERVED_LANGUAGE_CODES.contains(c))

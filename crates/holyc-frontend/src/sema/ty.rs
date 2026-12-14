@@ -8,16 +8,15 @@
 //!
 //! # Design notes
 //!
-//! - The built-in scalar set is exactly the seventeen language type names
-//!   (`research/holyc/03-types-classes-layout.md` §3.1). The plain
-//!   `I16`/`U16`/`I32`/`U32`/`I64`/`U64` spellings are **not** language
-//!   built-ins: in the reference they are sub-integer unions declared by
-//!   the kernel headers, an embedder concern. A unit that wants them
+//! - The built-in scalar set is exactly the seventeen language type
+//!   names. The plain `I16`/`U16`/`I32`/`U32`/`I64`/`U64` spellings are
+//!   **not** language built-ins: they are sub-integer unions declared by
+//!   embedder headers, an embedder concern. A unit that wants them
 //!   declares the union itself (`I64i union I64 { ... }` — the front-type
 //!   retype form, recorded on [`crate::parser::ast::ClassDecl::pre_type`]).
 //! - Pointers are a chain of [`TypeDef::Ptr`]; the star count of a
 //!   declarator becomes that many links. Pointer value semantics follow
-//!   the reference's `RT_PTR == RT_I64` (signed, 8 bytes).
+//!   the `RT_PTR == RT_I64` runtime rule (signed, 8 bytes).
 //! - [`TypeDef::Error`] is the permissive fallback for unresolved type
 //!   names: analysis continues (HolyC does not type-check) and the
 //!   diagnostic — not the type — records the problem.
@@ -73,8 +72,8 @@ pub struct BuiltinType {
     pub signedness: Signedness,
 }
 
-/// The seventeen language built-in type names, in the reference's
-/// internal-type-table order (HC-TYP-01).
+/// The seventeen language built-in type names, in their canonical
+/// declaration order (HC-TYP-01).
 pub const BUILTIN_TYPES: &[BuiltinType] = &[
     BuiltinType {
         name: "I0i",
@@ -169,7 +168,7 @@ pub fn builtin_type(name: &str) -> Option<&'static BuiltinType> {
     BUILTIN_TYPES.iter().find(|t| t.name == name)
 }
 
-/// The width of a pointer in bytes (the reference's `RT_PTR == RT_I64`).
+/// The width of a pointer in bytes (the `RT_PTR == RT_I64` rule).
 pub const PTR_SIZE: i64 = 8;
 
 /// One parameter of a function type: the parameter type plus its
@@ -185,6 +184,27 @@ pub struct ParamType {
     pub default_is_lastclass: bool,
 }
 
+/// An identity for a deferred constant dimension: distinguishes one
+/// unresolved `[expr]` declaration from another (and from a genuine
+/// `[]`) on the interned array type, so the type itself carries its
+/// dimension state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DeferredId(pub(crate) u32);
+
+impl DeferredId {
+    /// The identity of the `i`-th deferred dimension the store minted.
+    #[must_use]
+    pub const fn from_index(i: u32) -> Self {
+        Self(i)
+    }
+
+    /// The mint-order index of this identity.
+    #[must_use]
+    pub const fn index(self) -> u32 {
+        self.0
+    }
+}
+
 /// An interned type definition.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TypeDef {
@@ -192,13 +212,18 @@ pub enum TypeDef {
     Builtin(u32),
     /// A pointer to another type.
     Ptr(TypeId),
-    /// An array: element type and element count (`None` is the
-    /// unspecified `[]` form, resolved when a dimension is known).
+    /// An array: element type and element count. `dim: None` with no
+    /// `deferred` id is the unspecified `[]` form; `deferred: Some(_)`
+    /// marks an explicit dimension awaiting const-eval (M3) — the
+    /// identity keeps such declarations distinct on the interned type.
     Array {
         /// Element type.
         elem: TypeId,
         /// Element count, if known.
         dim: Option<i64>,
+        /// The deferred-dimension identity, for explicit-but-unresolved
+        /// dimensions.
+        deferred: Option<DeferredId>,
     },
     /// A class or union (layout in the store's class table).
     Class(ClassId),
@@ -251,8 +276,8 @@ pub struct ClassInfo {
     /// (`I64i union I64`), retained as type-name metadata for `lastclass`
     /// defaults and deferred reflection (architecture §13.6).
     pub pre_type_name: Option<Box<str>>,
-    /// Total packed size in bytes (after the reference's final
-    /// negative-offset adjustment).
+    /// Total packed size in bytes (after the final negative-offset
+    /// adjustment).
     pub size: i64,
     /// Members in declaration order (anonymous nested unions are
     /// flattened; their members share the enclosing union base).
@@ -265,6 +290,9 @@ pub struct ClassInfo {
     /// Set when layout failed (recursion or overflow): the class record
     /// exists so diagnostics are emitted once, but the layout is invalid.
     pub layout_failed: bool,
+    /// Set when a `$$=` offset did not fold: the layout has unresolved
+    /// const-eval inputs (M3) and its published numbers are not final.
+    pub layout_deferred: bool,
 }
 
 impl ClassInfo {
@@ -284,6 +312,8 @@ pub struct TypeStore {
     class_index: HashMap<Box<str>, ClassId>,
     /// Classes whose layout is currently being computed (recursion guard).
     in_progress: Vec<ClassId>,
+    /// Deferred-dimension identities minted so far.
+    deferred_dims: u32,
 }
 
 impl TypeStore {
@@ -291,6 +321,14 @@ impl TypeStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Mints a fresh deferred-dimension identity (one per explicit
+    /// but unresolved array dimension).
+    pub fn mint_deferred_dim(&mut self) -> DeferredId {
+        let id = DeferredId(self.deferred_dims);
+        self.deferred_dims += 1;
+        id
     }
 
     /// Interns a type definition, returning the existing id for duplicates.
@@ -322,7 +360,7 @@ impl TypeStore {
         match self.get(id) {
             TypeDef::Builtin(i) => Some(i64::from(BUILTIN_TYPES[*i as usize].size)),
             TypeDef::Ptr(_) => Some(PTR_SIZE),
-            TypeDef::Array { elem, dim } => {
+            TypeDef::Array { elem, dim, .. } => {
                 let n = (*dim)?;
                 Some(self.size_of(*elem)?.checked_mul(n)?)
             }
@@ -344,7 +382,12 @@ impl TypeStore {
     /// store's.
     pub fn add_class(&mut self, info: ClassInfo) -> ClassId {
         let id = ClassId(self.classes.len() as u32);
-        self.class_index.insert(info.name.clone(), id);
+        // Anonymous classes (empty names — inline union/class retype
+        // declarations) are never name-resolvable: they occupy no name
+        // slot and cannot collide.
+        if !info.name.is_empty() {
+            self.class_index.insert(info.name.clone(), id);
+        }
         self.classes.push(info);
         id
     }
@@ -402,7 +445,7 @@ impl TypeStore {
         let base = match self.get(cur) {
             TypeDef::Builtin(i) => BUILTIN_TYPES[*i as usize].name.to_string(),
             TypeDef::Class(c) => self.class_name(*c).unwrap_or("<class>").to_string(),
-            TypeDef::Array { elem, dim } => {
+            TypeDef::Array { elem, dim, .. } => {
                 let n = dim.map_or(String::new(), |d| d.to_string());
                 format!("{}[{}]", self.render(*elem), n)
             }
@@ -431,7 +474,7 @@ mod tests {
         assert_eq!(s.size_of(a), Some(8));
     }
 
-    /// The built-in table matches the reference's seventeen entries.
+    /// The built-in table holds exactly the seventeen entries.
     #[test]
     fn builtin_table_shape() {
         assert_eq!(BUILTIN_TYPES.len(), 17);

@@ -1,0 +1,12 @@
+# recursive calls are legal; forward calls violate the forward-reference rule.
+# Gate: HC-FUN-04.
+id = "HC-FUN-04"
+dialect = "holyC"
+kind = "sema"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/forward.hc"
+expect_exit = 1
+expect_diag = ["HC-D012"]
+expect_diag_spans = ["4:5"]

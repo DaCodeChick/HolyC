@@ -80,7 +80,7 @@ their *expectations* remain Source-derived (not experimentally verified —
  │ SEMA       scopes, symbol tables, permissive types & layout (F4/F5),       │
  │            function signatures & default args (incl. non-trailing),        │
  │            extern/import/_extern/_import/_intern, label tables,            │
- │            diagnostic emission (76-condition registry, F17)               │
+ │            diagnostic emission (74-condition registry, F17)               │
  └──────────────────────────────────┬─────────────────────────────────────────┘
                                     ▼
  ┌──────────────────────────────── holyc-mir ─────────────────────────────────┐
@@ -122,7 +122,7 @@ takes a `DialectSpec` (compile-time constant table) and a `CompilerOptions`
 | Kind | Contents | Mechanism |
 |------|----------|-----------|
 | Dialect constants | default source extensions (`HC`/`DD` vs `ZC`/`DD`; module ext `BIN`→`ZXE`, deferred), `PTR_STARS_NUM` 4 vs 3 (F13), extra builtins (ZealC: `PopCount`, F12) | `DialectSpec` table |
-| Diagnostic templates | all 76 registry conditions (66 Language + 10 Compiler; reconciled count — the historical "82" was the M0 seed survey figure; retired codes 9/16/33 stay reserved) identical; ZealC `#assert`/paren warnings append file:line; paren-warning pluralization (F17, ZC-DIFF-09/10) | per-dialect message table keyed by condition ID |
+| Diagnostic templates | all 74 registry conditions (64 Language + 10 Compiler; the historical "82" was the M0 seed survey figure; retired codes 9/16/33/67/68 stay reserved — 67/68 were M2 return-value warnings the audit retired as invented conditions) identical; ZealC `#assert`/paren warnings append file:line; paren-warning pluralization (F17, ZC-DIFF-09/10) | per-dialect message table keyed by condition ID |
 | Compiler options | `OPTf_*` sets renumbered (ZC-DIFF-02); `--decimal-only` (ZealC-documented, default off; HolyC tree lacks the flag — exposing it for both is additive and non-breaking, F13) | `CompilerOptions` + per-dialect default/acceptance table |
 
 Deliberately **not** dialect-switched: grammar, precedence, layout rules,

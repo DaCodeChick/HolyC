@@ -1,4 +1,4 @@
-# offset() without a '.member' link.
+# offset() without a '.' link.
 # Gate: HC-TYP-14.
 id = "HC-TYP-14"
 dialect = "holyC"

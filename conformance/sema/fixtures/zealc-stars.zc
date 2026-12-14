@@ -1,0 +1,11 @@
+// ZC-DIFF-01: ZealC lowers the pointer-star limit from 4 to 3
+// (PTR_STARS_NUM). Three stars are legal; four exceed the dialect
+// limit and raise the pointer-depth condition. The amends-target
+// HC-TYP-06 star forms stay legal at three levels.
+I64i ***p3;
+I64i **p2;
+I64i *p1;
+U0 f() {
+    I64i ****p4;
+    return 0;
+}

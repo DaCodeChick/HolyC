@@ -1,11 +1,13 @@
-# ZealC differential seed: layout/sizeof/offset/top-level-statement parity.
-# Gate: ZC-DIFF-01.
+# ZealC differential seed: pointer-star limit 4 (HolyC) -> 3 (ZealC).
+# Amends HC-TYP-06. Three stars are legal; the fourth raises
+# HC-D032 (pointer depth exceeds the dialect limit).
 id = "ZC-DIFF-01"
 dialect = "zealc"
 kind = "sema"
 targets = ["any"]
 evidence = "source-derived"
 status = "active"
-source = "fixtures/zealc-layout.zc"
-expect_exit = 0
-expect_diag = []
+source = "fixtures/zealc-stars.zc"
+expect_exit = 1
+expect_diag = ["HC-D032"]
+expect_diag_spans = ["9:14"]

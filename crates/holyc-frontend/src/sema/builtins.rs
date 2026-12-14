@@ -4,12 +4,11 @@
 //! # Built-in float constants
 //!
 //! The five documented constant names (`pi`, `log2_10`, `log2_e`,
-//! `log10_2`, `loge_2`) are compiler-provided F64 values. The reference
-//! injects them from its backend constant table; the bit patterns below
-//! are the F64 (IEEE-754 binary64) values the kernel headers use for the
-//! same names. The reference's x87 ten-byte folding is a code-generation
-//! detail (advisory fixture territory), not a language fact — sema sees
-//! plain F64.
+//! `log10_2`, `loge_2`) are compiler-provided F64 values; the bit
+//! patterns below are the F64 (IEEE-754 binary64) values used for the
+//! same names in kernel-style HolyC. Extended-precision (x87 ten-byte)
+//! folding is a code-generation detail (advisory fixture territory), not
+//! a language fact — sema sees plain F64.
 //!
 //! # Intrinsics
 //!
@@ -17,13 +16,11 @@
 //!
 //! - **Pure conversions** — `ToBool`, `ToF64`, `ToI64`. Their results are
 //!   pure functions of operand values; any target can implement them.
-//!   (Origin resolved at M2: the reference declares them `public
-//!   _intern IC_TO_*` in its kernel headers — compiler-bound
-//!   intrinsics, not library functions.)
+//!   They are compiler-bound intrinsics, not library functions.
 //! - **Flag-dependent** — `Carry`, `GetRBP`, `GetRFlags`, `SetRFlags`.
 //!   These observe machine state (the condition codes / frame pointer)
 //!   and lower exclusively through architecture-specific mechanisms
-//!   ([`Intrinsic::is_flag_dependent`]); sema records their identity and
+//!   (the `Intrinsic::is_flag_dependent` predicate); sema records their identity and
 //!   signatures only, with no instruction-set assumption.
 //!
 //! Signatures use the language's built-in type names; the parameter
@@ -81,17 +78,33 @@ pub struct IntrinsicParam {
     pub signedness: Signedness,
 }
 
+/// The return kind of an intrinsic: a scalar (width + signedness,
+/// resolved against the built-in table by the analyzer) or a pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetKind {
+    /// A scalar return of the given width and signedness class.
+    Scalar {
+        /// Return width in bytes.
+        size: u32,
+        /// Signedness class.
+        signedness: Signedness,
+    },
+    /// A `U8 *` return — the frame-pointer value. Pointers follow
+    /// `RT_PTR == RT_I64` (8 bytes, signed); the pointee is the byte
+    /// type, so the result is a genuine pointer, not a same-width
+    /// integer substitute.
+    PtrU8,
+}
+
 /// The signature of a compiler intrinsic: parameter list and return
-/// type, described by width and signedness (the sema type identities are
-/// resolved by the analyzer against the built-in table).
+/// kind (the sema type identities are resolved by the analyzer against
+/// the built-in table).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IntrinsicSig {
     /// Parameters in declaration order.
     pub params: &'static [IntrinsicParam],
-    /// Return width in bytes.
-    pub ret_size: u32,
-    /// Return signedness.
-    pub ret_signedness: Signedness,
+    /// The return kind.
+    pub ret: RetKind,
     /// Whether the intrinsic is variadic (none are; kept for uniformity
     /// with user signatures).
     pub variadic: bool,
@@ -100,8 +113,9 @@ pub struct IntrinsicSig {
 /// The intrinsic signature table, keyed by the analyzer's
 /// [`super::Intrinsic`] identities. Widths/signedness use the built-in
 /// scalar table's classes: `I64`-family = 8/signed, `F64` = 8/float,
-/// `Bool` = 1/signed, `U8 *` = 8/signed (pointer semantics follow
-/// `RT_PTR == RT_I64`), `U0` = 0/no-value.
+/// `Bool` = 1/signed, `U0` = 0/no-value; `GetRBP` returns a `U8 *`
+/// pointer ([`RetKind::PtrU8`], pointer semantics follow `RT_PTR ==
+/// RT_I64`).
 #[must_use]
 pub const fn intrinsic_sig(i: super::Intrinsic) -> IntrinsicSig {
     use super::Intrinsic::*;
@@ -116,44 +130,55 @@ pub const fn intrinsic_sig(i: super::Intrinsic) -> IntrinsicSig {
     match i {
         ToBool => IntrinsicSig {
             params: &[I64],
-            ret_size: 1,
-            ret_signedness: Signedness::Signed,
+            ret: RetKind::Scalar {
+                size: 1,
+                signedness: Signedness::Signed,
+            },
             variadic: false,
         },
         ToF64 => IntrinsicSig {
             params: &[I64],
-            ret_size: 8,
-            ret_signedness: Signedness::Float,
+            ret: RetKind::Scalar {
+                size: 8,
+                signedness: Signedness::Float,
+            },
             variadic: false,
         },
         ToI64 => IntrinsicSig {
             params: &[F64P],
-            ret_size: 8,
-            ret_signedness: Signedness::Signed,
+            ret: RetKind::Scalar {
+                size: 8,
+                signedness: Signedness::Signed,
+            },
             variadic: false,
         },
         Carry => IntrinsicSig {
             params: &[],
-            ret_size: 8,
-            ret_signedness: Signedness::Signed,
+            ret: RetKind::Scalar {
+                size: 8,
+                signedness: Signedness::Signed,
+            },
             variadic: false,
         },
         GetRBP => IntrinsicSig {
             params: &[],
-            ret_size: 8,
-            ret_signedness: Signedness::Signed,
+            ret: RetKind::PtrU8,
             variadic: false,
         },
         GetRFlags => IntrinsicSig {
             params: &[],
-            ret_size: 8,
-            ret_signedness: Signedness::Signed,
+            ret: RetKind::Scalar {
+                size: 8,
+                signedness: Signedness::Signed,
+            },
             variadic: false,
         },
         SetRFlags => IntrinsicSig {
             params: &[I64],
-            ret_size: 0,
-            ret_signedness: Signedness::NoValue,
+            ret: RetKind::Scalar {
+                size: 0,
+                signedness: Signedness::NoValue,
+            },
             variadic: false,
         },
     }
@@ -163,8 +188,8 @@ pub const fn intrinsic_sig(i: super::Intrinsic) -> IntrinsicSig {
 ///
 /// A statement-led string is an implicit `Print(fmt, args…)` call and a
 /// statement-led char constant an implicit `PutChars(c, args…)` call;
-/// the reference requires both symbols to be declared (kernel headers)
-/// and diagnoses their absence. This compiler provides them as
+/// the language requires both symbols to be declared and diagnoses
+/// their absence. This compiler provides them as
 /// built-in variadic declarations (`U0 Print(U8 *, ...)` /
 /// `U0 PutChars(I64, ...)`): symbol *declarations* only — resolution
 /// stays the embedder's job (architecture §6.2), so no OS behavior is

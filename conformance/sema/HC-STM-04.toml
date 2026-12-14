@@ -1,4 +1,4 @@
-# duplicate goto label; goto to undefined label.
+# for() with empty and full sections (clean run).
 # Gate: HC-STM-04.
 id = "HC-STM-04"
 dialect = "holyC"
@@ -6,7 +6,6 @@ kind = "sema"
 targets = ["any"]
 evidence = "source-derived"
 status = "active"
-source = "fixtures/labels.hc"
-expect_exit = 1
-expect_diag = ["HC-D026", "HC-D028"]
-expect_diag_spans = ["4:5", "5:5"]
+source = "fixtures/forsections.hc"
+expect_exit = 0
+expect_diag = []

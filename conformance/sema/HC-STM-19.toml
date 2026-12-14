@@ -1,0 +1,12 @@
+# duplicate and undefined goto labels.
+# Gate: HC-STM-19.
+id = "HC-STM-19"
+dialect = "holyC"
+kind = "sema"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/labels.hc"
+expect_exit = 1
+expect_diag = ["HC-D026", "HC-D028"]
+expect_diag_spans = ["4:5", "5:5"]

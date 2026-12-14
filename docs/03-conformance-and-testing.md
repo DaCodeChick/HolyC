@@ -35,7 +35,7 @@ IDs directly so every failing test points at a cited requirement.
 
 | Corpus IDs | Subject | Consumed at milestone (see `04-roadmap.md`) |
 |------------|---------|---------------------------------------------|
-| HC-LEX-01…31 | lexer, literals, comments, directives, lookahead quirk | M1 (golden), M2 (`#assert` eval) |
+| HC-LEX-01…31 | lexer, literals, comments, directives, lookahead quirk | M1 (golden); `#assert` condition *evaluation* is M3 const-eval (M2 folds only the documented constant subset — the deferred obligations are recorded in `research/notes/m2-audit-remediation.md`) |
 | HC-TYP-01…23 (+ZC-DIFF-01 amendment) | types, packed layout, sizeof/offset, pointer stars | M2 |
 | HC-EXP-01…19 + 16a | operators, precedence, casts, no-short-circuit, range comparisons | M2 (semantics), M3 (execution) |
 | HC-STM-01…21 + 19a + 05a + 22 | statements, switch/sub-switch, goto, try/catch, lock, asm-in-fun, labeled stmts, **top-level auto-execution** | M3–M4 |

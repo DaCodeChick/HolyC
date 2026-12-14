@@ -18,14 +18,14 @@
 //! non-constant `$$=` offset ignored). The M3 const-eval engine
 //! subsumes this folder.
 //!
-//! Integer arithmetic wraps (the reference's 64-bit machine evaluation
-//! wraps identically); division by zero and out-of-range shift counts
-//! fold to `None` rather than trapping.
+//! Integer arithmetic wraps (matching 64-bit machine evaluation);
+//! division by zero and out-of-range shift counts fold to `None` rather
+//! than trapping.
 
 use crate::parser::ast::{AssignOp, BinOp, UnOp};
 
 /// A folded compile-time constant value.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Const {
     /// Integer constant (I64 semantics, wrapping).
     Int(i64),
@@ -65,8 +65,8 @@ impl Const {
 
 /// Folds one binary operator on two integer constants (wrapping 64-bit
 /// semantics). Returns `None` for division/modulo by zero and shift
-/// counts outside 0..=63 (the reference's mask behavior is an
-/// instruction-set fact; sema does not assume it).
+/// counts outside 0..=63 (shift-count masking is an instruction-set
+/// fact; sema does not assume it).
 #[must_use]
 pub fn fold_int_bin(op: BinOp, a: i64, b: i64) -> Option<i64> {
     let r = match op {

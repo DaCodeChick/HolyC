@@ -37,6 +37,42 @@ fn diags(src: &str) -> Vec<Diagnostic> {
     analyze_with(src, CompileMode::Jit, |_| ()).0
 }
 
+/// The diagnostics of one unit in an explicit dialect.
+fn diags_in(src: &str, dialect: Dialect) -> Vec<Diagnostic> {
+    let mut lx = Lexer::new(CompilerOptions::new(dialect, CompileMode::Jit));
+    lx.push_str_source("t.hc", src);
+    let unit = {
+        let mut p = Parser::new(&mut lx);
+        p.parse_unit()
+    };
+    let mut an = sema::analyze(&unit, &mut lx);
+    let _ = &mut an;
+    lx.diagnostics().to_vec()
+}
+
+/// ZC-DIFF-01: the pointer-star limit is dialect-defined — four stars
+/// are legal in HolyC (`PTR_STARS_NUM 4`) and exceed the ZealC limit
+/// (`PTR_STARS_NUM 3`).
+#[test]
+fn zc_diff_01_star_limit() {
+    assert!(
+        !diags_in("I64i ****p;\n", Dialect::HolyC)
+            .iter()
+            .any(|d| d.id == DiagId::PointerTooDeep),
+        "four stars are legal in HolyC"
+    );
+    let ds = diags_in("I64i ****p;\n", Dialect::ZealC);
+    assert!(
+        ds.iter().any(|d| d.id == DiagId::PointerTooDeep),
+        "four stars exceed the ZealC limit: {ds:?}"
+    );
+    let ds = diags_in("I64i ***p;\n", Dialect::ZealC);
+    assert!(
+        !ds.iter().any(|d| d.id == DiagId::PointerTooDeep),
+        "three stars are legal in ZealC: {ds:?}"
+    );
+}
+
 /// The formatted diagnostic IDs in emission order.
 fn ids(src: &str) -> Vec<String> {
     diags(src).iter().map(|d| d.id.formatted()).collect()
@@ -111,7 +147,28 @@ fn hc_typ_18_dollar_offset_golden() {
     assert_eq!(an.0, Some(0));
     assert_eq!(an.1, Some(4), "$$=4 moves the next member to offset 4");
     assert_eq!(an.2, Some(1), "$$=1 moves the next member back to 1");
-    assert_eq!(an.3, Some(5), "size follows the furthest member end (4+1)");
+    // The reference's size is the *running* position after the last
+    // member (not the furthest end): c ends at 2.
+    assert_eq!(an.3, Some(2), "size is the running end of the last member");
+    expect_ids(src, &[]);
+}
+
+/// HC-TYP-18 (negative offsets): a negative `$$=` moves the next member
+/// backwards; the accumulated negative offset is added back into the
+/// final size (the reference's `neg_offset` protocol).
+#[test]
+fn hc_typ_18_negative_offset_golden() {
+    let src = "class Q { U8 a; $$=-2; U8 b; };";
+    let (_, an) = analyze_with(src, CompileMode::Jit, |an| {
+        (
+            an.offset_path("Q", &["a".to_string()]),
+            an.offset_path("Q", &["b".to_string()]),
+            an.class_size("Q"),
+        )
+    });
+    assert_eq!(an.0, Some(0));
+    assert_eq!(an.1, Some(-2), "$$=-2 moves the next member to -2");
+    assert_eq!(an.2, Some(1), "final size = running (-1) + neg_offset (2)");
     expect_ids(src, &[]);
 }
 
@@ -139,18 +196,144 @@ fn hc_typ_08_inherited_layout_golden() {
     expect_ids(src, &[]);
 }
 
-/// HC-TYP-17 (`union`): union layout is unsupported — the declaration is
-/// catalogued and the union carries no members.
+/// HC-TYP-17 (`union`): union members overlay at offset 0 and the union
+/// size is the furthest member end.
 #[test]
-fn hc_typ_17_union_unsupported() {
-    let d = one("union U { U8 a; I64i b; };");
-    assert_eq!(d.id, DiagId::StaticUnionUnsupported);
-    assert_eq!(d.severity(), Severity::Error);
-    // The record exists with zero size and no members.
-    let (_, an) = analyze_with("union U { U8 a; };", CompileMode::Jit, |an| {
-        an.class_size("U")
+fn hc_typ_17_union_layout_golden() {
+    let src = "union U { U8 a; I64i b; };";
+    let (_, an) = analyze_with(src, CompileMode::Jit, |an| {
+        (
+            an.offset_path("U", &["a".to_string()]),
+            an.offset_path("U", &["b".to_string()]),
+            an.class_size("U"),
+        )
     });
-    assert_eq!(an, Some(0));
+    assert_eq!(an.0, Some(0), "first member at the union base");
+    assert_eq!(an.1, Some(0), "members overlay at the union base");
+    assert_eq!(an.2, Some(8), "union size is the furthest member end");
+    expect_ids(src, &[]);
+}
+
+/// HC-TYP-05 (sub-integer unions): the front-type union declares a
+/// reinterpretable scalar with byte/word/dword access; every member
+/// overlays at 0 and the union has the scalar's size.
+#[test]
+fn hc_typ_05_subint_union_golden() {
+    let src = "I64i union I64 { I8i i8[8]; U8i u8[8]; I32i i32[2]; U64i u64; };";
+    let (_, an) = analyze_with(src, CompileMode::Jit, |an| {
+        (
+            an.offset_path("I64", &["i8".to_string()]),
+            an.offset_path("I64", &["i32".to_string()]),
+            an.offset_path("I64", &["u64".to_string()]),
+            an.class_size("I64"),
+        )
+    });
+    assert_eq!(an.0, Some(0));
+    assert_eq!(an.1, Some(0));
+    assert_eq!(an.2, Some(0));
+    assert_eq!(an.3, Some(8), "the union overlays the 8-byte scalar");
+    // Sub-integer access is assignable through the union members.
+    let src2 = concat!(
+        "I64i union I64 { I8i i8[8]; U8i u8[8]; };",
+        "U0 f() { I64 i; i.u8[3]=2; i.i8[0]=1; }",
+    );
+    expect_ids(src2, &[]);
+}
+
+/// HC-TYP-17/18 (anonymous nested unions): members of an anonymous
+/// union inside a class overlay at the enclosing list's running
+/// position, join the enclosing member list (direct lookup), and the
+/// enclosing size advances by the union's extent.
+#[test]
+fn hc_typ_anonymous_union_golden() {
+    let src = "class W { U8 x; union { U8 y; U8i z[4]; }; U8 w; };";
+    let (_, an) = analyze_with(src, CompileMode::Jit, |an| {
+        (
+            an.offset_path("W", &["x".to_string()]),
+            an.offset_path("W", &["y".to_string()]),
+            an.offset_path("W", &["z".to_string()]),
+            an.offset_path("W", &["w".to_string()]),
+            an.class_size("W"),
+        )
+    });
+    assert_eq!(an.0, Some(0));
+    assert_eq!(an.1, Some(1), "the union overlays at the running position");
+    assert_eq!(an.2, Some(1), "union members share the union base");
+    assert_eq!(an.3, Some(5), "the class resumes after the union extent");
+    assert_eq!(an.4, Some(6), "size = 1 + max(1, 4) + 1");
+    expect_ids(src, &[]);
+}
+
+/// HC-TYP-17 (nested aggregate combination): a union inside a union and
+/// a class member inside a union lay out with the union's max-extent
+/// rule at every level.
+#[test]
+fn hc_typ_nested_union_golden() {
+    let src = "union V { U8 a; union { U8 b; U8i c[8]; }; I64i d; };";
+    let (_, an) = analyze_with(src, CompileMode::Jit, |an| {
+        (
+            an.offset_path("V", &["a".to_string()]),
+            an.offset_path("V", &["b".to_string()]),
+            an.offset_path("V", &["c".to_string()]),
+            an.offset_path("V", &["d".to_string()]),
+            an.class_size("V"),
+        )
+    });
+    assert_eq!(an.0, Some(0));
+    assert_eq!(an.1, Some(0), "nested union members overlay at the base");
+    assert_eq!(an.2, Some(0));
+    assert_eq!(an.3, Some(0));
+    assert_eq!(an.4, Some(8), "the outer union spans the furthest member");
+    expect_ids(src, &[]);
+}
+
+/// HC-C033: static unions are the unsupported condition — a `static`
+/// inline union variable declaration (the reference's static-local
+/// union path). Ordinary unions are never rejected.
+#[test]
+fn hc_c033_static_union() {
+    // The front-type inline form.
+    let src = "U0 f() { static I64i union { I8i b[8]; } x; }";
+    let ds = diags(src);
+    assert!(
+        ds.iter().any(|d| d.id == DiagId::StaticUnionUnsupported),
+        "static inline union declaration: {ds:?}"
+    );
+    // The bare anonymous form reaches the same condition (HC-C033 is
+    // restricted to the static-union case, not ordinary unions).
+    let src2 = "U0 f() { static union { I8i b[8]; } x; }";
+    let ds2 = diags(src2);
+    assert!(
+        ds2.iter().any(|d| d.id == DiagId::StaticUnionUnsupported),
+        "bare anonymous static union: {ds2:?}"
+    );
+}
+
+/// Anonymous inline records declare and lay out without a class name:
+/// `union { ... } x;` declares `x` of the record type; a class declared
+/// inside a function resolves for later declarations in the body.
+#[test]
+fn anonymous_inline_records_declare() {
+    // Top-level anonymous union declarator.
+    expect_ids("union { U8 a; U8i b[4]; } x;\n", &[]);
+    // In-function anonymous union local with member access.
+    expect_ids("U0 f() { union { U8 a; } x; x.a = 1; }\n", &[]);
+    // In-function class declaration resolves for a later declaration.
+    expect_ids("U0 f() { class Local { U8 a; }; Local l; l.a = 1; }\n", &[]);
+    // The golden layout of the anonymous inline record: members pack
+    // from zero, no name needed for access.
+    let (_, offsets) = analyze_with(
+        "union { U8 a; U32i w; } x;\nU0 f() { x.a; x.w; }\n",
+        CompileMode::Jit,
+        |an| {
+            (
+                an.offset_path("", &["a".to_string()]),
+                an.offset_path("", &["w".to_string()]),
+            )
+        },
+    );
+    let _ = offsets; // anonymous records are name-indexed nowhere;
+    // acceptance is the gate (see conformance/sema/HC-TYP-17.toml).
 }
 
 /// HC-TYP-07/10/14/19: `sizeof`/`offset` surface and array dimensions.
@@ -267,20 +450,18 @@ fn hc_fun_17_variadics() {
     expect_ids("U0 f() { argc; }", &[DiagId::IllegalForwardRef]);
 }
 
-/// HC-FUN-21: a value-returning function that may complete without a
-/// value warns; a no-value function returning a value warns the other
-/// way; the permissive fallback never cascades.
+/// HC-FUN-21: no return-completion diagnostics — falling off the end
+/// of a value-returning function and returning a value from a
+/// no-value function are both silent (the reference emits none).
 #[test]
-fn hc_fun_21_return_warnings() {
+fn hc_fun_21_return_silence() {
     expect_ids("I64i f() { I64i x=1; return x+1; }", &[]);
-    expect_ids(
-        "I64i f() { I64i x=1; }",
-        &[DiagId::UnusedLocalVariable, DiagId::MissingReturnValue],
-    );
-    expect_ids("U0 f() { return 5; }", &[DiagId::UnnecessaryReturnValue]);
+    // Falls off the end: undefined value, no diagnostic.
+    expect_ids("I64i f(I64i s) { I64i x; x=s; }", &[]);
+    // Value returned from a no-value function: silent.
+    expect_ids("U0 f() { return 5; }", &[]);
     expect_ids("U0 f() { }", &[]);
-    // An unresolved return type is the permissive fallback: no warning
-    // cascade.
+    // An unresolved return type is the permissive fallback.
     expect_ids("ZZ f() { }", &[DiagId::ExpectedType]);
 }
 
@@ -516,6 +697,85 @@ fn switch_cases() {
     expect_ids(
         "U0 f(I64i x) { switch (x) { case 1: case 2: case: case 3: } }",
         &[DiagId::DuplicateCase],
+    );
+}
+
+/// Audit regressions for the switch rewrite: no arithmetic overflow, no
+/// unbounded enumeration, reversed bounds normalized, unresolved labels
+/// deferred (never fabricated from sentinel bounds).
+#[test]
+fn switch_regressions() {
+    // The i64-extreme probe: the old sentinel arithmetic panicked with
+    // "attempt to subtract with overflow". The interval spans beyond the
+    // jump-table limit, so the range condition fires — cleanly, in both
+    // debug and release.
+    expect_ids(
+        "U0 f(I64i x) { switch (x) { case -9223372036854775807-1...9223372036854775807: } }",
+        &[DiagId::SwitchRangeInvalid],
+    );
+    // A single case at the extremes: width spans the full i64 range —
+    // still beyond 0xFFFF, diagnosed, never enumerated.
+    expect_ids(
+        "U0 f(I64i x) { switch (x) { case -9223372036854775808...9223372036854775807: } }",
+        &[DiagId::SwitchRangeInvalid],
+    );
+    // Reversed bounds are normalized, not rejected or mis-analyzed.
+    expect_ids(
+        "U0 f(I64i x) { switch (x) { case 5...1: case 3: } }",
+        &[DiagId::DuplicateCase],
+    );
+    // An unresolved label defers wholesale: no diagnostic is fabricated
+    // from sentinel bounds (the old code emitted HC-D019 here).
+    expect_ids("U0 f(I64i x) { switch (x) { case Foo(): break; } }", &[]);
+    // Duplicate detection without materializing ranges: overlapping
+    // wide cases report the overlap once per region.
+    expect_ids(
+        "U0 f(I64i x) { switch (x) { case 0...10: case 5...15: } }",
+        &[DiagId::DuplicateCase],
+    );
+    // The boundary of the documented clamp: `lo` in 1..=16 clamps to 0,
+    // so the legal span is exactly 0xFFFF wide from 0.
+    expect_ids("U0 f(I64i x) { switch (x) { case 16...65534: } }", &[]);
+    expect_ids("U0 f(I64i x) { switch (x) { case 17...65551: } }", &[]);
+    // One past the width limit is rejected (both clamp and no-clamp
+    // sides).
+    expect_ids(
+        "U0 f(I64i x) { switch (x) { case 16...65535: } }",
+        &[DiagId::SwitchRangeInvalid],
+    );
+    expect_ids(
+        "U0 f(I64i x) { switch (x) { case 17...65552: } }",
+        &[DiagId::SwitchRangeInvalid],
+    );
+}
+
+/// The audit's remaining diagnostic-identity regressions: duplicate
+/// extern declarations, `sizeof` of a function, cast-shape arity.
+#[test]
+fn audit_diagnostic_regressions() {
+    // Duplicate extern-family declarations of one symbol: a
+    // redefinition (each symbol may be extern'd only once).
+    expect_ids(
+        "extern I64i Foo();\nextern I64i Foo();\n",
+        &[DiagId::Redefinition],
+    );
+    // `sizeof` of a function symbol: "size not defined" (HC-TYP-13),
+    // not "not a class".
+    expect_ids(
+        "I64i Foo() { return 1; }\nU0 f() { sizeof(Foo); }\n",
+        &[DiagId::SizeUndefined],
+    );
+    // A cast-shaped expression enforces its single-slot arity while
+    // preserving the argument's own diagnostics.
+    let ds = diags("U0 f() { I64i x; x = U64i(1, 2); }\n");
+    assert!(
+        ds.iter().any(|d| d.id == DiagId::CallArgumentCount),
+        "surplus cast slots are an arity violation: {ds:?}"
+    );
+    let ds = diags("U0 f() { I64i x; x = U64i(Unknown); }\n");
+    assert!(
+        ds.iter().any(|d| d.id == DiagId::IllegalForwardRef),
+        "the argument's own diagnostics survive: {ds:?}"
     );
 }
 

@@ -1,5 +1,7 @@
-# union layout unsupported (HC-TYP-17/18).
-# Gate: HC-TYP-17.
+# Ordinary union layout acceptance: named unions, anonymous unions in
+# classes, front-type unions, and anonymous inline records all lay out
+# and analyze cleanly. (HC-TYP-17; HC-C033 fires only for the static
+# inline-union condition.)
 id = "HC-TYP-17"
 dialect = "holyC"
 kind = "sema"
@@ -7,6 +9,5 @@ targets = ["any"]
 evidence = "source-derived"
 status = "active"
 source = "fixtures/union.hc"
-expect_exit = 1
-expect_diag = ["HC-C033"]
-expect_diag_spans = ["2:1"]
+expect_exit = 0
+expect_diag = []

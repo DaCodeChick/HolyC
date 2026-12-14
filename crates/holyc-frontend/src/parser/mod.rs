@@ -541,7 +541,7 @@ impl<'a> Parser<'a> {
                     Keyword::Try => self.parse_try().map(|s| One(Box::new(s))),
                     Keyword::Asm => self.parse_asm().map(|s| One(Box::new(s))),
                     Keyword::NoWarn => self.parse_no_warn().map(|s| One(Box::new(s))),
-                    Keyword::Class | Keyword::Union => match self.parse_class()? {
+                    Keyword::Class | Keyword::Union => match self.parse_class(flags)? {
                         DeclOut::Class(cd) => Some(Many(vec![Stmt::ClassDecl(cd)])),
                         _ => None,
                     },
@@ -1251,7 +1251,85 @@ impl<'a> Parser<'a> {
                     base: TyBase::Named(base.clone()),
                     span: base_span,
                 };
-                if let DeclOut::Class(mut cd) = self.parse_class()? {
+                // Anonymous inline body (`I64i union { ... } x;`): no
+                // class name — the anonymous record rides on the
+                // declarator ([`Param::inline_class`]) and *is* the
+                // declared type. The member list is parsed here (it is
+                // not a named class declaration statement).
+                let kw_tok = self.tok(); // 'class' | 'union'
+                if matches!(self.peek_ref().kind, TokenKind::Punct(Punct::LBrace)) {
+                    let start = kw_tok;
+                    let kind = match &start.kind {
+                        TokenKind::Ident(name)
+                            if matches!(keyword_from_name(name), Some(Keyword::Union)) =>
+                        {
+                            ClassKind::Union
+                        }
+                        _ => ClassKind::Class,
+                    };
+                    // Member list: the list entry runs to `}`.
+                    self.tok(); // '{'
+                    let members = self.parse_class_members()?;
+                    let span = Span {
+                        file: start.span.file,
+                        start: start.span.start,
+                        end: self.last_span.end,
+                    };
+                    let cd = ClassDecl {
+                        kind,
+                        name: Ident {
+                            name: Box::from(""),
+                            span,
+                        },
+                        base: None,
+                        pre_type: Some(pre),
+                        members,
+                        tail_vars: Vec::new(),
+                        span,
+                    };
+                    // The remaining declarators in this group declare
+                    // variables of the anonymous type: attach a copy of
+                    // the record to each (the form is rare; duplication
+                    // is bounded and the records stay independent).
+                    loop {
+                        let dims = self.parse_dims(list_mode)?;
+                        let init = if self.eat_p(Punct::Equ) {
+                            Some(self.parse_init()?)
+                        } else {
+                            None
+                        };
+                        let name = match &self.peek_ref().kind {
+                            TokenKind::Ident(_) => Self::ident_from(&self.tok())?,
+                            _ => {
+                                self.err(DiagId::ExpectedIdentifier);
+                                return None;
+                            }
+                        };
+                        out.push(Param {
+                            ty: Ty {
+                                stars,
+                                base: TyBase::Named(base.clone()),
+                                span: base_span,
+                            },
+                            name: Some(name),
+                            dims,
+                            init,
+                            reg: reg.clone(),
+                            static_: flags.static_,
+                            meta: Vec::new(),
+                            inline_class: Some(Box::new(cd.clone())),
+                            span: base_span,
+                        });
+                        if !self.list_separator(list_mode)? {
+                            break;
+                        }
+                    }
+                    break;
+                }
+                // Named retype (`I64i union I64 { ... }`): hand the
+                // keyword back and let the named-class parser run.
+                self.push_back(kw_tok);
+                if let DeclOut::Class(mut cd) = self.parse_class(flags)? {
                     cd.pre_type = Some(pre);
                     // parse_class consumed `}` plus the optional trailing
                     // var list or `;` — the retype declaration is
@@ -1319,6 +1397,7 @@ impl<'a> Parser<'a> {
                     static_: flags.static_,
                     meta: Vec::new(),
                     span: base_span,
+                    inline_class: None,
                 });
                 if !self.list_separator(list_mode)? {
                     break;
@@ -1400,6 +1479,7 @@ impl<'a> Parser<'a> {
                 static_: flags.static_,
                 meta: Vec::new(),
                 span: base_span,
+                inline_class: None,
             });
             if !self.list_separator(list_mode)? {
                 break;
@@ -1646,6 +1726,7 @@ impl<'a> Parser<'a> {
                 static_: false,
                 meta: Vec::new(),
                 span: base_span,
+                inline_class: None,
             });
         }
         let name = match &self.peek_ref().kind {
@@ -1675,6 +1756,7 @@ impl<'a> Parser<'a> {
             static_: false,
             meta: Vec::new(),
             span: base_span,
+            inline_class: None,
         })
     }
 
@@ -1756,7 +1838,7 @@ impl<'a> Parser<'a> {
 
     /// `class|union Name [: Base] { members } [vars];` — the member list
     /// may be introduced by `{` or `(` and terminates at `}`.
-    fn parse_class(&mut self) -> Option<DeclOut> {
+    fn parse_class(&mut self, flags: FlagAcc) -> Option<DeclOut> {
         let start = self.tok(); // 'class' | 'union'
         let kind = match &start.kind {
             TokenKind::Ident(name) if matches!(keyword_from_name(name), Some(Keyword::Union)) => {
@@ -1764,13 +1846,28 @@ impl<'a> Parser<'a> {
             }
             _ => ClassKind::Class,
         };
-        let name_tok = self.ident_tok()?;
-        let name = Self::ident_from(&name_tok)?;
-        // The class name becomes visible to the declaration heuristic for
-        // the rest of the unit (single-pass order sensitivity).
-        if !self.declared_types.iter().any(|n| **n == *name.name) {
-            self.declared_types.push(name.name.clone());
-        }
+        // Anonymous inline record (`union { ... } x;`): no class name —
+        // the body directly introduces `{`/`(`. The trailing declarators'
+        // type *is* this record (attached in [`Param::inline_class`]).
+        let name = if matches!(
+            self.peek_ref().kind,
+            TokenKind::Punct(Punct::LBrace) | TokenKind::Punct(Punct::LParen)
+        ) {
+            Ident {
+                name: Box::from(""),
+                span: start.span,
+            }
+        } else {
+            let name_tok = self.ident_tok()?;
+            let name = Self::ident_from(&name_tok)?;
+            // The class name becomes visible to the declaration
+            // heuristic for the rest of the unit (single-pass order
+            // sensitivity).
+            if !name.name.is_empty() && !self.declared_types.iter().any(|n| **n == *name.name) {
+                self.declared_types.push(name.name.clone());
+            }
+            name
+        };
         // Optional single base class.
         let mut base_cls: Option<Ident> = None;
         if self.eat_p(Punct::Colon) {
@@ -1792,12 +1889,17 @@ impl<'a> Parser<'a> {
         // Trailing var list of the class type; otherwise `;`.
         let mut tail_vars = Vec::new();
         if !self.at_p(Punct::Semicolon) && matches!(self.peek_ref().kind, TokenKind::Ident(_)) {
-            tail_vars = self.parse_class_tail_vars(&name)?;
+            let list_mode = if self.in_fun {
+                ListMode::Locals
+            } else {
+                ListMode::Globals
+            };
+            tail_vars = self.parse_class_tail_vars(&name, flags.static_, list_mode)?;
         } else if !self.eat_p(Punct::Semicolon) {
             self.err(DiagId::MissingSemi);
             return None;
         }
-        Some(DeclOut::Class(Box::new(ClassDecl {
+        let mut cd = ClassDecl {
             kind,
             name,
             base: base_cls,
@@ -1805,12 +1907,27 @@ impl<'a> Parser<'a> {
             members,
             tail_vars,
             span: self.last_span_of(&start.span),
-        })))
+        };
+        if cd.name.name.is_empty() {
+            // Anonymous record: each trailing declarator carries a copy
+            // of the record as its declared type (the name resolves to
+            // nothing; the record *is* the type).
+            let copies: Vec<ClassDecl> = cd.tail_vars.iter().map(|_| cd.clone()).collect();
+            for (p, copy) in cd.tail_vars.iter_mut().zip(copies) {
+                p.inline_class = Some(Box::new(copy));
+            }
+        }
+        Some(DeclOut::Class(Box::new(cd)))
     }
 
     /// Trailing variables after a class body (`class Foo {...} a, b;`),
     /// declared with the class type.
-    fn parse_class_tail_vars(&mut self, class_name: &Ident) -> Option<Vec<Param>> {
+    fn parse_class_tail_vars(
+        &mut self,
+        class_name: &Ident,
+        static_: bool,
+        list_mode: ListMode,
+    ) -> Option<Vec<Param>> {
         let mut out = Vec::new();
         loop {
             let mut stars = 0u8;
@@ -1828,7 +1945,7 @@ impl<'a> Parser<'a> {
                     return None;
                 }
             };
-            let dims = self.parse_dims(ListMode::Globals)?;
+            let dims = self.parse_dims(list_mode)?;
             let init = if self.eat_p(Punct::Equ) {
                 Some(self.parse_init()?)
             } else {
@@ -1844,11 +1961,12 @@ impl<'a> Parser<'a> {
                 dims,
                 init,
                 reg: RegSpec::default(),
-                static_: false,
+                static_,
                 meta: Vec::new(),
                 span: class_name.span,
+                inline_class: None,
             });
-            if !self.list_separator(ListMode::Globals)? {
+            if !self.list_separator(list_mode)? {
                 break;
             }
         }
@@ -1977,6 +2095,7 @@ impl<'a> Parser<'a> {
                         static_: false,
                         meta: Vec::new(),
                         span: base_span,
+                        inline_class: None,
                     }
                 } else {
                     let name = match &self.peek_ref().kind {
@@ -2003,6 +2122,7 @@ impl<'a> Parser<'a> {
                         static_: false,
                         meta: Vec::new(),
                         span: base_span,
+                        inline_class: None,
                     }
                 };
                 // Member metadata: trailing `name [string|expr]` items —
@@ -2085,7 +2205,7 @@ impl<'a> Parser<'a> {
     fn parse_extern_items(&mut self, bind: Bind, flags: FlagAcc) -> Option<Vec<ExternItem>> {
         // `extern class Foo {...};` forward form.
         if matches!(self.peek_kw(), Some(Keyword::Class) | Some(Keyword::Union))
-            && let DeclOut::Class(cd) = self.parse_class()?
+            && let DeclOut::Class(cd) = self.parse_class(flags)?
         {
             return Some(vec![ExternItem::Class(cd)]);
         }
@@ -2349,7 +2469,8 @@ impl<'a> Parser<'a> {
 
     /// Generic left-associative binary level: parses `next` operands
     /// separated by any of `ops` (all producing `binop` — levels with
-    /// distinct operators refine via [`Parser::refine_binary`]). The fold
+    /// distinct operators refine in the dedicated comparison/equality
+    /// levels). The fold
     /// is iterative, but each wrap deepens the left-deep AST by one; the
     /// structural-depth bound is checked at every wrap so the tree never
     /// exceeds [`crate::dialect::CompilerOptions::max_ast_depth`].
@@ -3537,5 +3658,33 @@ mod tests {
         // notes.
         let u = unit_of("continue;");
         assert!(matches!(one(&u), Stmt::Expr { .. }));
+    }
+}
+
+#[cfg(test)]
+mod anon_union_tests {
+    use super::*;
+    use crate::dialect::CompilerOptions;
+
+    /// Parses `src` and returns (diagnostics, unit).
+    fn parse(src: &str) -> (Vec<DiagId>, Unit) {
+        let mut lx = Lexer::new(CompilerOptions::default());
+        lx.push_str_source("test.hc", src);
+        let mut p = Parser::new(&mut lx);
+        let u = p.parse_unit();
+        (lx.diagnostics().iter().map(|d| d.id).collect(), u)
+    }
+
+    #[test]
+    fn anon_inline_union_decl() {
+        let (diags, u) = parse("I64i union { U8 b; } x;");
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(u.stmts.len(), 1);
+        let Stmt::VarDecl(v) = &u.stmts[0] else {
+            panic!("expected VarDecl, got {:?}", u.stmts[0]);
+        };
+        let cd = v.inline_class.as_ref().expect("inline class");
+        assert_eq!(cd.kind, ClassKind::Union);
+        assert_eq!(cd.members.len(), 1);
     }
 }

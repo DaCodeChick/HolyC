@@ -172,6 +172,12 @@ pub struct Param {
     /// (`I64 percentile format "percent";`). Empty for every context
     /// except class members — metadata is reflective data, not code.
     pub meta: Vec<MemberMeta>,
+    /// An inline **anonymous** `class`/`union` retype body declared with
+    /// this variable (`I64i union { ... } x;`): the anonymous record is
+    /// declared alongside the variable and *is* the variable's type.
+    /// `None` for every other declaration form. The record's name is
+    /// empty (anonymous classes are never name-resolvable).
+    pub inline_class: Option<Box<ClassDecl>>,
     /// Source span.
     pub span: Span,
 }

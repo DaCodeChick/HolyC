@@ -168,8 +168,8 @@ pointer-star count enforcement via `DialectSpec`
 enforces the `DialectSpec` value; only the semantic *type* interactions
 remain for M2); diagnostic registry (the historical "82-condition" figure
 was the M0 seed survey count, per `m1-implementation.md`; the emitted
-registry is **76 conditions** — 66 Language + 10 Compiler — with retired
-codes 9/16/33 reserved; see `crates/holyc-frontend/src/diag/ids.rs`) wired
+registry is **74 conditions** — 64 Language + 10 Compiler — with retired
+codes 9/16/33/67/68 reserved; see `crates/holyc-frontend/src/diag/ids.rs`) wired
 to parse and sema sites; `no_warn` scoping; warning/error counts → exit status;
 diagnostic classes D/C/R/T per `01` §9.
 

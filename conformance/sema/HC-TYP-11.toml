@@ -1,4 +1,4 @@
-# sizeof/offset member-path errors: unknown member; non-class path.
+# multi-level sizeof/offset member chains (clean run).
 # Gate: HC-TYP-11.
 id = "HC-TYP-11"
 dialect = "holyC"
@@ -6,7 +6,6 @@ kind = "sema"
 targets = ["any"]
 evidence = "source-derived"
 status = "active"
-source = "fixtures/members.hc"
-expect_exit = 1
-expect_diag = ["HC-D007", "HC-D006"]
-expect_diag_spans = ["5:12", "6:12"]
+source = "fixtures/sizeofchain.hc"
+expect_exit = 0
+expect_diag = []

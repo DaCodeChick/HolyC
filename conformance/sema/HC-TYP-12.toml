@@ -1,4 +1,4 @@
-# non-positive explicit array dimension.
+# sizeof of array instances (class member array, plain array).
 # Gate: HC-TYP-12.
 id = "HC-TYP-12"
 dialect = "holyC"
@@ -6,7 +6,6 @@ kind = "sema"
 targets = ["any"]
 evidence = "source-derived"
 status = "active"
-source = "fixtures/arraysz.hc"
-expect_exit = 1
-expect_diag = ["HC-D031"]
-expect_diag_spans = ["2:9"]
+source = "fixtures/arraysizeof.hc"
+expect_exit = 0
+expect_diag = []

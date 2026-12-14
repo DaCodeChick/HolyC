@@ -1,12 +1,15 @@
-# ZealC differential seed: the sub-integer union retype form parses to the same unsupported-layout diagnostic.
-# Gate: ZC-DIFF-02.
+# ZealC differential seed for the OPTf_* option renumbering. The
+# difference is COMPILER-INTERNAL (option bit values, one rename) with
+# no source-observable behavior, so no gate asserts it; this advisory
+# fixture anchors the ZealC pipeline on the union front-type retype
+# spelling adjacent to the option table and must analyze cleanly.
+# See research/notes/m2-audit-remediation.md (ZC-DIFF-02 disposition).
 id = "ZC-DIFF-02"
 dialect = "zealc"
 kind = "sema"
 targets = ["any"]
 evidence = "source-derived"
-status = "active"
+status = "advisory"
 source = "fixtures/zealc-union.zc"
-expect_exit = 1
-expect_diag = ["HC-C033"]
-expect_diag_spans = ["4:6"]
+expect_exit = 0
+expect_diag = []

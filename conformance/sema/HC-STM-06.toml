@@ -1,4 +1,4 @@
-# duplicate case value; case range beyond the 0xFFFF jump-table limit.
+# case labels incl. bare-case continuation; a duplicate value is rejected.
 # Gate: HC-STM-06.
 id = "HC-STM-06"
 dialect = "holyC"
@@ -8,5 +8,5 @@ evidence = "source-derived"
 status = "active"
 source = "fixtures/switchcases.hc"
 expect_exit = 1
-expect_diag = ["HC-D020", "HC-D019"]
-expect_diag_spans = ["6:5", "9:5"]
+expect_diag = ["HC-D020"]
+expect_diag_spans = ["13:5"]

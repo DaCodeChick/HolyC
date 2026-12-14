@@ -1,0 +1,12 @@
+# missing required argument and excess arguments.
+# Gate: HC-EXP-14.
+id = "HC-EXP-14"
+dialect = "holyC"
+kind = "sema"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/arity.hc"
+expect_exit = 1
+expect_diag = ["HC-D065", "HC-D065"]
+expect_diag_spans = ["5:8", "6:8"]

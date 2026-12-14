@@ -16,12 +16,10 @@ fn warnings_alone_exit_zero() {
         Dialect::HolyC,
         CompileMode::Jit,
     );
-    assert_eq!(
-        run.diag_ids,
-        vec!["HC-D066".to_string(), "HC-D067".to_string()],
-        "unused local + missing return value"
-    );
-    assert_eq!(run.warnings, 2);
+    // HC-FUN-21: only the unused-local warning — no return-completion
+    // diagnostic exists.
+    assert_eq!(run.diag_ids, vec!["HC-D066".to_string()]);
+    assert_eq!(run.warnings, 1);
     assert_eq!(run.errors, 0);
     assert_eq!(run.exit_code(), 0, "warnings never gate the exit status");
 }
@@ -103,7 +101,7 @@ fn cli_sema_lane_end_to_end() {
     std::fs::create_dir_all(&dir).expect("temp dir");
     // Warnings only: exit 0, diagnostics still rendered.
     let warn = dir.join("warn.hc");
-    std::fs::write(&warn, "I64i f() { I64i x; }\n").expect("write");
+    std::fs::write(&warn, "U0 g() { I64i y; }\n").expect("write");
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_holyc"))
         .args(["--sema", "--json"])
         .arg(&warn)
@@ -111,10 +109,7 @@ fn cli_sema_lane_end_to_end() {
         .expect("run holyc");
     assert_eq!(out.status.code(), Some(0), "warnings exit 0");
     let json = String::from_utf8(out.stdout).expect("utf-8");
-    assert!(
-        json.contains("HC-D066") && json.contains("HC-D067"),
-        "{json}"
-    );
+    assert!(json.contains("HC-D066"), "{json}");
     // Error: exit 1 with the argument preserved.
     let err = dir.join("err.hc");
     std::fs::write(&err, "I64i f(I64i a); U0 g() { f(1,2); }\n").expect("write");

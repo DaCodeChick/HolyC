@@ -1,0 +1,12 @@
+# a case span beyond the 0xFFFF jump-table limit.
+# Gate: HC-STM-08.
+id = "HC-STM-08"
+dialect = "holyC"
+kind = "sema"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/switchwidth.hc"
+expect_exit = 1
+expect_diag = ["HC-D019"]
+expect_diag_spans = ["6:5"]

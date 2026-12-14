@@ -1,0 +1,12 @@
+# duplicate extern declaration is a redefinition; extern-then-define is fine.
+# Gate: HC-FUN-13.
+id = "HC-FUN-13"
+dialect = "holyC"
+kind = "sema"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/externonce.hc"
+expect_exit = 1
+expect_diag = ["HC-D035"]
+expect_diag_spans = ["5:8"]
