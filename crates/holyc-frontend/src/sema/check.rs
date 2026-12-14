@@ -1628,7 +1628,7 @@ impl<'a> Analyzer<'a, '_> {
         // A named union's member base is 0 (the union-mode entry),
         // independent of any base class's extent; a class's running
         // position starts after the base.
-        self.layout_members_into(&cd.members, cid, is_union, 0, &mut out);
+        self.layout_members_into(&cd.members, cid, is_union, 0, base, &mut out);
         self.store.pop_layout();
         // An offset computation overflowed somewhere without a
         // member-level span: reject at the declaration site.
@@ -1712,12 +1712,30 @@ impl<'a> Analyzer<'a, '_> {
     /// deferred array dimensions, deferred or `extern` member classes)
     /// set the deferred flag — the layout stays an obligation, never an
     /// erroneous one, and its provisional numbers are not published.
+    /// Whether the base-class chain publishes a member with this name
+    /// (the duplicate condition spans the chain, matching the reference
+    /// compiler's chain-walking member find).
+    fn in_base_chain(&self, base: Option<ClassId>, name: &str) -> bool {
+        let mut cur = base;
+        while let Some(cid) = cur {
+            let Some(info) = self.store.class(cid) else {
+                return false;
+            };
+            if info.member_index.contains_key(name) {
+                return true;
+            }
+            cur = info.base;
+        }
+        false
+    }
+
     fn layout_members_into(
         &mut self,
         members: &'a [ClassMember],
         self_id: ClassId,
         union_mode: bool,
         union_start: i64,
+        base: Option<ClassId>,
         out: &mut MembersOut,
     ) {
         if union_mode {
@@ -1802,7 +1820,7 @@ impl<'a> Analyzer<'a, '_> {
                         neg_offset: 0,
                         deferred: out.deferred,
                     };
-                    self.layout_members_into(inner, self_id, true, base, &mut sub);
+                    self.layout_members_into(inner, self_id, true, base, None, &mut sub);
                     out.failed |= sub.failed;
                     out.overflow |= sub.overflow;
                     out.deferred |= sub.deferred;
@@ -1822,6 +1840,26 @@ impl<'a> Analyzer<'a, '_> {
                 }
                 ClassMember::Var(p) => {
                     let name = p.name.clone().map(|n| n.name).unwrap_or_default();
+                    // Duplicate member name (the reference compiler's
+                    // "Duplicate member" condition, raised across the
+                    // whole base-class chain): `pad` and `reserved` are
+                    // exempt — repeated declarations of either are the
+                    // layout-control idiom, and both names remain
+                    // ordinary identifiers (never keywords). Anonymous
+                    // slots (no name) never collide. Exempt duplicates
+                    // still take their own storage: each contributes
+                    // independently to the packed layout.
+                    if !name.is_empty() && !matches!(&*name, "pad" | "reserved") {
+                        let dup = out.members.iter().any(|m| m.name == name)
+                            || self.in_base_chain(base, &name);
+                        if dup && !self.completing {
+                            self.diag(
+                                DiagId::DuplicateMember,
+                                p.span,
+                                vec![Arg::Text(name.to_string())],
+                            );
+                        }
+                    }
                     let ty = self.decl_ty(&p.ty, &p.dims);
                     // Recursive by-value containment — through array
                     // element chains and nested anonymous records —

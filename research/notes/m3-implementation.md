@@ -117,7 +117,52 @@ Exec conformance expectations were derived from
 is `cnt=2`, the `if` body does not run; T4: packed `sz=11 off=1 9`;
 T6: `''`=0, `'\x41'`=`A`).
 
-## 6. Known limitations (M3 boundary)
+## 6. `pad` / `reserved` class-member identities (verified against the reference)
+
+Verified against the read-only reference (`TempleOS/Compiler`, revision in
+`research/holyc/conformance/06-errors.md`), then fixed and regression-tested
+(`crates/holyc-frontend/tests/member_names.rs`, 17 tests).
+
+**Reference behavior (source-derived):**
+
+- `Compiler/LexLib.HC` `MemberAdd`: the duplicate-member condition
+  (`LexExcept` — a hard error, not a warning) fires when
+  `MemberFind(st, tmpc)` locates the name — and `MemberFind` walks the
+  whole `base_class` chain — **unless** the name is `"pad"`, `"reserved"`,
+  or the compiler-internal anonymous slot `"_anon_"`. So both special
+  names (and repeated anonymous members) permit unlimited repetition,
+  including across the base chain (base `pad` + derived `pad` is clean).
+- Exempt duplicates are **not** deduplicated: every declaration is
+  inserted into the member list and the layout walk
+  (`Compiler/PrsVar.HC` `PrsVarLst`) assigns each its own offset —
+  repeated `pad`/`reserved` members contribute independently to the
+  packed layout (verified with real corpus idioms: `Demo/Dsk/DataBase.HC`
+  `U8 pad[...]`, `Adam/Opt/Utils/FileBMP.HC` `U32 reserved;`).
+- Name lookup with duplicates: the reference's BST insert and find both
+  send equal names left, so lookup resolves to the **most recently
+  declared** equal-name member.
+- Neither name is a keyword (the reference keyword table, `OpCodes.DD`,
+  does not contain them); both are ordinary identifiers in every other
+  position.
+
+**Compatibility gap found and corrected:** this compiler had *no*
+member-duplicate condition at all — ordinary repeats were silently
+accepted (the reference errors). Added `HC-C011 DuplicateMember` (Compiler
+class, Error) emitted in the layout pass for a member name already
+present in the class **or its base chain**; `pad`, `reserved`, and
+anonymous (nameless) members are exempt. Member lookup already resolved
+last-declaration-wins (`member_index`), matching the reference. Layout
+already gave every declaration an independent offset.
+
+**Regression coverage** (`member_names.rs`): repeated `pad`/`reserved`
+clean (same class, comma list, union, across inheritance); independent
+packed-layout contribution (offsets and sizes, including mixed types);
+lookup last-wins; ordinary duplicates diagnosed (single, comma-list,
+cumulating, vs. base member, in unions); exemption never masks ordinary
+duplicates; `pad`/`reserved` remain ordinary identifiers (variables,
+function names, parameters, member-vs-global namespace separation).
+
+## 7. Known limitations (M3 boundary)
 
 - Host `Print` implements the documented formatter subset; `%o`-adjacent
   host behaviors and StrPrint-shaped expectations remain untestable without

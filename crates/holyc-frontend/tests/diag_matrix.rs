@@ -105,6 +105,7 @@ fn disposition(id: DiagId) -> Disposition {
         NestingTooDeep => Disposition::Trigger(&["crates/holyc-frontend/tests/nesting_bounds.rs"]),
         AstDepthExceeded => Disposition::Trigger(&["crates/holyc-frontend/tests/ast_depth.rs"]),
         AssertFailed => Disposition::Trigger(&["crates/holyc-frontend/tests/diag_triggers.rs"]),
+        DuplicateMember => Disposition::Trigger(&["crates/holyc-frontend/tests/member_names.rs"]),
         // -- Triggered by the M3 MIR-lowering suite -------------------------
         // The condition fires in the lowering pass (the frontend never
         // emits the T-class or the M3 const-eval condition itself).

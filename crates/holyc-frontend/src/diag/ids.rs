@@ -238,6 +238,12 @@ pub enum DiagId {
     /// time (M3 lowering: the three-way const-eval outcome — an
     /// unresolved or erroneous constant is diagnosed, never fabricated).
     UnresolvedConstant,
+    /// A class member re-declares a member name already present in the
+    /// class or its base (the reference compiler's duplicate-member
+    /// condition). The `pad` and `reserved` identifiers are exempt:
+    /// repeated declarations of either are the layout-control idiom,
+    /// and both names remain ordinary identifiers.
+    DuplicateMember,
 }
 
 // One table defines each diagnostic's stable code, class, severity, message,
@@ -525,6 +531,9 @@ diagnostics! {
     UnresolvedConstant => code 10, class Compiler, severity Error,
         message "constant expression could not be resolved",
         condition "a constant-expression position cannot be resolved at compile time (M3 const-eval)";
+    DuplicateMember => code 11, class Compiler, severity Error,
+        message "duplicate class member {}",
+        condition "a class member re-declares a member name already present in the class or its base; the reference compiler exempts the `pad` and `reserved` identifiers (repeated declarations are the layout-control idiom — both names stay ordinary identifiers)";
     // Code 33 keeps its number from the original catalogue placement;
     // the condition was never emitted, so no `HC-D033` code ever became
     // externally visible. Static unions are a language construct this
