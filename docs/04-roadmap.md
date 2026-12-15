@@ -195,17 +195,36 @@ deltas stubbed but untested (M6).
 > per-function verifier with named failures); `cranelift-jit` session
 > with embedder host services (`Print`/`PutChars`/`pow`, output
 > captured); `holyc --jit [--entry fn]` CLI lane; `kind = "exec"`
-> conformance lane. **Gates:** T1/T2/T3/T4/T6 + T24 (top-level
+> conformance lane. **Gates:** T1/T2/T3/T4/T6/T7 + T24 (top-level
 > execution, gap G1) pass on aarch64 **and** x86-64 (Rosetta); the full
 > workspace suite is green on both; HC-EXP-16a execution fixture
 > (T3). **Recorded deviations/gaps:** T5 (scalar sub-integer union
-> view) and T7 (range `case` syntax) deferred — frontend gaps, not
-> codegen; JIT builds without `is_pic` (cranelift-jit 0.138 asserts
-> PIC only on x86-64; the AOT lane at M5 keeps the `01` §13.8
+> view) deferred — a frontend capability gap, not codegen (the T7
+> deferral recorded at completion was re-examined by the independent
+> audit: the three-dot range form was always supported; T7 is now
+> active with the corrected three-dot fixture spelling — the corpus
+> document's two-dot spelling is wrong versus the reference and stays
+> untouched there); JIT builds without `is_pic` (cranelift-jit 0.138
+> asserts PIC only on x86-64; the AOT lane at M5 keeps the `01` §13.8
 > invariant); flag builtins remain controlled failures (M7);
 > runtime arithmetic faults (e.g. integer division by zero) surface as
 > process-level hardware traps, not controlled diagnostics. Details in
 > `research/notes/m3-implementation.md`.
+>
+> **Independent audit + remediation** (`research/notes/
+> m3-audit-remediation.md`): the completion claim above was audited
+> against commit `48960b8` and found wanting in execution semantics
+> (22 findings + observations — switch execution, variadic wire, the
+> pointer-representation rule, class value semantics, diagnostics
+> coverage). All findings are remediated and pinned by regression
+> tests; the uniform variadic wire convention, the single-inheritance
+> restriction (HC-D015 — both references hard-reject multiple bases;
+> owner policy: preserved, no MI path exists or is proposed), and the
+> variadic-extern ABI ruling (HolyC variadic ≠ C ABI; user variadic
+> externs rejected HC-C013; host services keep the documented
+> convention) are recorded in `01` §8.1 / this file. **Self-hosting is
+> recorded as future work only** — no milestone claims it, and no
+> M3 deliverable depends on it.
 
 **Scope:** MIR construction (typed CFG **with spans**, explicit conversions
 per `01` §5.5, no-short-circuit lowering with the HC-EXP-16a guard comment,

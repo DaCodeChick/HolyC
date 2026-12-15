@@ -1051,8 +1051,33 @@ impl<'a> Analyzer<'a, '_> {
                 self.block(b);
                 self.pop_scope();
             }
-            Stmt::Expr { expr, .. } => {
-                self.expr(expr);
+            Stmt::Expr { expr, span } => {
+                // A bare function name as a statement is the
+                // paren-less call (F23 / HC-FUN-03): `Dir;` calls
+                // `Dir` with zero arguments — missing required
+                // parameters take their defaults or fail the usual
+                // arity check. Any other expression is an ordinary
+                // value statement.
+                let bare_fun = if let Expr::Ident(id) = expr {
+                    self.lookup(&id.name)
+                        .is_some_and(|sid| matches!(self.sym(sid), Symbol::Fun(_)))
+                } else {
+                    false
+                };
+                if bare_fun {
+                    let v = self.call(expr, &[], *span);
+                    // Record the resolved call shape on the
+                    // identifier's own semantic entry (the call
+                    // machinery evaluated and recorded the ident —
+                    // the identity table maps the node back).
+                    if let Some(&sid) = self.expr_ids.get(&(expr as *const Expr as usize)) {
+                        let entry = &mut self.expr_sem[sid.0 as usize];
+                        entry.call = v.call;
+                        entry.ty = v.ty;
+                    }
+                } else {
+                    self.expr(expr);
+                }
             }
             Stmt::If {
                 cond, then, els, ..

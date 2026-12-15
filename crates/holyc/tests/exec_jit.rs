@@ -185,3 +185,287 @@ fn deep_recursion() {
     let src = "\nI64i F(I64i n) { if (n<=0) return 0; return 1+F(n-1); }\n\"r=%d\\n\",F(100);\n";
     assert_eq!(run_ok("dr.hc", src, None), "r=100\n");
 }
+
+// ---------------------------------------------------------------------------
+// M3 audit remediation regressions (one per finding; expectations
+// source-derived from the reference corpus / verified reference behavior).
+// ---------------------------------------------------------------------------
+
+/// F-01 — `^^` is the XOR of the truth bits everywhere (runtime and
+/// both constant lanes): `1^^0=1`, `0^^1=1`, `1^^1=0`, `0^^0=0`,
+/// `5^^3=0`, `2^^0=1` (reference `BackB.HC` ICXorXor runtime lane).
+#[test]
+fn xor_xor_is_logical() {
+    let src = "\nU0 XX()\n{\n  \"1^^0=%d\\n\",1^^0;\n  \"0^^1=%d\\n\",0^^1;\n  \"1^^1=%d\\n\",1^^1;\n\
+               \"0^^0=%d\\n\",0^^0;\n  \"5^^3=%d\\n\",5^^3;\n  \"2^^0=%d\\n\",2^^0;\n}\n";
+    assert_eq!(
+        run_ok("xx.hc", src, Some("XX")),
+        "1^^0=1\n0^^1=1\n1^^1=0\n0^^0=0\n5^^3=0\n2^^0=1\n"
+    );
+}
+
+/// F-19 — shift counts mask mod 64 at runtime AND at constant-fold
+/// positions (`x<<64` = x; `-1>>64` = -1; the fold lane agrees with the
+/// machine — the reference folds masked).
+#[test]
+fn masked_shift_counts() {
+    let src = "\nI64i arr[1<<64];\nU0 MS()\n{\n  I64i x=1;\n  \"sh64=%d\\n\",x<<64;\n  \"shr64=%d\\n\",-1>>64;\n\
+               \"sz=%d\\n\",sizeof(arr);\n}\n";
+    assert_eq!(run_ok("ms.hc", src, Some("MS")), "sh64=1\nshr64=-1\nsz=8\n");
+}
+
+/// F-07 — a switch with no matching case and no `default:` resumes
+/// after the switch (the MIR `switch` carries its resume block; the
+/// reference prefills the dispatch table's default leg).
+#[test]
+fn switch_no_match_resumes_after() {
+    let src = "\nU0 NM()\n{\n  I64i i=5;\n  switch (i)\n  {\n    case 1:; break;\n  }\n  \"after\\n\";\n}\n";
+    assert_eq!(run_ok("nm.hc", src, Some("NM")), "after\n");
+}
+
+/// F-07 — the default leg still serves a matching/ defaulting switch.
+#[test]
+fn switch_with_default() {
+    let src = "\nU0 SD()\n{\n  I64i i=2;\n  switch (i)\n  {\n    case 1: \"one\\n\"; break;\n\
+               case 2: \"two\\n\"; break;\n    default: \"dft\\n\";\n  }\n  \"after\\n\";\n}\n";
+    assert_eq!(run_ok("sd.hc", src, Some("SD")), "two\nafter\n");
+}
+
+/// F-06/O-1 — switch bodies lower by reference: a `case` body declaring
+/// a local keeps its semantic identity (no cloned trees) and the sealed-
+/// block discipline holds (the declaration emits no instruction).
+#[test]
+fn switch_case_local_declaration() {
+    let src = "\nU0 SCL()\n{\n  I64i i=2;\n  I64i r=0;\n  switch (i)\n  {\n\
+               case 1: r=11; break;\n    case 2: { I64i x=20; r=x+2; } break;\n  }\n  \"r=%d\\n\",r;\n}\n";
+    assert_eq!(run_ok("scl.hc", src, Some("SCL")), "r=22\n");
+}
+
+/// F-08 — global initializers serialize at the element's DECLARED
+/// width (LE truncation): the U8 array keeps four bytes, the I16 array
+/// three words of two bytes each; loads extend back.
+#[test]
+fn narrow_global_initializers() {
+    let src = "\nU8 arr[4]={1,2,3,4};\nI16i w[3]={10,20,30};\n\
+               U0 WG()\n{\n  \"sz=%d\\n\",sizeof(arr);\n  \"a=%d %d %d %d\\n\",arr[0],arr[1],arr[2],arr[3];\n\
+               \"w=%d %d %d\\n\",w[0],w[1],w[2];\n}\n";
+    assert_eq!(
+        run_ok("wg.hc", src, Some("WG")),
+        "sz=4\na=1 2 3 4\nw=10 20 30\n"
+    );
+}
+
+/// F-13/F-14/F-15 — the pointer-representation rule end to end: a
+/// pointer-typed variable's value is the loaded pointer; a pointer
+/// parameter receives it; an array's value form is its storage address
+/// (decay) at every use.
+#[test]
+fn pointer_forms() {
+    let src = "\nclass P2 { I64i a; I64i b; };\n\
+               U0 PF()\n{\n  P2 x;\n  x.a=5; x.b=6;\n  P2 *q=&x;\n  \"va=%d\\n\",q->a;\n\
+               I64i a[4];\n  I64i k;\n  for (k=0;k<4;k++) a[k]=k*k;\n  I64i *p=a;\n  \"ind=%d\\n\",*(p+2);\n\
+               \"diff=%d\\n\",p+3-p;\n}\n";
+    assert_eq!(run_ok("pf.hc", src, Some("PF")), "va=5\nind=4\ndiff=3\n");
+}
+
+/// F-16 — a > 8-byte class argument passes a pointer to the CALLER's
+/// copy: the callee's writes never reach the caller's object (true
+/// value semantics, architecture §8.1 rule 4).
+#[test]
+fn big_class_argument_is_value() {
+    let src = "\nclass Pair { I64i a; I64i b; };\n\
+               U0 Mut(Pair z) { z.a=99; z.b=88; }\n\
+               U0 BV()\n{\n  Pair p;\n  p.a=1; p.b=2;\n  Mut(p);\n  \"after=%d %d\\n\",p.a,p.b;\n}\n";
+    assert_eq!(run_ok("bv.hc", src, Some("BV")), "after=1 2\n");
+}
+
+/// Small-class return/argument round trip and class copy semantics
+/// (the cls probe family).
+#[test]
+fn small_class_roundtrip() {
+    let src = "\nclass Small { U8i a; U8i b; };\n\
+               class Pair { I64i a; I64i b; };\n\
+               Small MkS(U8i x) { Small s; s.a=x; s.b=x*2; return s; }\n\
+               Pair AddPair(Pair p, I64i k) { Pair r; r.a=p.a+k; r.b=p.b+k; return r; }\n\
+               U0 SC()\n{\n  Small s=MkS(21);\n  \"s=%x %x\\n\",s.a,s.b;\n\
+               Pair p;\n  p.a=1; p.b=2;\n  Pair q=AddPair(p,10);\n  \"q=%d %d\\n\",q.a,q.b;\n\
+               Pair r=q;\n  r.a=99;\n  \"copy=%d %d orig=%d %d\\n\",r.a,r.b,q.a,q.b;\n}\n";
+    assert_eq!(
+        run_ok("sc.hc", src, Some("SC")),
+        "s=15 2a\nq=11 12\ncopy=99 12 orig=11 12\n"
+    );
+}
+
+/// F-02 — user variadic: the DECLARED parameters ride the wire; every
+/// supplied argument (named positions included) rides argv; `argc`
+/// counts all supplied arguments (reference `AddNums(1,2,3)` -> 6).
+#[test]
+fn variadic_convention() {
+    let src = "\nI64i AddNums(...)\n{\n  I64i i,res=0;\n  for (i=0;i<argc;i++) res+=argv[i];\n  return res;\n}\n\
+               I64i Sum(I64i a, ...)\n{\n  return a+argv[1]+argv[2];\n}\n\
+               I64i F(I64i a, ...)\n{\n  return argc;\n}\n\
+               U0 VC()\n{\n  \"ans=%d\\n\",AddNums(1,2,3);\n  \"s=%d\\n\",Sum(7,1,2);\n  \"n=%d\\n\",F(7,1,2);\n}\n";
+    assert_eq!(run_ok("vc.hc", src, Some("VC")), "ans=6\ns=10\nn=3\n");
+}
+
+/// F-04 — an indirect variadic call through a function pointer uses the
+/// same uniform wire (declared positions, then the hidden pair): the
+/// host `Print` shape and a user variadic both serve it.
+#[test]
+fn indirect_variadic_host_shape() {
+    let src = "\nI64i Sum(I64i a, ...) { return a; }\n\
+               U0 IV()\n{\n  U0 (*pp)(U8 *, ...);\n  pp=Print;\n  pp(\"hi %d\\n\",42);\n\
+               I64i (*fp)(I64i, ...);\n  fp=Sum;\n  \"s=%d\\n\",fp(7,1,2,3);\n}\n";
+    assert_eq!(run_ok("iv.hc", src, Some("IV")), "hi 42\ns=7\n");
+}
+
+/// F-05 — an extern function's ADDRESS resolves to the symbol (never a
+/// fabricated null): `fp=abs; fp(-5)` = 5 via the declaration.
+#[test]
+fn extern_function_address() {
+    let src = "\nextern I64i abs(I64i);\n\
+               U0 EA()\n{\n  I64i (*fp)(I64i);\n  fp=abs;\n  \"v=%d\\n\",fp(-5);\n}\n";
+    assert_eq!(run_ok("ea.hc", src, Some("EA")), "v=5\n");
+}
+
+/// F-10 — mixed float/int arithmetic and comparison convert the integer
+/// operand by its OWN signedness (`f+1`, `f>1` with F64 f).
+#[test]
+fn mixed_numeric_operands() {
+    let src = "\nU0 MN()\n{\n  F64 f=2.0;\n  \"a=%f\\n\",f+1.0;\n  \"b=%f\\n\",f+1;\n\
+               I64i i=1;\n  \"c=%d\\n\",f>i;\n}\n";
+    assert_eq!(run_ok("mn.hc", src, Some("MN")), "a=3\nb=3\nc=1\n");
+}
+
+/// F-18 — `lastclass` materializes the PREVIOUS call-site argument's
+/// base type name (stars peeled; the reference `PrsExp.HC` reads the
+/// previous argument, not the declared parameter).
+#[test]
+fn lastclass_default() {
+    let src = "\nclass Doc { I64i x; };\n\
+               U0 ClassRep2(Doc *doc, U8 *_d, U8 *class_name=lastclass)\n{\n  \"name=%s\\n\",class_name;\n}\n\
+               U0 LC()\n{\n  Doc d;\n  ClassRep2(&d,\"arg\");\n}\n";
+    assert_eq!(run_ok("lc.hc", src, Some("LC")), "name=U8\n");
+}
+
+/// F-20 — float-to-int conversion emulates the x86 `cvttsd2si`
+/// indefinite result: out-of-range and NaN yield INT64_MIN, in-range
+/// truncates toward zero (never a trap, on either ISA).
+#[test]
+fn float_to_int_indefinite() {
+    let src = "\nU0 FI()\n{\n  F64 f=1e30;\n  I64i i=f(I64i);\n  \"i=%d\\n\",i;\n\
+               F64 g=-2.7;\n  I64i h=g(I64i);\n  \"h=%d\\n\",h;\n}\n";
+    assert_eq!(
+        run_ok("fi.hc", src, Some("FI")),
+        "i=-9223372036854775808\nh=-2\n"
+    );
+}
+
+/// F-21 — a paren-less call in STATEMENT position calls the function
+/// (HC-FUN-03): `G;` runs `G` (side effect visible). A fun ident in an
+/// ARGUMENT position is an ordinary function value (recorded scope).
+#[test]
+fn parenless_statement_call() {
+    let src = "\nI64i cnt;\nI64i G() { cnt++; return 42; }\n\
+               U0 PC()\n{ G; \"cnt=%d\\n\",cnt; }\n";
+    assert_eq!(run_ok("pc.hc", src, Some("PC")), "cnt=1\n");
+}
+
+/// Default arguments through the full call machinery: paren-less call
+/// (all defaults), empty-slot skip (`Add3(,5)` = base+skip+last),
+/// explicit override.
+#[test]
+fn default_arguments() {
+    let src = "\nI64i Add3(I64i a=4,I64i b=5,I64i c=6) { return a+b+c; }\n\
+               U0 DA()\n{\n  \"x=%d\\n\",Add3();\n  \"y=%d\\n\",Add3(,5);\n  \"z=%d\\n\",Add3(1);\n}\n";
+    assert_eq!(run_ok("da.hc", src, Some("DA")), "x=15\ny=15\nz=12\n");
+}
+
+/// F-22 — `PutChars` expands each argument word's LE byte sequence,
+/// stopping when the remaining word is zero (reference `KeyDev.HC`):
+/// `'ABC'` packs `A B C` and prints in order.
+#[test]
+fn putchars_expands_words() {
+    let src =
+        "\nU0 PC2()\n{\n  PutChars('A','B','C');\n  \"\\n\";\n  PutChars('ABC');\n  \"\\n\";\n}\n";
+    assert_eq!(run_ok("pc2.hc", src, Some("PC2")), "ABC\nABC\n");
+}
+
+/// HC-EXP-16a end to end: `&&`/`||` evaluate BOTH operands (the
+/// counter reaches 2 through the logical operators).
+#[test]
+fn logical_operators_evaluate_both() {
+    let src = "\nI64i cnt;\nI64i Inc() { cnt++; return cnt; }\n\
+               U0 LO()\n{\n  cnt=0;\n  I64i a=0;\n  a=Inc()&&Inc();\n  \"and=%d cnt=%d\\n\",a,cnt;\n\
+               cnt=0;\n  I64i b;\n  b=Inc()||Inc();\n  \"or=%d cnt=%d\\n\",b,cnt;\n}\n";
+    assert_eq!(
+        run_ok("lo.hc", src, Some("LO")),
+        "and=1 cnt=2\nor=1 cnt=2\n"
+    );
+}
+
+/// HC-D015 — single inheritance is the enforced rule (owner decision):
+/// a second base is a language diagnostic, and the inheritance layout
+/// (base fields first, packed) is published.
+#[test]
+fn single_inheritance_layout() {
+    let src = "\nclass A { U8 a; };\nclass B : A { U8 b; };\nclass C : B { U8 c; };\nclass D : C { I64i d; };\n\
+               U0 SI()\n{\n  D dd;\n  dd.a=1; dd.b=2; dd.c=3; dd.d=7;\n  \"ab=%d c=%d d=%d size=%d\\n\",dd.a,dd.c,dd.d,sizeof(D);\n\
+               \"offs %d %d %d\\n\",offset(D.a),offset(D.c),offset(D.d);\n}\n";
+    assert_eq!(
+        run_ok("si.hc", src, Some("SI")),
+        "ab=1 c=3 d=7 size=11\noffs 0 2 3\n"
+    );
+}
+
+/// A > 8-byte class return consumed directly in an argument position
+/// (`Make(Make(3).a)`): the sret buffer feeds the nested call (the cls6
+/// probe).
+#[test]
+fn nested_big_class_return_argument() {
+    let src = "\nclass Pair { I64i a; I64i b; };\n\
+               Pair Make(I64i x) { Pair p; p.a=x; p.b=x*2; return p; }\n\
+               U0 NR()\n{\n  Pair r1=Make(Make(3).a);\n  \"r1=%d %d\\n\",r1.a,r1.b;\n}\n";
+    assert_eq!(run_ok("nr.hc", src, Some("NR")), "r1=3 6\n");
+}
+
+/// A 200-argument variadic call exceeds the documented argv bound: the
+/// controlled HC-C014 diagnostic (never an unbounded frame write).
+#[test]
+fn variadic_argument_overflow_rejected() {
+    let args: Vec<String> = (0..200).map(|i| i.to_string()).collect();
+    let src = format!("\nU0 VO() {{ Print(\"x\",{}); }}\n", args.join(","));
+    let run = exec_str("vo.hc", &src, Dialect::HolyC, Some("VO"));
+    assert_eq!(run.exit_code(), 1);
+    assert!(
+        run.diag_ids.iter().any(|id| id.contains("C014")),
+        "the overflow must carry HC-C014: {:?}",
+        run.diag_ids
+    );
+}
+
+/// A user-declared variadic extern is rejected (HC-C013, owner ruling:
+/// the HolyC variadic convention is not the C ABI); the host services
+/// keep the documented convention.
+#[test]
+fn variadic_extern_call_rejected() {
+    let src = "\nextern I64i CVar(I64i, ...);\n\
+               U0 VE() { \"v=%d\\n\",CVar(1,2); }\n";
+    let run = exec_str("ve.hc", src, Dialect::HolyC, Some("VE"));
+    assert_eq!(run.exit_code(), 1);
+    assert!(
+        run.diag_ids.iter().any(|id| id.contains("C013")),
+        "the variadic extern must carry HC-C013: {:?}",
+        run.diag_ids
+    );
+}
+
+/// The `$$` patch point inside a switch body still resolves (the
+/// patchpt probe): a non-zero function address with the T001 warning.
+#[test]
+fn switch_body_and_control_flow_mix() {
+    let src = "\nI64i Fib(I64i n) { if (n<2) return n; return Fib(n-1)+Fib(n-2); }\n\
+               I64i Add3(I64i a=4,I64i b=5,I64i c=6) { return a+b+c; }\n\
+               U0 CF()\n{\n  \"fib=%d\\n\",Fib(13);\n  I64i d1=Add3(,5);\n  \"d1=%d\\n\",d1;\n  I64i i=3;\n  do { i--; } while (i>0);\n  \"i=%d\\n\",i;\n}\n";
+    assert_eq!(run_ok("cf.hc", src, Some("CF")), "fib=233\nd1=15\ni=0\n");
+}

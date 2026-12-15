@@ -76,8 +76,8 @@ use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::Imm64;
 use cranelift_codegen::ir::types::{F64, I64};
 use cranelift_codegen::ir::{
-    AbiParam, ExtFuncData, GlobalValueData, InstBuilder, Signature, StackSlotData, StackSlotKind,
-    TrapCode, Type, UserExternalName,
+    AbiParam, BlockArg, ExtFuncData, GlobalValueData, InstBuilder, Signature, StackSlotData,
+    StackSlotKind, Type, UserExternalName,
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
@@ -146,16 +146,6 @@ impl From<cranelift_module::ModuleError> for CodegenError {
         }
         Self::Module(msg)
     }
-}
-
-/// The trap a no-default `switch` fall-through executes.
-///
-/// The reserved trap-code set has no "unreachable" entry, so the
-/// lowering uses a user-defined code. Code 250 is valid by construction
-/// (`TrapCode::user` accepts anything below the reserved boundary 251;
-/// the `expect` documents and checks that bound on a literal).
-fn unreachable_trap() -> TrapCode {
-    TrapCode::user(250).expect("250 is below the reserved trap boundary (251)")
 }
 
 /// A `$$` patch-point cell: an 8-byte data cell whose content resolves
@@ -252,8 +242,31 @@ pub fn lower_module(
         out.globals.push(id);
     }
 
-    // ---- 3. Extern declarations (one per name, from the call sites) ------
+    // ---- 3. Extern declarations ------------------------------------------
+    // 3a. The module's bodyless function declarations: every symbol is
+    //     declared once from its MIR wire signature — call sites and
+    //     function addresses share the identity (the JIT symbol table
+    //     resolves the name; a variadic declaration carries the
+    //     documented host `(argc, argv)` shape).
     let mut externs: Vec<ExternDecl> = Vec::new();
+    for ef in &module.extern_fns {
+        let mut sig = Signature::new(call_conv);
+        for p in &ef.params {
+            sig.params.push(AbiParam::new(cl_type(*p, types, ptr_ty)));
+        }
+        if !matches!(types.get(ef.ret), MirType::Void) {
+            sig.returns
+                .push(AbiParam::new(cl_type(ef.ret, types, ptr_ty)));
+        }
+        let id = cl.declare_function(&ef.name, Linkage::Import, &sig)?;
+        externs.push(ExternDecl {
+            name: ef.name.clone(),
+            id,
+            sig,
+        });
+    }
+    // 3b. Call-site-derived externs (fallback for any name missing from
+    //     the declaration table; the signature must agree).
     for f in &module.functions {
         for b in &f.blocks {
             for i in &b.instrs {
@@ -391,21 +404,19 @@ fn extern_signature(
     cc: CallConv,
 ) -> Result<Signature, CodegenError> {
     let mut sig = Signature::new(cc);
-    if variadic {
-        if sret.is_some() {
-            return Err(CodegenError::Unsupported(
-                "variadic call returning a > 8-byte class (no host representation at M3)",
-            ));
-        }
-        sig.params.push(AbiParam::new(I64));
+    if variadic && sret.is_some() {
+        return Err(CodegenError::Unsupported(
+            "variadic call returning a > 8-byte class (no host representation at M3)",
+        ));
+    }
+    // The wire is uniform: declared positions (including the hidden
+    // variadic pair's wire entries, which arrive in `args`), then the
+    // sret pointer when present.
+    if sret.is_some() {
         sig.params.push(AbiParam::new(ptr_ty));
-    } else {
-        if sret.is_some() {
-            sig.params.push(AbiParam::new(ptr_ty));
-        }
-        for (_, t) in args {
-            sig.params.push(AbiParam::new(cl_type(*t, types, ptr_ty)));
-        }
+    }
+    for (_, t) in args {
+        sig.params.push(AbiParam::new(cl_type(*t, types, ptr_ty)));
     }
     if let Some((_, t)) = instr.results.first()
         && !matches!(types.get(*t), MirType::Void)
@@ -430,6 +441,26 @@ fn cl_type(ty: TyId, types: &TypeCtx, ptr_ty: Type) -> Type {
     }
 }
 
+/// The serialization width (1..=8 bytes) of one constant stored at a
+/// global's **declared** width: an array's elements serialize at the
+/// element's width; a scalar at its own (the truncate-on-store rule —
+/// the M3 audit's F-08 wrote every word at the full 8 bytes).
+fn init_width(types: &TypeCtx, ty: TyId) -> usize {
+    match types.get(ty) {
+        MirType::Array { elem, .. } => usize::try_from(types.size_of(*elem).unwrap_or(8))
+            .unwrap_or(8)
+            .clamp(1, 8),
+        MirType::Int { bits, .. } => usize::from(*bits / 8).clamp(1, 8),
+        MirType::F64 => 8,
+        _ => 8,
+    }
+}
+
+/// The low `width` bytes of a word, little-endian (truncation).
+fn trunc_le<const N: usize>(bytes: &[u8; N], width: usize) -> Vec<u8> {
+    bytes[..width.min(N)].to_vec()
+}
+
 /// Fills a data description from a MIR global's initializer image.
 fn fill_data(data: &mut DataDescription, g: &mir::Global, types: &TypeCtx) {
     match &g.init {
@@ -441,17 +472,27 @@ fn fill_data(data: &mut DataDescription, g: &mir::Global, types: &TypeCtx) {
             data.define_zeroinit(size);
         }
         mir::GlobalInit::Int(i) => {
-            data.define(Vec::from(i.to_le_bytes()).into_boxed_slice());
+            // The scalar's declared width truncates the word (the
+            // truncate-on-store rule holds in storage, too).
+            let w = init_width(types, g.ty);
+            data.define(trunc_le(&i.to_le_bytes(), w).into_boxed_slice());
         }
         mir::GlobalInit::Float(f) => {
-            data.define(Vec::from(f.to_le_bytes()).into_boxed_slice());
+            let w = init_width(types, g.ty);
+            data.define(trunc_le(&f.to_le_bytes(), w).into_boxed_slice());
         }
         mir::GlobalInit::Words(w) => {
-            let mut v = Vec::with_capacity(w.len() * 8);
+            // Each element serializes at the element's declared width
+            // (an array of `U8`/`I16`/… stores one word per element —
+            // never eight bytes per element).
+            let ew = init_width(types, g.ty);
+            let mut v = Vec::with_capacity(w.len() * ew);
             for c in w {
                 match c {
-                    mir::Const::Int(i) => v.extend_from_slice(&i.to_le_bytes()),
-                    mir::Const::Float(f) => v.extend_from_slice(&f.to_le_bytes()),
+                    mir::Const::Int(i) => v.extend_from_slice(&trunc_le(&i.to_le_bytes(), ew)),
+                    mir::Const::Float(f) => {
+                        v.extend_from_slice(&trunc_le(&f.to_le_bytes(), ew.max(8)))
+                    }
                 }
             }
             data.define(v.into_boxed_slice());
@@ -842,19 +883,36 @@ impl<'a> FnCoder<'a> {
                 let v = fb.ins().symbol_value(ptr_ty, gv);
                 self.define(instr, v);
             }
-            InstrKind::FuncAddr { fun } => {
-                let id = *self
-                    .declared
-                    .get(*fun)
-                    .ok_or(CodegenError::Unsupported("unknown function index"))?;
-                let f = &self.module.functions[*fun];
-                let sig = function_signature(
-                    f,
-                    &self.module.types,
-                    ptr_ty,
-                    self.config.default_call_conv,
-                );
-                let fref = self.declare_func_identity(fb, id, &sig, true);
+            InstrKind::FuncAddr { target } => {
+                // A function address: a module identity resolves
+                // through the declared function; an external symbol
+                // resolves through its declared identity (the embedder's
+                // symbol table resolves the name at link time — a
+                // function address is never a fabricated null).
+                let (id, sig, colocated) = match target {
+                    mir::CallTarget::Local(id) => {
+                        let idx = id.index() as usize;
+                        let fid = *self
+                            .declared
+                            .get(idx)
+                            .ok_or(CodegenError::Unsupported("unknown function index"))?;
+                        let f = &self.module.functions[idx];
+                        let sig = function_signature(
+                            f,
+                            &self.module.types,
+                            ptr_ty,
+                            self.config.default_call_conv,
+                        );
+                        (fid, sig, f.export)
+                    }
+                    mir::CallTarget::Extern(name, _) => {
+                        let e = self.externs.iter().find(|e| *e.name == **name).ok_or(
+                            CodegenError::Unsupported("function address of an undeclared extern"),
+                        )?;
+                        (e.id, e.sig.clone(), false)
+                    }
+                };
+                let fref = self.declare_func_identity(fb, id, &sig, colocated);
                 let v = fb.ins().func_addr(ptr_ty, fref);
                 self.define(instr, v);
             }
@@ -943,25 +1001,17 @@ impl<'a> FnCoder<'a> {
         args: &[(mir::Value, TyId)],
         sret: Option<&mir::Value>,
     ) -> Result<(), CodegenError> {
-        // The wire arguments in call order.
+        // The wire arguments in call order: the declared positions,
+        // then (for a variadic callee) the hidden (argc, argv) pair —
+        // one uniform shape for every target, so a symbol's address is
+        // callable through a pointer exactly as directly (the M3
+        // audit's F-02/F-04 wire convention).
         let mut cv_args: Vec<cranelift_codegen::ir::Value> = Vec::with_capacity(args.len() + 1);
-        if matches!(target, mir::CallTarget::Extern(_, true)) {
-            // The last two wire entries are the hidden (argc, argv).
-            if args.len() < 2 {
-                return Err(CodegenError::Unsupported(
-                    "variadic call without the (argc, argv) pair",
-                ));
-            }
-            let n = args.len();
-            cv_args.push(self.value(fb, args[n - 2].0)?);
-            cv_args.push(self.value(fb, args[n - 1].0)?);
-        } else {
-            if let Some(s) = sret {
-                cv_args.push(self.value(fb, *s)?);
-            }
-            for (a, _) in args {
-                cv_args.push(self.value(fb, *a)?);
-            }
+        if let Some(s) = sret {
+            cv_args.push(self.value(fb, *s)?);
+        }
+        for (a, _) in args {
+            cv_args.push(self.value(fb, *a)?);
         }
 
         // The callee identity and its single signature.
@@ -1102,8 +1152,33 @@ impl<'a> FnCoder<'a> {
                     .unwrap_or(I64);
                 fb.ins().bitcast(to, mflags(), v)
             }
-            ConvOp::FToS => fb.ins().fcvt_to_sint(I64, v),
-            ConvOp::FToU => fb.ins().fcvt_to_uint(I64, v),
+            ConvOp::FToS | ConvOp::FToU => {
+                // The x86-compatible trap-free conversion: an
+                // out-of-range (or NaN) input yields the **indefinite**
+                // value `INT64_MIN` instead of a machine trap — the
+                // reference's `cvttsd2si` semantics, reproduced
+                // identically on both verified ISAs (the M3 audit's
+                // F-20). Unsigned targets share the lane: the word model
+                // carries the same 64 bits `cvttsd2si` produces.
+                let neg_2p63 = fb.ins().f64const(-9.223372036854776e18);
+                let pos_2p63 = fb.ins().f64const(9.223372036854776e18);
+                let ge = fb.ins().fcmp(FloatCC::GreaterThanOrEqual, v, neg_2p63);
+                let lt = fb.ins().fcmp(FloatCC::LessThan, v, pos_2p63);
+                let in_range = fb.ins().band(ge, lt);
+                let minval = fb.ins().iconst(I64, i64::MIN);
+                let merge = fb.create_block();
+                let phi = fb.append_block_param(merge, I64);
+                let in_b = fb.create_block();
+                let out_b = fb.create_block();
+                fb.ins().brif(in_range, in_b, &[], out_b, &[]);
+                fb.switch_to_block(in_b);
+                let cvt = fb.ins().fcvt_to_sint(I64, v);
+                fb.ins().jump(merge, &[BlockArg::from(cvt)]);
+                fb.switch_to_block(out_b);
+                fb.ins().jump(merge, &[BlockArg::from(minval)]);
+                fb.switch_to_block(merge);
+                phi
+            }
             ConvOp::STof => fb.ins().fcvt_from_sint(F64, v),
             ConvOp::UTof => fb.ins().fcvt_from_uint(F64, v),
         };
@@ -1141,11 +1216,14 @@ impl<'a> FnCoder<'a> {
                 val,
                 cases,
                 default,
+                next,
             } => {
                 // The interval if-chain: the first inclusive `(lo, hi)`
                 // range containing the value wins; no match takes the
-                // default or executes the unreachable trap (the
-                // documented no-match semantics).
+                // default, or — with no default — resumes after the
+                // switch (the documented no-match semantics; the
+                // reference pre-fills its jump table with the resume
+                // label).
                 let v = self.value(fb, *val)?;
                 for &(lo, hi, block) in cases.iter() {
                     let lo_v = fb.ins().iconst(I64, lo);
@@ -1158,15 +1236,12 @@ impl<'a> FnCoder<'a> {
                     fb.ins().brif(within, target, &[], cont, &[]);
                     fb.switch_to_block(cont);
                 }
-                match default {
-                    Some(d) => {
-                        let db = self.block(d.index() as usize);
-                        fb.ins().jump(db, &[]);
-                    }
-                    None => {
-                        fb.ins().trap(unreachable_trap());
-                    }
-                }
+                let resume = match default {
+                    Some(d) => *d,
+                    None => *next,
+                };
+                let rb = self.block(resume.index() as usize);
+                fb.ins().jump(rb, &[]);
             }
         }
         Ok(())

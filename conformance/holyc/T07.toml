@@ -1,14 +1,15 @@
-# Deferred at M3: the parser does not yet accept a range in a `case`
-# item (`case 1..3:` — HC-D045 today); the float-literal half of the test is
-# covered elsewhere. Recorded gap, not faked.
 # T7 — minimal executable test (M3 exec lane): float literal + range case.
+# Active: the range case takes the verified three-dot spelling (the corpus
+# document's two-dot spelling is wrong versus the reference — TK_ELLIPSIS is
+# required; recorded in the fixture). `expect_stdout` is the deterministic
+# `%d` of the `i + f` word: the bit pattern of 1.0 (4607182418800017408).
 id = "T7"
 dialect = "holyC"
 kind = "exec"
 targets = ["any"]
 evidence = "source-derived"
-status = "deferred"
+status = "active"
 source = "fixtures/t07-float.hc"
 entry = "T7"
 expect_exit = 0
-expect_stdout = "f=2\nin range\nin range\nin range\n"
+expect_stdout = "f=4607182418800017408\nin range\nin range\nin range\n"

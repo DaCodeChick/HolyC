@@ -459,11 +459,23 @@ is *strengthened* by the reference's own host-interop mechanism: `_extern`/
 1. **Frame-pointer prologues everywhere** (documented reference frame layout;
    backs island RBP-relative access and `Caller(i)` FP-chain walks — §5.4,
    §7.3).
-2. **User-defined variadic `...` functions**: hidden `(argc, argv)`
-   argument-vector wire convention (F23). Platform C varargs rejected: zero
-   named parameters and an all-I64 `argv` do not map onto `va_arg`. Internal
-   to the compiler; asm/host interop *with variadic functions* is T-class
-   constrained.
+2. **User-defined variadic `...` functions**: the uniform hidden-variadic
+   wire convention (F23, refined by the M3 audit remediation): the declared
+   parameters ride their wire positions, then the hidden `(argc, argv)`
+   pair; `argc` counts every supplied argument and `argv` carries them all
+   (named positions included — the reference `AddNums(1,2,3)` → 6). The
+   convention is identical for user variadic functions, variadic externs,
+   and direct or indirect calls (the indirect ABI derives from the call
+   site's resolved function-pointer signature; a callee type that is not a
+   function pointer is a controlled HC-C015 diagnostic, never a guessed
+   wire). **Owner ruling**: a user-declared variadic *extern* call is
+   rejected (HC-C013) — the HolyC variadic convention is not the platform C
+   ABI, and a genuine C variadic call would have to pass the hidden
+   argc/argv pair the C callee does not understand; the embedder host
+   services (`Print`/`PutChars`) keep this documented convention. Platform
+   C varargs are rejected throughout: zero named parameters and an all-I64
+   `argv` do not map onto `va_arg`. asm/host interop *with variadic
+   functions* is T-class constrained.
 3. **Default args are materialized by the caller** — including non-trailing
    defaults and empty slots (`Test(,3);`, F23). The reference compiles each
    default as code invoked via `Call()` (`PrsVar.HC`:625–645); ours uses
@@ -472,12 +484,27 @@ is *strengthened* by the reference's own host-interop mechanism: `_extern`/
    deferred reflection).
 4. **Class values**: ≤ 8 bytes pass/return as scalar bit-cast; > 8 bytes via
    the platform convention (sret/memarg). Wire shape internal; HolyC
-   semantics unchanged.
-5. **Paren-less calls** (`Dir;` for no-arg/default-only functions, F23) are
-   grammar, resolved at call sites to full argument lists.
-6. **`&name` function addresses** are C function pointers (HC-FUN-18
+   semantics unchanged. Refinement (M3 audit remediation): a > 8-byte class
+   *argument* passes a pointer to the **caller's copy** — the callee's
+   writes never reach the caller's object (true value semantics; the MIR
+   materializes the copy frame and the pointer, verified end to end).
+5. **Single inheritance only** (HC-D015): both references hard-reject a
+   second base (`PrsStmt.HC` `PrsClass`: "Only one base class allowed at
+   this time at "; ZealOS identically). **Owner policy**: the restriction
+   is preserved — no multiple-inheritance path exists, is proposed, or is
+   planned; multilevel chains are supported by the single-base slot. If MI
+   were ever reconsidered it would be a non-standard, explicitly opt-in
+   extension requiring a new owner decision.
+6. **Paren-less calls** (`Dir;` for no-arg/default-only functions, F23) are
+   grammar, resolved at call sites to full argument lists. Scope (M3
+   remediation): the *statement* position is the call; a function name in
+   an argument position is an ordinary function **value** (its address),
+   consistent with the reference.
+7. **Self-hosting is future work**: no milestone deliverable depends on the
+   compiler compiling itself; recorded as a direction, not a claim.
+8. **`&name` function addresses** are C function pointers (HC-FUN-18
    declarator form).
-7. **Asm sees the compiler ABI (= C ABI)**: `CALL sym` inside islands follows
+9. **Asm sees the compiler ABI (= C ABI)**: `CALL sym` inside islands follows
    the same rules as compiled calls — internally consistent; divergence from
    the reference's internal ABI is documented (prebuilt TOSB/ZXE interop
    deferred, §8.3).

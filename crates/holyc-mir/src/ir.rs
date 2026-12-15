@@ -405,13 +405,16 @@ pub enum InstrKind {
         /// The global's index in the module.
         index: usize,
     },
-    /// The address of a module function (a function name used as a
-    /// value: function-pointer initialization and comparison).
-    /// Codegen materializes it through the target's function-address
-    /// mechanism.
+    /// The address of a function (a function name used as a value:
+    /// function-pointer initialization, comparison, and indirect
+    /// calls). Codegen materializes it through the target's
+    /// function-address mechanism: a module-local identity resolves
+    /// through the declared function; an external symbol resolves
+    /// through the declared extern's identity (the embedder's symbol
+    /// table resolves the name — never a fabricated null).
     FuncAddr {
-        /// The function's index in the module.
-        fun: usize,
+        /// The target: a module function or an external symbol.
+        target: CallTarget,
     },
     /// A function call.
     ///
@@ -430,7 +433,8 @@ pub enum InstrKind {
         sret: Option<Value>,
     },
     /// An indirect call through a function-pointer value (same wire
-    /// conventions as [`InstrKind::Call`]).
+    /// conventions as [`InstrKind::Call`], including the declared
+    /// parameter positions followed by the hidden variadic pair).
     IndirectCall {
         /// The callee value.
         fp: Value,
@@ -491,9 +495,10 @@ pub enum Term {
     /// A switch on a word value: the first `(lo, hi)` interval whose
     /// inclusive range contains the value jumps to its block; no match
     /// with a default jumps to the default; no match without a default
-    /// resumes after the switch (the documented no-match semantics —
-    /// HC-STM/roadmap F9). Intervals never overlap (the semantic pass
-    /// rejects duplicates).
+    /// jumps to `next` — the block resuming after the switch (the
+    /// documented no-match semantics — HC-STM/roadmap F9; the reference
+    /// pre-fills its jump table with the resume label). Intervals never
+    /// overlap (the semantic pass rejects duplicates).
     Switch {
         /// The switch value.
         val: Value,
@@ -501,6 +506,8 @@ pub enum Term {
         cases: Vec<(i64, i64, BlockId)>,
         /// The `default:` target, if any.
         default: Option<BlockId>,
+        /// The resume block: the no-match-without-default target.
+        next: BlockId,
     },
 }
 
@@ -629,6 +636,30 @@ pub struct ExternRef {
     pub span: Span,
 }
 
+/// A bodyless (external) function declaration: the wire signature the
+/// codegen declares for the symbol, and the identity a function address
+/// (`FuncAddr`) materializes through.
+///
+/// The declared parameter types are the *wire* types (arrays decayed,
+/// big classes pointer-to-copy); a variadic declaration carries the
+/// documented host convention — the hidden `(argc, argv)` pair shape
+/// for the embedder host services (a user-declared variadic extern is
+/// rejected at lowering, never declared through this lane).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternFnDecl {
+    /// The symbol name the embedder resolves.
+    pub name: Box<str>,
+    /// The wire parameter types (hidden sret and variadic pair
+    /// included when the convention demands them).
+    pub params: Vec<TyId>,
+    /// The return type (void for a hidden-sret return).
+    pub ret: TyId,
+    /// Whether the declaration is the variadic host shape.
+    pub variadic: bool,
+    /// The declaration's source span.
+    pub span: Span,
+}
+
 /// The MIR module: the complete lowering product.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Module {
@@ -645,6 +676,10 @@ pub struct Module {
     pub globals_by_name: HashMap<Box<str>, usize>,
     /// The unresolved-external table.
     pub externs: Vec<ExternRef>,
+    /// The bodyless function declarations (wire signatures): the
+    /// codegen declares every one, and function addresses resolve
+    /// through them.
+    pub extern_fns: Vec<ExternFnDecl>,
     /// The synthetic top-level initialization function (F19), if the
     /// unit has top-level statements. The driver executes it after
     /// successful compilation.
@@ -662,6 +697,7 @@ impl Module {
             globals: Vec::new(),
             globals_by_name: HashMap::new(),
             externs: Vec::new(),
+            extern_fns: Vec::new(),
             init: None,
         }
     }

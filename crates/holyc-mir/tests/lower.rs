@@ -372,3 +372,90 @@ fn unresolvable_global_initializer_diagnosed() {
         "HC-C010 must fire on a call-shaped global initializer: {ds:?}"
     );
 }
+
+/// The identity reference for the M3 audit-remediation conditions:
+/// `DiagId::VariadicExternAbi` (HC-C013), `DiagId::VariadicArgOverflow`
+/// (HC-C014), `DiagId::IndirectCallSignature` (HC-C015), and
+/// `DiagId::LoweringUnresolved` (HC-C012) are asserted below.
+const _MATRIX_ANCHOR_C01X: &str = "HC-C012 HC-C013 HC-C014 HC-C015";
+
+/// HC-C013 (`DiagId::VariadicExternAbi`): a call to a user-declared
+/// variadic external function is explicitly rejected — the platform C
+/// variadic ABI is not materialized, and the hidden host shape is never
+/// passed to a C binding (owner ruling).
+#[test]
+fn variadic_extern_call_is_rejected() {
+    let src = "
+        extern I64i CVar(...);
+        I64i x;
+        I64i R()
+        {
+            x = CVar(1, 2);
+            return x;
+        }
+    ";
+    let ds = ids(src);
+    assert!(
+        ds.contains(&DiagId::VariadicExternAbi),
+        "HC-C013 must fire on a user variadic extern call: {ds:?}"
+    );
+}
+
+/// HC-C014 (`DiagId::VariadicArgOverflow`): a variadic call supplying
+/// more arguments than the hidden argv vector's capacity is diagnosed —
+/// the generated code never overflows the frame slot.
+#[test]
+fn variadic_argument_overflow_is_rejected() {
+    let args = vec!["1"; holyc_mir::lower::VARIADIC_ARGV_DIM as usize + 1];
+    let src = format!("I64i R() {{ PutChars({}); return 0; }}", args.join(","));
+    let ds = ids(&src);
+    assert!(
+        ds.contains(&DiagId::VariadicArgOverflow),
+        "HC-C014 must fire above the argv capacity: {ds:?}"
+    );
+}
+
+/// HC-C015 (`DiagId::IndirectCallSignature`): an indirect call whose
+/// callee type does not resolve to a plain function-pointer signature
+/// is rejected — the ABI is never guessed.
+#[test]
+fn indirect_call_without_signature_is_rejected() {
+    // A double-star function pointer: sema resolves the call, but the
+    // wire ABI is not derivable at one pointer level.
+    let src = "
+        I64i R()
+        {
+            I64i (**fp)(I64i);
+            return fp(1);
+        }
+    ";
+    let ds = ids(src);
+    assert!(
+        ds.contains(&DiagId::IndirectCallSignature),
+        "HC-C015 must fire on a non-derivable indirect callee: {ds:?}"
+    );
+}
+
+/// HC-C012 (`DiagId::LoweringUnresolved`): a value-position use with no
+/// resolvable value (a class name where a value is demanded) is a
+/// controlled failure in every profile — never a silent zero.
+#[test]
+fn unresolved_value_position_is_controlled() {
+    let src = "
+        class C
+        {
+            I64i a;
+        };
+        I64i x;
+        I64i R()
+        {
+            x = C;
+            return x;
+        }
+    ";
+    let ds = ids(src);
+    assert!(
+        ds.contains(&DiagId::LoweringUnresolved),
+        "HC-C012 must fire on the unresolvable value use: {ds:?}"
+    );
+}

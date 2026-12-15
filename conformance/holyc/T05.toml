@@ -1,6 +1,10 @@
-# Deferred at M3: sema does not yet implement the scalar sub-integer
-# union view (`q.i16[2]` on an I64i — HC-D006 today); the corpus test needs
-# it (HC-TYP-05). Recorded gap, not faked.
+# Justified deferral (M3 audit disposition): the corpus test needs the
+# scalar sub-integer UNION view (`q.i16[2]` on an I64i — HC-TYP-05). In the
+# reference, scalars carry an embedder-declared union class view; in this
+# implementation `I64i` and friends are builtin scalars without that view, so
+# sema member resolution rejects `q.i16` (HC-D006 today) and the gap is a
+# frontend capability question, not an execution gap. Recorded as a frontend
+# capability gap for a later milestone — a recorded gap, not faked.
 # T5 — minimal executable test (M3 exec lane): sub-integer union access (LE).
 id = "T5"
 dialect = "holyC"

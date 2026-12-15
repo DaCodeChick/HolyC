@@ -64,9 +64,10 @@ impl Const {
 }
 
 /// Folds one binary operator on two integer constants (wrapping 64-bit
-/// semantics). Returns `None` for division/modulo by zero and shift
-/// counts outside 0..=63 (shift-count masking is an instruction-set
-/// fact; sema does not assume it).
+/// semantics). Returns `None` for division/modulo by zero. Shift counts
+/// fold with the machine mask (the low six bits): the constant lane and
+/// the runtime lane agree by construction — the reference compiler's own
+/// constant folder applies its masked machine shift (`OptPass012.HC`).
 #[must_use]
 pub fn fold_int_bin(op: BinOp, a: i64, b: i64) -> Option<i64> {
     let r = match op {
@@ -88,9 +89,8 @@ pub fn fold_int_bin(op: BinOp, a: i64, b: i64) -> Option<i64> {
         BinOp::BitAnd => a & b,
         BinOp::Or => a | b,
         BinOp::Xor => a ^ b,
-        BinOp::Shl if (0..=63).contains(&b) => a.wrapping_shl(b.unsigned_abs() as u32),
-        BinOp::Shr if (0..=63).contains(&b) => a.wrapping_shr(b.unsigned_abs() as u32),
-        BinOp::Shl | BinOp::Shr => return None,
+        BinOp::Shl => a.wrapping_shl((b as u64 & 63) as u32),
+        BinOp::Shr => a.wrapping_shr((b as u64 & 63) as u32),
         BinOp::Pow => {
             // Integer power: only small non-negative exponents fold; the
             // operator is right-associative float-first in the language.
@@ -113,7 +113,10 @@ pub fn fold_int_bin(op: BinOp, a: i64, b: i64) -> Option<i64> {
         BinOp::GreaterEqu => i64::from(a >= b),
         BinOp::AndAnd => i64::from(a != 0 && b != 0),
         BinOp::OrOr => i64::from(a != 0 || b != 0),
-        BinOp::XorXor => i64::from((a == 0) == (b == 0)),
+        // The XOR of the operands' truth bits (the reference runtime
+        // lane, `BackB.HC` `ICXorXor`) — coherent with the runtime's
+        // logical `^^`.
+        BinOp::XorXor => i64::from((a != 0) ^ (b != 0)),
     };
     Some(r)
 }

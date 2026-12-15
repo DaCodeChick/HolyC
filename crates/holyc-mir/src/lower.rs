@@ -80,9 +80,9 @@ use holyc_frontend::sema::{
 use crate::build::{FnBuilder, register_function};
 use crate::const_eval::{self, Outcome};
 use crate::ir::{
-    BlockId, CallTarget, CmpKind, CmpOp, Const, ConvOp, ExternRef, FlagOp, FloatBinOp, FuncId,
-    Global, GlobalInit, InstrKind, IntBinOp, Module, Param as MirParam, PtrBinOp, StorageSlot,
-    Term, Value,
+    BlockId, CallTarget, CmpKind, CmpOp, Const, ConvOp, ExternFnDecl, ExternRef, FlagOp,
+    FloatBinOp, FuncId, Global, GlobalInit, InstrKind, IntBinOp, Module, Param as MirParam,
+    PtrBinOp, StorageSlot, Term, Value,
 };
 use crate::ty::{MirType, TyId, from_semantic};
 
@@ -275,12 +275,17 @@ impl<'a, 'm> Cx<'a, 'm> {
         }
     }
 
-    /// The 64-bit word MIR type carrying a semantic type's values
-    /// (signedness-driven integer word, `f64`, or the pointer's own
-    /// type at use sites).
+    /// The 64-bit word MIR type carrying a semantic type's values:
+    /// `f64` for floats, the pointer's own MIR type for pointers (the
+    /// one consistent pointer representation — pointer registers stay
+    /// in the pointer domain), and the signedness-driven 64-bit integer
+    /// word otherwise.
     fn word_ty(&mut self, ty: TypeId) -> TyId {
         if self.is_float(ty) {
             self.module.types.intern(MirType::F64)
+        } else if let TypeDef::Ptr(p) = *self.store().get(ty) {
+            let pointee = self.mir_ty(p);
+            self.mir_ptr_mir(pointee)
         } else {
             let signed = self.is_signed(ty);
             self.module.types.intern(MirType::Int { bits: 64, signed })
@@ -288,7 +293,10 @@ impl<'a, 'm> Cx<'a, 'm> {
     }
 
     /// The wire MIR type of a parameter/argument position: arrays
-    /// decay to element pointers; everything else maps directly.
+    /// decay to element pointers; big classes pass as a pointer to the
+    /// caller's copy (architecture §8.1 rule 4 — true value semantics:
+    /// the caller materializes the copy and the callee works through
+    /// the pointer); everything else maps directly.
     fn wire_ty(&mut self, ty: TypeId, span: Span) -> TyId {
         if self.is_array(ty) {
             let elem = match self.store().get(ty) {
@@ -297,6 +305,10 @@ impl<'a, 'm> Cx<'a, 'm> {
             };
             let e = self.mir_ty_or_diag(elem, span);
             return self.mir_ptr(e);
+        }
+        if self.is_big_class(ty) {
+            let m = self.mir_ty(ty);
+            return self.mir_ptr(m);
         }
         self.mir_ty_or_diag(ty, span)
     }
@@ -358,6 +370,14 @@ impl<'a, 'm> Cx<'a, 'm> {
             span,
             vec![Arg::Text("constant expression".to_string())],
         );
+    }
+
+    /// Reports a lowering-internal resolution miss (a missing semantic
+    /// resolution or a broken internal invariant): a controlled failure
+    /// in every build profile — the build fails on this diagnostic and
+    /// the placeholder value never reaches a successful build.
+    fn unresolved_operand(&mut self, span: Span) {
+        self.diag(DiagId::LoweringUnresolved, span, Vec::new());
     }
 }
 
@@ -421,6 +441,60 @@ fn lower_module(cx: &mut Cx<'_, '_>) {
             name: e.name.clone(),
             written: e.name.clone(),
             span: e.span,
+        });
+    }
+
+    // 3b. Bodyless function declarations: one wire signature per
+    //     symbol, shared by call sites and function addresses (a
+    //     function's address resolves through the declared identity —
+    //     never a fabricated null). The facts are copied up front:
+    //     the analysis borrow and the module mutation never overlap.
+    let extfns: Vec<ExternFnFacts> = cx
+        .analysis
+        .functions()
+        .iter()
+        .filter(|f| !f.has_body)
+        .map(|f| {
+            let params: Vec<TypeId> = f.params.iter().map(|p| p.ty).collect();
+            (f.name.clone(), f.span, f.ret, f.variadic, params)
+        })
+        .collect();
+    for (name, span, ret_sem, variadic, param_tys) in extfns {
+        if cx.module.extern_fns.iter().any(|e| *e.name == *name) {
+            continue; // a repeated declaration: the first declares the symbol
+        }
+        let mut params: Vec<TyId> = Vec::with_capacity(param_tys.len() + 2);
+        let ret_big = cx.is_big_class(ret_sem);
+        if ret_big {
+            // Hidden leading sret pointer (>8-byte class return).
+            let pointee = cx.mir_ty(ret_sem);
+            params.push(cx.mir_ptr(pointee));
+        }
+        for pt in param_tys {
+            let t = cx.wire_ty(pt, span);
+            params.push(t);
+        }
+        if variadic {
+            // The uniform variadic wire: the declared parameters ride
+            // in their positions, then the hidden (argc, argv) pair
+            // (the vector carries every argument, named positions
+            // included).
+            let i64t = ty_i64(&mut cx.module.types);
+            let i64ptr = cx.mir_ptr(i64t);
+            params.push(i64t);
+            params.push(i64ptr);
+        }
+        let ret = if !ret_big {
+            cx.mir_ty(ret_sem)
+        } else {
+            cx.module.types.intern(MirType::Void)
+        };
+        cx.module.extern_fns.push(ExternFnDecl {
+            name,
+            params,
+            ret,
+            variadic,
+            span,
         });
     }
 
@@ -590,6 +664,11 @@ fn param_value_shape(cx: &Cx<'_, '_>, ty: TypeId) -> bool {
     cx.is_array(ty) || cx.is_big_class(ty)
 }
 
+/// The copied-up-front facts of one bodyless declaration (name, span,
+/// semantic return, variadic marker, declared parameter types) — the
+/// extern-declaration input tuple.
+type ExternFnFacts = (Box<str>, Span, TypeId, bool, Vec<TypeId>);
+
 /// Per-function lowering state.
 struct FL<'m> {
     /// The builder.
@@ -675,10 +754,13 @@ fn lower_function(cx: &mut Cx<'_, '_>, fun: usize, id: FuncId) -> MirFunction {
             ty,
         });
     }
-    let param_count = params.len();
-    if variadic {
+    // The hidden variadic pair's wire positions: captured *before* the
+    // push (the pair lands exactly after the declared parameters — the
+    // M3 audit's underflow source was deriving them after the fact).
+    let variadic_positions = if variadic {
         let i64t = ty_i64(&mut cx.module.types);
         let i64ptr = cx.mir_ptr(i64t);
+        let (argc_pos, argv_pos) = (params.len() as u32, params.len() as u32 + 1);
         params.push(MirParam {
             name: "argc".into(),
             ty: i64t,
@@ -687,7 +769,10 @@ fn lower_function(cx: &mut Cx<'_, '_>, fun: usize, id: FuncId) -> MirFunction {
             name: "argv".into(),
             ty: i64ptr,
         });
-    }
+        Some((argc_pos, argv_pos))
+    } else {
+        None
+    };
 
     let export = !matches!(linkage, Linkage::Static);
     let decl_fifo: std::collections::VecDeque<SymId> = cx
@@ -742,14 +827,15 @@ fn lower_function(cx: &mut Cx<'_, '_>, fun: usize, id: FuncId) -> MirFunction {
         fl.param_slots.insert(sym, (wire_pos as u32, shape));
         wire_pos += 1;
     }
-    if variadic {
-        let argc_pos = (param_count - 2) as u32;
-        let argv_pos = (param_count - 1) as u32;
-        if let Some(&sym) = di.get(di_cur) {
-            di_cur += 1;
+    if let Some((argc_pos, argv_pos)) = variadic_positions {
+        // The synthesized pair's symbols follow the named parameters
+        // in the declaration record (a body may reference neither).
+        let mut k = di_cur;
+        if let Some(&sym) = di.get(k) {
             fl.param_slots.insert(sym, (argc_pos, false));
+            k += 1;
         }
-        if let Some(&sym) = di.get(di_cur) {
+        if let Some(&sym) = di.get(k) {
             fl.param_slots.insert(sym, (argv_pos, true));
         }
     }
@@ -947,11 +1033,17 @@ impl<'m> FL<'m> {
 
     /// Lowers a statement block.
     fn lower_block(&mut self, cx: &mut Cx<'_, '_>, b: &Block) {
-        for s in &b.stmts {
+        self.lower_stmt_seq(cx, &b.stmts);
+    }
+
+    /// Lowers a sequence of statements in the current block. Statements
+    /// after an unconditional transfer are dead: declarations still pop
+    /// the alignment queue (the storage was pre-allocated in the
+    /// prologue) but emit nothing — an initializer store must never
+    /// land ahead of the block's terminator (the M3 audit's O-1).
+    fn lower_stmt_seq(&mut self, cx: &mut Cx<'_, '_>, stmts: &[Stmt]) {
+        for s in stmts {
             if self.b.is_sealed(self.b.cur_block()) {
-                // Dead code after an unconditional transfer: storage
-                // declarations still take effect (the deterministic
-                // storage model), executable statements do not run.
                 if let Stmt::VarDecl(p) = s {
                     self.declare(cx, p);
                 }
@@ -1253,14 +1345,21 @@ impl<'m> FL<'m> {
                 Lab::Code => {}
             }
         }
+        // No match without a default resumes after the switch (the
+        // documented no-match semantics — the reference pre-fills its
+        // jump table with the resume label).
         self.b.terminate(Term::Switch {
             val,
             cases,
             default,
+            next: exit,
         });
 
-        // Lower each item's statements; fall through to the next block
-        // (or the exit after the last).
+        // Lower each item's statements **by reference** — the semantic
+        // table is keyed by the analysis's expression identities, so a
+        // cloned statement tree would lose every resolution (the M3
+        // audit's F-06). Fall through to the next block (or the exit
+        // after the last).
         self.breaks.push(exit);
         for (i, item) in sw.items.iter().enumerate() {
             let bid = blocks[i];
@@ -1273,11 +1372,7 @@ impl<'m> FL<'m> {
                 | SwitchItem::Start { stmts, .. } => stmts,
                 SwitchItem::End { .. } => &[],
             };
-            let body = ast::Block {
-                stmts: stmts.to_vec(),
-                span: sw.span,
-            };
-            self.lower_block(cx, &body);
+            self.lower_stmt_seq(cx, stmts);
             if !self.b.is_sealed(self.b.cur_block()) {
                 let next = blocks.get(i + 1).copied().unwrap_or(exit);
                 self.b.terminate(Term::Jump(next));
@@ -1314,8 +1409,22 @@ impl<'m> FL<'m> {
             // Misalignment is an internal invariant violation; sema and
             // the walk visit the same declarations in the same order.
             debug_assert!(false, "declaration/symbol misalignment");
+            cx.diag(
+                DiagId::LoweringUnresolved,
+                p.name
+                    .as_ref()
+                    .map(|i| i.span)
+                    .unwrap_or_else(synthetic_span),
+                Vec::new(),
+            );
             return;
         };
+        // A declaration in a sealed (unreachable) block keeps the
+        // alignment queue advancing but emits nothing: its initializer
+        // must not execute ahead of the block's terminator.
+        if self.b.is_sealed(self.b.cur_block()) {
+            return;
+        }
         let is_static = matches!(
             cx.analysis.symbol(sym),
             Some(holyc_frontend::sema::Symbol::Var(v)) if v.static_
@@ -1525,8 +1634,11 @@ impl<'m> FL<'m> {
     fn eval(&mut self, cx: &mut Cx<'_, '_>, e: &Expr) -> Value {
         let Some(s) = cx.sem(e) else {
             // Every parser-produced expression is analyzed; a miss is
-            // an internal invariant violation, not a language state.
+            // an internal invariant violation, not a language state —
+            // a controlled failure in every profile (never a silent
+            // zero in release).
             debug_assert!(false, "expression without semantic resolution");
+            cx.unresolved_operand(span_of(e).unwrap_or_else(synthetic_span));
             return Value::Const(Const::Int(0));
         };
         match e {
@@ -1543,39 +1655,54 @@ impl<'m> FL<'m> {
                 Some(ResolvedIdent::Var(sym)) => self.eval_var(cx, sym, s.ty),
                 Some(ResolvedIdent::FloatConst) => match s.konst {
                     Some(SemConst::Float(f)) => Value::Const(Const::Float(f)),
-                    _ => Value::Const(Const::Int(0)),
+                    _ => {
+                        cx.unresolved_operand(span_of(e).unwrap_or_else(synthetic_span));
+                        Value::Const(Const::Int(0))
+                    }
                 },
-                // A function name in value position: the function's
+                // A function name: the paren-less call when sema
+                // resolved a call shape for the statement (F23 —
+                // `Dir;` calls `Dir`), otherwise the function's
                 // address (the function-pointer wire).
                 Some(ResolvedIdent::Fun(fun)) => {
+                    let f_name = cx.analysis.functions()[fun].name.clone();
+                    if let Some(holyc_frontend::sema::CallSem {
+                        target: holyc_frontend::sema::CallTarget::Function(t),
+                        defaulted,
+                    }) = s.call
+                    {
+                        return self.eval_named_call(
+                            cx,
+                            t,
+                            &[],
+                            defaulted,
+                            span_of(e).unwrap_or_else(synthetic_span),
+                        );
+                    }
+                    let _ = &f_name;
                     // sema indexes its own function table (host
                     // services included); the MIR table holds bodies
                     // only, so the identity maps through the name.
-                    let f = &cx.analysis.functions()[fun];
-                    let id = cx.func_ids.get(&f.name).copied();
-                    match id {
-                        Some(id) => {
-                            let void = cx.module.types.intern(MirType::Void);
-                            let ptr = cx.mir_ptr_mir(void);
-                            self.b.emit1(
-                                synthetic_span(),
-                                ptr,
-                                InstrKind::FuncAddr {
-                                    fun: id.index() as usize,
-                                },
-                            )
-                        }
-                        // Bodyless target: sema diagnosed the uses that
-                        // require an address; the placeholder keeps
-                        // lowering total.
-                        None => Value::Const(Const::Int(0)),
-                    }
+                    let id = cx.func_ids.get(&*f_name).copied();
+                    let void = cx.module.types.intern(MirType::Void);
+                    let ptr = cx.mir_ptr_mir(void);
+                    let target = match id {
+                        Some(id) => CallTarget::Local(id),
+                        // Bodyless target (extern/import): the
+                        // declared external symbol — the embedder's
+                        // symbol table resolves it. A function
+                        // address is never a fabricated null.
+                        None => CallTarget::Extern(f_name, false),
+                    };
+                    self.b
+                        .emit1(synthetic_span(), ptr, InstrKind::FuncAddr { target })
                 }
-                // A class name in value position: sema types it
-                // `Error` (a diagnosed use); the placeholder keeps
-                // lowering total.
+                // A class or intrinsic name in value position: sema
+                // types the use `Error` (diagnosed); the placeholder
+                // keeps lowering total and the diagnostic fails it.
                 _ => {
                     let _ = id;
+                    cx.unresolved_operand(span_of(e).unwrap_or_else(synthetic_span));
                     Value::Const(Const::Int(0))
                 }
             },
@@ -1594,7 +1721,10 @@ impl<'m> FL<'m> {
             }
             Expr::Defined { .. } => match s.konst {
                 Some(SemConst::Int(n)) => Value::Const(Const::Int(n)),
-                _ => Value::Const(Const::Int(0)),
+                _ => {
+                    cx.unresolved_operand(span_of(e).unwrap_or_else(synthetic_span));
+                    Value::Const(Const::Int(0))
+                }
             },
             Expr::SizeOf { .. } | Expr::Offset { .. } => match cx.const_of(e) {
                 Some(Const::Int(n)) => Value::Const(Const::Int(n)),
@@ -1610,7 +1740,9 @@ impl<'m> FL<'m> {
             Expr::Assign {
                 op, target, value, ..
             } => self.eval_assign(cx, *op, target, value),
-            Expr::Call { callee, args, .. } => self.eval_call(cx, callee, args, &s),
+            Expr::Call {
+                span, callee, args, ..
+            } => self.eval_call(cx, callee, args, &s, *span),
             Expr::ImplicitCall { fmt, args, .. } => {
                 // sema resolved the implicit target (Print or
                 // PutChars): the format is the first argument; the call
@@ -1619,7 +1751,7 @@ impl<'m> FL<'m> {
                 for a in args {
                     all.push(a.expr.as_ref());
                 }
-                self.eval_call_args(cx, &s, &all)
+                self.eval_call_args(cx, &s, &all, span_of(e).unwrap_or_else(synthetic_span))
             }
             Expr::Index { base, index, .. } => {
                 let addr = self.index_addr(cx, base, index, &s);
@@ -1633,12 +1765,18 @@ impl<'m> FL<'m> {
             Expr::Member { base, name, .. } => {
                 let m = match s.member {
                     Some(m) => m,
-                    None => return Value::Const(Const::Int(0)),
+                    None => {
+                        cx.unresolved_operand(span_of(e).unwrap_or_else(synthetic_span));
+                        return Value::Const(Const::Int(0));
+                    }
                 };
                 let addr = self.member_addr(cx, base, m.class, m.member);
                 let mem_ty = match self.member_type(cx, m.class, m.member) {
                     Some(t) => t,
-                    None => return Value::Const(Const::Int(0)),
+                    None => {
+                        cx.unresolved_operand(span_of(e).unwrap_or_else(synthetic_span));
+                        return Value::Const(Const::Int(0));
+                    }
                 };
                 let _ = name;
                 self.load_at(cx, addr, mem_ty)
@@ -1654,6 +1792,7 @@ impl<'m> FL<'m> {
             Expr::InitList { .. } => {
                 // Initializer lists never appear as standalone
                 // expressions (declaration position only).
+                cx.unresolved_operand(span_of(e).unwrap_or_else(synthetic_span));
                 Value::Const(Const::Int(0))
             }
         }
@@ -1678,10 +1817,16 @@ impl<'m> FL<'m> {
     fn eval_var(&mut self, cx: &mut Cx<'_, '_>, sym: SymId, ty_sem: TypeId) -> Value {
         if let Some(g) = self.static_globals.get(&sym).copied() {
             let addr = self.global_addr(cx, g);
+            if cx.is_array(ty_sem) {
+                return addr; // decay: the global *is* the array storage
+            }
             return self.load_at(cx, addr, ty_sem);
         }
         if let Some(g) = cx.global_sym.get(&sym).copied() {
             let addr = self.global_addr(cx, g);
+            if cx.is_array(ty_sem) {
+                return addr; // decay: the global *is* the array storage
+            }
             return self.load_at(cx, addr, ty_sem);
         }
         if let Some((pos, shape)) = self.param_slots.get(&sym).copied() {
@@ -1707,12 +1852,19 @@ impl<'m> FL<'m> {
             );
         }
         if let Some(idx) = self.local_slots.get(&sym).copied() {
+            // Array-to-pointer decay: an array variable's value form
+            // is its element-0 address (the storage *is* the array);
+            // every other shape loads its word.
+            if cx.is_array(ty_sem) {
+                return self.local_addr(cx, idx);
+            }
             let addr = self.local_addr(cx, idx);
             return self.load_at(cx, addr, ty_sem);
         }
         // Unmapped symbol: internal invariant (every referenced local
-        // was pre-scanned).
+        // was pre-scanned) — a controlled failure in every profile.
         debug_assert!(false, "unmapped variable symbol");
+        cx.unresolved_operand(synthetic_span());
         Value::Const(Const::Int(0))
     }
 
@@ -1769,18 +1921,28 @@ impl<'m> FL<'m> {
             return self.local_addr(cx, idx);
         }
         debug_assert!(false, "unmapped variable symbol");
+        cx.unresolved_operand(synthetic_span());
         Value::Const(Const::Int(0))
     }
 
-    /// The object-address foundation for member/index bases: parameters
-    /// with pointer shapes contribute their pointer *value*; storages
-    /// contribute their address; other expressions evaluate (call
-    /// results of big classes are already the sret pointer).
+    /// The object-address foundation for member/index bases — the one
+    /// consistent rule: a base whose storage holds a *pointer* (a
+    /// pointer-typed variable, or an array/big-class parameter whose
+    /// wire slot carries the element pointer) contributes its pointer
+    /// **value**; array and object storages contribute their address
+    /// (an array's storage decays to its element-0 address); other
+    /// expressions evaluate (a big-class call result is already the
+    /// sret pointer).
     fn base_addr(&mut self, cx: &mut Cx<'_, '_>, base: &Expr) -> Value {
         if let Some(s) = cx.sem(base)
             && let Some(ResolvedIdent::Var(sym)) = s.ident
         {
             if self.param_slots.get(&sym).is_some_and(|&(_, shape)| shape) {
+                return self.eval(cx, base);
+            }
+            if matches!(cx.store().get(s.ty), TypeDef::Ptr(_)) {
+                // A pointer variable: the member/index goes through
+                // the pointer value, never the pointer's own storage.
                 return self.eval(cx, base);
             }
             return self.var_addr(cx, sym);
@@ -1971,9 +2133,14 @@ impl<'m> FL<'m> {
                 let inner = cx.pointee(s.ty);
                 self.load_at(cx, v, inner)
             }
-            UnOp::Addr => self
-                .address_of(cx, e)
-                .unwrap_or(Value::Const(Const::Int(0))),
+            UnOp::Addr => match self.address_of(cx, e) {
+                Some(a) => a,
+                None => {
+                    // sema diagnosed `NotAddressable`/`AddrOfExternFun`.
+                    cx.unresolved_operand(span_of(e).unwrap_or_else(synthetic_span));
+                    Value::Const(Const::Int(0))
+                }
+            },
             UnOp::PreInc => self.eval_incdec(cx, true, true, e),
             UnOp::PreDec => self.eval_incdec(cx, false, true, e),
         }
@@ -2035,26 +2202,33 @@ impl<'m> FL<'m> {
         let rs = cx.sem(rhs);
         let rv = self.eval(cx, rhs);
 
-        // Pointer arithmetic and difference.
-        let lhs_ptr = ls
-            .as_ref()
-            .is_some_and(|s| matches!(cx.store().get(s.ty), TypeDef::Ptr(_)));
-        let rhs_ptr = rs
-            .as_ref()
-            .is_some_and(|s| matches!(cx.store().get(s.ty), TypeDef::Ptr(_)));
+        // Pointer arithmetic and difference. An array-typed operand
+        // participates in its decayed form (the element-0 address), so
+        // it rides the pointer domain with its element stride (the M3
+        // audit's pointer-representation rule: an array's value form is
+        // its storage address).
+        let ptr_elem = |s: &Sem| -> Option<i64> {
+            let ty = cx.store().get(s.ty);
+            if matches!(ty, TypeDef::Ptr(_)) {
+                Some(cx.elem_size_semantic(cx.pointee(s.ty)))
+            } else if let TypeDef::Array { elem, .. } = ty {
+                Some(cx.elem_size_semantic(*elem))
+            } else {
+                None
+            }
+        };
+        let lhs_ptr = ls.as_ref().and_then(ptr_elem);
+        let rhs_ptr = rs.as_ref().and_then(ptr_elem);
         match (op, lhs_ptr, rhs_ptr) {
-            (BinOp::Add | BinOp::Sub, true, false) => {
-                let elem = ls.map_or(1, |s| cx.elem_size_semantic(cx.pointee(s.ty)));
+            (BinOp::Add | BinOp::Sub, Some(elem), None) => {
                 let off = self.scale(cx, rv, elem);
                 return self.ptr_bin_op(cx, op == BinOp::Add, lv, off);
             }
-            (BinOp::Add | BinOp::Sub, false, true) => {
-                let elem = rs.map_or(1, |s| cx.elem_size_semantic(cx.pointee(s.ty)));
+            (BinOp::Add | BinOp::Sub, None, Some(elem)) => {
                 let off = self.scale(cx, lv, elem);
                 return self.ptr_bin_op(cx, op == BinOp::Add, rv, off);
             }
-            (BinOp::Sub, true, true) => {
-                let elem = ls.map_or(1, |s| cx.elem_size_semantic(cx.pointee(s.ty)));
+            (BinOp::Sub, Some(elem), Some(_)) => {
                 let w = cx.module.types.intern(MirType::Int {
                     bits: 64,
                     signed: true,
@@ -2085,9 +2259,20 @@ impl<'m> FL<'m> {
             _ => None,
         };
         if let Some(cop) = cmp {
+            // Mixed integer/float comparison: the integer operand
+            // converts to the float domain first (the analyzer's result
+            // rule drives the domain).
+            let (lv, rv) = if float {
+                (
+                    self.as_f64(cx, lv, ls.as_ref().map(|s| s.ty)),
+                    self.as_f64(cx, rv, rs.as_ref().map(|s| s.ty)),
+                )
+            } else {
+                (lv, rv)
+            };
             let kind = if float {
                 CmpKind::Float
-            } else if lhs_ptr || rhs_ptr {
+            } else if lhs_ptr.is_some() || rhs_ptr.is_some() {
                 CmpKind::Ptr
             } else {
                 CmpKind::Int { signed }
@@ -2129,10 +2314,14 @@ impl<'m> FL<'m> {
                     rs.as_ref().is_none_or(|s| cx.is_signed(s.ty)),
                     CmpOp::Ne,
                 );
+                // Per-operator combination of the two truth bits:
+                // `&&` ANDs, `||` ORs, and `^^` is the logical XOR
+                // (the reference runtime lane — `BackB.HC` `ICXorXor`
+                // XORs the `!= 0` bits; the earlier XNOR form was the
+                // M3 audit's F-01).
                 let iop = match op {
                     BinOp::AndAnd => IntBinOp::And,
                     BinOp::OrOr => IntBinOp::Or,
-                    // XNOR of the truth bits: `1 ^ (lt ^ rt)`.
                     _ => IntBinOp::Xor,
                 };
                 let w = cx.module.types.intern(MirType::Int {
@@ -2149,10 +2338,6 @@ impl<'m> FL<'m> {
                         rhs: rt,
                     },
                 );
-                if op == BinOp::XorXor {
-                    // `t == 0` iff the truth bits agree.
-                    return self.zero_cmp(cx, t, false, true, CmpOp::Eq);
-                }
                 return t;
             }
             _ => {}
@@ -2173,8 +2358,22 @@ impl<'m> FL<'m> {
                 BinOp::Sub => FloatBinOp::Sub,
                 BinOp::Mul => FloatBinOp::Mul,
                 BinOp::Div => FloatBinOp::Div,
-                _ => return Value::Const(Const::Int(0)),
+                _ => {
+                    // The operator does not exist in the float domain
+                    // (e.g. `%` on floats): sema typed the expression
+                    // but the operation is inapplicable — a controlled
+                    // failure, never a silent zero.
+                    let sp = span_of(rhs).unwrap_or_else(synthetic_span);
+                    cx.unresolved_operand(sp);
+                    return Value::Const(Const::Int(0));
+                }
             };
+            // Mixed integer/float arithmetic: an integer operand
+            // converts to the float domain first (the analyzer's
+            // result-type rule puts the expression in the float
+            // domain; the value model carries 64-bit words).
+            let lv = self.as_f64(cx, lv, ls.as_ref().map(|s| s.ty));
+            let rv = self.as_f64(cx, rv, rs.as_ref().map(|s| s.ty));
             let f64t = cx.module.types.intern(MirType::F64);
             return self.b.emit1(
                 synthetic_span(),
@@ -2210,6 +2409,32 @@ impl<'m> FL<'m> {
                 rhs: rv,
             },
         )
+    }
+
+    /// Coerces one operand into the float domain: an integer constant
+    /// folds at compile time; an integer register converts with its
+    /// **own** declared signedness (not the result domain's); a float
+    /// value passes through unchanged.
+    fn as_f64(&mut self, cx: &mut Cx<'_, '_>, v: Value, ty: Option<TypeId>) -> Value {
+        match v {
+            Value::Const(Const::Int(i)) => Value::Const(Const::Float(i as f64)),
+            other => {
+                let signed = ty.is_none_or(|t| cx.is_signed(t));
+                let is_float = ty.is_some_and(|t| cx.is_float(t));
+                if is_float {
+                    return other;
+                }
+                let f64t = cx.module.types.intern(MirType::F64);
+                self.b.emit1(
+                    synthetic_span(),
+                    f64t,
+                    InstrKind::Conv {
+                        op: if signed { ConvOp::STof } else { ConvOp::UTof },
+                        val: other,
+                    },
+                )
+            }
+        }
     }
 
     /// Pointer ± displacement.
@@ -2587,6 +2812,10 @@ impl<'m> FL<'m> {
                 AssignOp::Div => FloatBinOp::Div,
                 _ => return rhs, // non-numeric compound form: diagnosed upstream
             };
+            // Mixed integer/float compound form: each operand enters
+            // the float domain through its own signedness.
+            let cur = self.as_f64(cx, cur, Some(target_ty));
+            let rhs = self.as_f64(cx, rhs, rhs_ty);
             let f64t = cx.module.types.intern(MirType::F64);
             return self.b.emit1(
                 synthetic_span(),
@@ -2625,9 +2854,10 @@ impl<'m> FL<'m> {
         )
     }
 
-    /// The semantic class name of a type for `lastclass` defaults
-    /// (stars stripped; `""` when the type is not class-shaped).
-    fn class_name_of(&self, cx: &Cx<'_, '_>, ty: TypeId) -> String {
+    /// The base type name with pointer stars stripped (the `lastclass`
+    /// convention): a class yields its class name, a builtin yields its
+    /// builtin name (`I64i`, `U8`, …), and unnamed shapes yield `""`.
+    fn base_type_name(&self, cx: &Cx<'_, '_>, ty: TypeId) -> String {
         let mut t = ty;
         let mut seen = 0;
         loop {
@@ -2644,6 +2874,11 @@ impl<'m> FL<'m> {
                         .map(|c| c.name.to_string())
                         .unwrap_or_default();
                 }
+                TypeDef::Builtin(i) => {
+                    return holyc_frontend::sema::BUILTIN_TYPES[*i as usize]
+                        .name
+                        .to_string();
+                }
                 _ => return String::new(),
             }
         }
@@ -2656,6 +2891,7 @@ impl<'m> FL<'m> {
         callee: &Expr,
         args: &[ast::Arg],
         s: &Sem,
+        call_span: Span,
     ) -> Value {
         let cs = match s.call.clone() {
             Some(c) => c,
@@ -2673,7 +2909,7 @@ impl<'m> FL<'m> {
             SemCallTarget::Intrinsic(i) => self.eval_intrinsic(cx, i, args, s),
             SemCallTarget::Function(fun) => {
                 let exprs: Vec<Option<&Expr>> = args.iter().map(|a| a.expr.as_ref()).collect();
-                self.eval_named_call(cx, fun, &exprs, cs.defaulted)
+                self.eval_named_call(cx, fun, &exprs, cs.defaulted, call_span)
             }
             SemCallTarget::Indirect => self.eval_indirect(cx, callee, args, s),
             SemCallTarget::Cast => {
@@ -2695,13 +2931,16 @@ impl<'m> FL<'m> {
         cx: &mut Cx<'_, '_>,
         s: &Sem,
         arg_exprs: &[Option<&Expr>],
+        call_span: Span,
     ) -> Value {
         let cs = match s.call.clone() {
             Some(c) => c,
             None => return Value::Const(Const::Int(0)),
         };
         match cs.target {
-            SemCallTarget::Function(fun) => self.eval_named_call(cx, fun, arg_exprs, cs.defaulted),
+            SemCallTarget::Function(fun) => {
+                self.eval_named_call(cx, fun, arg_exprs, cs.defaulted, call_span)
+            }
             _ => Value::Const(Const::Int(0)),
         }
     }
@@ -2713,6 +2952,7 @@ impl<'m> FL<'m> {
         fun: usize,
         arg_exprs: &[Option<&Expr>],
         defaulted: Vec<usize>,
+        call_span: Span,
     ) -> Value {
         // Copy the facts needed (the analysis is borrowed immutably for
         // the copy; the body then lowers with owned data only).
@@ -2741,52 +2981,86 @@ impl<'m> FL<'m> {
             None
         };
 
-        // Declared parameters, in order; defaults are materialized by
-        // the caller from the analysis's recorded defaults. Variadic
-        // extras beyond the declared parameters ride as additional
-        // arguments (the `...` position takes each argument's own
-        // shape — the caller materializes the whole vector below).
-        let total = f_params.len().max(arg_exprs.len());
-        let mut wire: Vec<(Value, TyId)> = Vec::with_capacity(total);
-        for j in 0..total {
-            let arg = arg_exprs.get(j).copied().flatten();
-            let span = span_of_expr(arg);
-            if let Some(p) = f_params.get(j) {
-                if let Some(a) = arg {
-                    // Both class shapes evaluate to their address form;
-                    // scalars evaluate to their word.
+        // The wire convention for a user variadic (the reference's
+        // observable semantics): the **declared** parameters ride the
+        // wire in their declared positions; every supplied argument —
+        // named positions and extras alike — rides the hidden argv
+        // vector, and `argc` counts all supplied arguments. Extras
+        // never ride the wire (the callee's signature has no room for
+        // them; the M3 audit's F-02 convention gap).
+        let supplied = arg_exprs.len();
+        // Evaluate the supplied arguments in source order (HC-EXP-16a:
+        // both operands and every argument always evaluate); the values
+        // feed the named wire positions and the argv vector alike.
+        let mut arg_vals: Vec<Option<Value>> = Vec::with_capacity(supplied);
+        let mut arg_tys: Vec<Option<TypeId>> = Vec::with_capacity(supplied);
+        for a in arg_exprs {
+            match a {
+                Some(a) => {
                     let v = self.eval(cx, a);
-                    let wt = cx.wire_ty(p.ty, span.unwrap_or_else(synthetic_span));
+                    arg_tys.push(cx.sem(a).map(|s| s.ty));
+                    arg_vals.push(Some(v));
+                }
+                None => {
+                    arg_tys.push(None);
+                    arg_vals.push(None);
+                }
+            }
+        }
+        // The previous *call-site* argument's type at parameter `j` —
+        // the `lastclass` source (the reference reads the previous
+        // argument's class, `PrsExp.HC`: an empty slot does not reset
+        // it).
+        let prev_ty_at =
+            |j: usize| -> Option<TypeId> { if j > 0 { *arg_tys.get(j - 1)? } else { None } };
+        // Declared parameters, in order; defaults are materialized by
+        // the caller from the analysis's recorded defaults.
+        let mut wire: Vec<(Value, TyId)> = Vec::with_capacity(f_params.len() + 2);
+        for j in 0..f_params.len() {
+            let p = &f_params[j];
+            let span =
+                span_of_expr(arg_exprs.get(j).copied().flatten()).unwrap_or_else(synthetic_span);
+            let wt = cx.wire_ty(p.ty, span);
+            match arg_vals.get(j).copied().flatten() {
+                Some(v) => {
+                    // A > 8-byte class argument passes a pointer to
+                    // the **caller's copy** (architecture §8.1 rule 4 —
+                    // true value semantics).
+                    let v = if cx.is_big_class(p.ty) {
+                        self.copy_to_caller_frame(cx, v, p.ty)
+                    } else {
+                        v
+                    };
                     wire.push((v, wt));
-                } else if defaulted.contains(&j) {
-                    let v = self.materialize_default(cx, &f_params, j);
-                    let wt = cx.wire_ty(p.ty, span.unwrap_or_else(synthetic_span));
+                }
+                None if defaulted.contains(&j) => {
+                    let v = self.materialize_default(cx, &f_params, j, prev_ty_at(j));
                     wire.push((v, wt));
-                } else {
+                }
+                None => {
                     // An omitted parameter with no recorded default:
                     // sema diagnosed the arity; a deterministic zero
                     // keeps the wire shape stable.
-                    let v = Value::Const(Const::Int(0));
-                    let wt = cx.wire_ty(p.ty, span.unwrap_or_else(synthetic_span));
-                    wire.push((v, wt));
+                    wire.push((Value::Const(Const::Int(0)), wt));
                 }
-            } else if let Some(a) = arg {
-                // A variadic extra: the argument's own declared shape
-                // (an unresolved argument type was diagnosed upstream;
-                // the i64 word keeps the wire shape stable).
-                let v = self.eval(cx, a);
-                let wt = match cx.sem(a) {
-                    Some(s) => cx.wire_ty(s.ty, span.unwrap_or_else(synthetic_span)),
-                    None => ty_i64(&mut cx.module.types),
-                };
-                wire.push((v, wt));
             }
         }
 
         // The hidden variadic pair: the caller materializes an argv word
-        // array holding **all** arguments in order (recorded M3
-        // convention), plus `argc`.
+        // array holding **all** arguments in order (the reference
+        // semantics: `argc` counts every supplied argument and
+        // `argv[i]` is the i-th one), plus `argc`.
         if f_variadic {
+            // The argv vector is a fixed-size frame slot: the supplied
+            // count is bounded, never overflowing into adjacent
+            // storage (the M3 audit's F-17).
+            if supplied > VARIADIC_ARGV_DIM as usize {
+                cx.diag(
+                    DiagId::VariadicArgOverflow,
+                    call_span,
+                    vec![Arg::Int(VARIADIC_ARGV_DIM)],
+                );
+            }
             let i64t = ty_i64(&mut cx.module.types);
             let arr = cx.module.types.intern(MirType::Array {
                 elem: i64t,
@@ -2796,9 +3070,12 @@ impl<'m> FL<'m> {
             self.b.add_local("$argv".into(), arr, synthetic_span());
             let argv_addr = self.local_addr(cx, argv_idx);
             self.argv_local = Some(argv_idx);
-            for (i, (v, _)) in wire.iter().enumerate() {
-                // Floats ride the vector as their bit pattern.
-                let v1 = self.float_bitcast(cx, *v, i64t);
+            for (i, v) in arg_vals.iter().enumerate().take(VARIADIC_ARGV_DIM as usize) {
+                // Every supplied argument rides the vector (an omitted
+                // slot contributes a zero word); floats and big-class
+                // values ride as their word/address forms.
+                let v = v.unwrap_or(Value::Const(Const::Int(0)));
+                let v1 = self.float_bitcast(cx, v, i64t);
                 let slot = self.ptr_add_const(cx, argv_addr, (i as i64) * 8);
                 self.b.emit(
                     synthetic_span(),
@@ -2809,7 +3086,7 @@ impl<'m> FL<'m> {
                     },
                 );
             }
-            wire.push((Value::Const(Const::Int(wire.len() as i64)), i64t));
+            wire.push((Value::Const(Const::Int(supplied as i64)), i64t));
             let i64ptr = cx.mir_ptr(i64t);
             wire.push((argv_addr, i64ptr));
         }
@@ -2825,6 +3102,21 @@ impl<'m> FL<'m> {
             _ => !cx.func_ids.contains_key(&*f_name),
         };
         let target = if extern_name {
+            // A user-declared variadic extern would have to ride the
+            // platform C variadic ABI — not materialized by this
+            // compiler (owner ruling: explicitly rejected, never passed
+            // the hidden host shape). The embedder host services
+            // (`Print`/`PutChars`) keep the documented host convention.
+            if f_variadic
+                && *f_name != *holyc_frontend::sema::IMPLICIT_PRINT
+                && *f_name != *holyc_frontend::sema::IMPLICIT_PUTCHARS
+            {
+                cx.diag(
+                    DiagId::VariadicExternAbi,
+                    call_span,
+                    vec![Arg::Text(f_name.to_string())],
+                );
+            }
             // Variadic extern calls pass only the (argc, argv) pair —
             // the host shim reads every argument from the vector.
             CallTarget::Extern(f_name.clone(), f_variadic)
@@ -2872,21 +3164,24 @@ impl<'m> FL<'m> {
     }
 
     /// A caller-frame default for parameter `j` (HC-TYP-16 `lastclass`
-    /// or a constant default expression).
+    /// or a constant default expression). `prev_arg_ty` is the previous
+    /// *call-site* argument's type when one was supplied.
     fn materialize_default(
         &mut self,
         cx: &mut Cx<'_, '_>,
         params: &[holyc_frontend::sema::FunParam<'_>],
         j: usize,
+        prev_arg_ty: Option<TypeId>,
     ) -> Value {
         let p = &params[j];
         if p.default_is_lastclass {
-            // The previous parameter's declared class name, as a string
-            // (the recorded fallback; the argument-list-shaped form is
-            // the corpus-observed shape where the two coincide).
-            let name = arg_prev_sem_ty(params, j)
-                .map(|t| self.class_name_of(cx, t))
-                .unwrap_or_default();
+            // The reference reads the previous *argument's* base type
+            // name (`PrsExp.HC`: `last_class` of the argument list, stars
+            // stripped); the declared previous parameter's type is the
+            // fallback when no previous argument was supplied at this
+            // call site (the M3 audit's F-18).
+            let ty = prev_arg_ty.or_else(|| arg_prev_sem_ty(params, j));
+            let name = ty.map(|t| self.base_type_name(cx, t)).unwrap_or_default();
             let g = cx.class_name_string(&name);
             return self.global_addr(cx, g);
         }
@@ -2901,6 +3196,27 @@ impl<'m> FL<'m> {
         Value::Const(Const::Int(0))
     }
 
+    /// Materializes a caller-frame copy of a big-class argument and
+    /// returns its address: the pointer-to-copy passing convention
+    /// (architecture §8.1 rule 4 — the callee mutates the caller's copy,
+    /// never the source object; true value semantics).
+    fn copy_to_caller_frame(&mut self, cx: &mut Cx<'_, '_>, src: Value, ty: TypeId) -> Value {
+        let mty = cx.mir_ty(ty);
+        let idx = self.b.func().locals.len() as u32;
+        self.b.add_local("$argcopy".into(), mty, synthetic_span());
+        let addr = self.local_addr(cx, idx);
+        let size = cx.sem_size(ty).unwrap_or(0);
+        self.b.emit(
+            synthetic_span(),
+            InstrKind::MemCpy {
+                dst: addr,
+                src,
+                size,
+            },
+        );
+        addr
+    }
+
     /// An indirect call through a function-pointer value. The wire
     /// conventions match [`Self::eval_named_call`] minus the hidden
     /// variadic pair (the callee's signature is opaque; a variadic
@@ -2913,37 +3229,133 @@ impl<'m> FL<'m> {
         _s: &Sem,
     ) -> Value {
         let fp = self.eval(cx, callee);
-        let mut wire: Vec<(Value, TyId)> = Vec::with_capacity(args.len());
+        // The ABI derives from the call site's **resolved** function
+        // pointer signature (the analysis records the pointee's return,
+        // parameters, and variadic marker): a > 8-byte class return is
+        // a hidden leading sret, big-class parameters are pointers to
+        // the caller's copies, and a variadic callee receives the
+        // hidden (argc, argv) pair — the same conventions as a named
+        // call. A callee type that is not a plain function pointer has
+        // no derivable ABI: a controlled diagnostic, never a guessed
+        // wire (the M3 audit's F-03/F-04).
+        let fp_sig = self.funptr_sig(cx, callee);
+        let (ret_sem, param_tys, variadic) = match &fp_sig {
+            Some((r, ps, v)) => (*r, ps.clone(), *v),
+            None => (_s.ty, Vec::new(), false),
+        };
+        // Hidden sret: a caller-frame buffer for a > 8-byte class return.
+        let sret = if cx.is_big_class(ret_sem) {
+            let ty = cx.mir_ty(ret_sem);
+            let idx = self.b.func().locals.len() as u32;
+            self.b.add_local("$sret".into(), ty, synthetic_span());
+            Some(self.local_addr(cx, idx))
+        } else {
+            None
+        };
+        // Evaluate the supplied arguments in source order; the values
+        // feed the named wire positions and the argv vector alike (the
+        // named variadic convention: declared parameters ride the wire,
+        // every supplied argument rides argv).
+        let supplied = args.len();
+        let mut arg_vals: Vec<Option<Value>> = Vec::with_capacity(supplied);
         for a in args {
             let Some(e) = a.expr.as_ref() else {
+                arg_vals.push(None);
                 continue;
             };
-            let Some(s) = cx.sem(e) else { continue };
-            let wt = cx.wire_ty(s.ty, span_of(e).unwrap_or_else(synthetic_span));
-            let v = self.eval(cx, e);
-            wire.push((v, wt));
+            let Some(_sem) = cx.sem(e) else {
+                // Every parser-produced argument is analyzed; a miss
+                // is an internal invariant violation.
+                cx.unresolved_operand(span_of(e).unwrap_or_else(synthetic_span));
+                arg_vals.push(None);
+                continue;
+            };
+            arg_vals.push(Some(self.eval(cx, e)));
         }
-        // The call's result: the declared type of the call expression
-        // (the callee's shape is opaque, but sema typed the site).
+        let mut wire: Vec<(Value, TyId)> = Vec::with_capacity(args.len());
+        let named = if fp_sig.is_some() {
+            param_tys.len()
+        } else {
+            supplied
+        };
+        for j in 0..named {
+            let Some(e) = args.get(j).and_then(|a| a.expr.as_ref()) else {
+                continue;
+            };
+            let Some(sem) = cx.sem(e) else { continue };
+            let span = span_of(e).unwrap_or_else(synthetic_span);
+            let v = arg_vals[j].unwrap_or(Value::Const(Const::Int(0)));
+            if fp_sig.is_some() {
+                // The declared parameter type drives the wire shape.
+                let pt = param_tys[j].ty;
+                let wt = cx.wire_ty(pt, span);
+                let v = if cx.is_big_class(pt) {
+                    self.copy_to_caller_frame(cx, v, pt)
+                } else {
+                    v
+                };
+                wire.push((v, wt));
+            } else {
+                // Opaque ABI (diagnosed): the argument's own shape.
+                let wt = cx.wire_ty(sem.ty, span);
+                wire.push((v, wt));
+            }
+        }
+        // The hidden variadic pair (bounded, like the named path).
+        if variadic {
+            if supplied > VARIADIC_ARGV_DIM as usize {
+                cx.diag(
+                    DiagId::VariadicArgOverflow,
+                    span_of(callee).unwrap_or_else(synthetic_span),
+                    vec![Arg::Int(VARIADIC_ARGV_DIM)],
+                );
+            }
+            let i64t = ty_i64(&mut cx.module.types);
+            let arr = cx.module.types.intern(MirType::Array {
+                elem: i64t,
+                count: VARIADIC_ARGV_DIM as u64,
+            });
+            let argv_idx = self.b.func().locals.len() as u32;
+            self.b.add_local("$argv".into(), arr, synthetic_span());
+            let argv_addr = self.local_addr(cx, argv_idx);
+            for (i, v) in arg_vals.iter().enumerate().take(VARIADIC_ARGV_DIM as usize) {
+                let v = v.unwrap_or(Value::Const(Const::Int(0)));
+                let v1 = self.float_bitcast(cx, v, i64t);
+                let slot = self.ptr_add_const(cx, argv_addr, (i as i64) * 8);
+                self.b.emit(
+                    synthetic_span(),
+                    InstrKind::Store {
+                        ptr: slot,
+                        val: v1,
+                        ty: i64t,
+                    },
+                );
+            }
+            wire.push((Value::Const(Const::Int(supplied as i64)), i64t));
+            let i64ptr = cx.mir_ptr(i64t);
+            wire.push((argv_addr, i64ptr));
+        }
+        // The call's result: the resolved signature's return when
+        // known, otherwise the call expression's declared type (the
+        // analyzer typed the site even when the ABI stayed opaque).
+        let res_ty_sem = if fp_sig.is_some() { ret_sem } else { _s.ty };
         let ret_void = matches!(
-            cx.store().get(_s.ty),
+            cx.store().get(res_ty_sem),
             TypeDef::Builtin(i) if holyc_frontend::sema::BUILTIN_TYPES[*i as usize].signedness
                 == holyc_frontend::sema::Signedness::NoValue
         );
-        let ret_big = cx.is_big_class(_s.ty);
-        if ret_void || ret_big {
-            // Void, and a big-class return (the hidden-sret lane is a
-            // recorded M3 limitation for opaque callees): no result
-            // register; the placeholder keeps lowering total.
+        if ret_void || sret.is_some() {
+            // Void, and a big-class return: no result register — the
+            // sret buffer *is* the result's value form.
             self.b.emit(
                 synthetic_span(),
                 InstrKind::IndirectCall {
                     fp,
                     args: wire,
-                    sret: None,
+                    sret,
                 },
             );
-            return Value::Const(Const::Int(0));
+            return sret.unwrap_or(Value::Const(Const::Int(0)));
         }
         let res_ty = cx.mir_ty(_s.ty);
         self.b.emit1(
@@ -2955,6 +3367,33 @@ impl<'m> FL<'m> {
                 sret: None,
             },
         )
+    }
+
+    /// The resolved function-pointer signature of an indirect-call
+    /// callee (return, parameters, variadic marker) when the callee's
+    /// type is a plain (single-level) function pointer; `None` — with
+    /// the controlled diagnostic — when no ABI is derivable.
+    fn funptr_sig(
+        &mut self,
+        cx: &mut Cx<'_, '_>,
+        callee: &Expr,
+    ) -> Option<(TypeId, Vec<holyc_frontend::sema::ParamType>, bool)> {
+        let s = cx.sem(callee)?;
+        if let TypeDef::FunPtr {
+            ret,
+            stars: 0,
+            params,
+            variadic,
+        } = cx.store().get(s.ty)
+        {
+            return Some((*ret, params.clone(), *variadic));
+        }
+        cx.diag(
+            DiagId::IndirectCallSignature,
+            span_of(callee).unwrap_or_else(synthetic_span),
+            Vec::new(),
+        );
+        None
     }
 
     /// A constant-arg intrinsic from the `_intern` family. The flag
@@ -3086,11 +3525,10 @@ impl<'m> FL<'m> {
     }
 }
 
-/// The previous parameter's declared type for `lastclass`
-/// materialization (the recorded fallback: the argument list's own
-/// expressions are not visible at the default materialization site;
-/// for the corpus-observed forms the declared type and the passed
-/// argument's class coincide).
+/// The previous parameter's declared type — the `lastclass` fallback
+/// when no previous *call-site argument* was supplied (the reference
+/// reads the argument's own class; the declared type only stands in for
+/// an empty slot at position 0 or a fully omitted argument list).
 fn arg_prev_sem_ty(params: &[holyc_frontend::sema::FunParam<'_>], j: usize) -> Option<TypeId> {
     j.checked_sub(1).map(|k| params[k].ty)
 }

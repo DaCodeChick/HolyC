@@ -237,18 +237,20 @@ fn arg_word(argv: *const i64, argc: i64, i: i64) -> i64 {
     }
 }
 
-/// `Print(format, ...)`: the minimal M3 formatter over the hidden
-/// `(argc, argv)` variadic wire. Supports `%d %i %u %x %X %f %s %c`
-/// and `%%`; anything else passes through literally. (Full BELL-format
-/// conformance is a later milestone — recorded.)
+/// `Print(format, ...)`: the minimal M3 formatter over the uniform
+/// variadic wire (declared format position, then the hidden
+/// `(argc, argv)` pair — the vector carries every argument, the format
+/// included). Supports `%d %i %u %x %X %f %s %c` and `%%`; anything
+/// else passes through literally. (Full BELL-format conformance is a
+/// later milestone — recorded.)
 ///
 /// # Safety
 ///
-/// The JIT calls this with the declared `(i64, ptr)` wire shape;
-/// `argv` must be a readable array of at least `argc` words (the
-/// caller-materialized vector guarantees it), and word 0 must be a
-/// readable NUL-terminated format string.
-unsafe extern "C" fn host_print(argc: i64, argv: *const i64) {
+/// The JIT calls this with the declared wire shape
+/// `(i64 fmt, i64 argc, ptr argv)`; `argv` must be a readable array of
+/// at least `argc` words (the caller-materialized vector guarantees
+/// it), and word 0 must be a readable NUL-terminated format string.
+unsafe extern "C" fn host_print(_format: i64, argc: i64, argv: *const i64) {
     if argc < 1 || argv.is_null() {
         return;
     }
@@ -346,14 +348,19 @@ unsafe extern "C" fn host_print(argc: i64, argv: *const i64) {
     });
 }
 
-/// `PutChars(...)`: emits the low byte of every argument word (the
-/// minimal M3 character service).
+/// `PutChars(...)`: expands every argument word into its little-endian
+/// byte sequence, stopping when the remaining word is zero — the
+/// documented multi-character behavior (`PutChars('Hello ')` prints
+/// `Hello `; a multi-char constant packs left-to-right, `Doc/HolyC.DD`
+/// / the reference `KeyDev.HC PutChars`: `while (ch) { put(ch&255);
+/// ch >>= 8; }`).
 ///
 /// # Safety
 ///
-/// Called with the declared `(i64, ptr)` wire shape; `argv` must be a
-/// readable array of at least `argc` words.
-unsafe extern "C" fn host_putchars(argc: i64, argv: *const i64) {
+/// Called with the uniform variadic wire shape `(i64, i64 argc, ptr
+/// argv)` — the declared first position is subsumed by the vector;
+/// `argv` must be a readable array of at least `argc` words.
+unsafe extern "C" fn host_putchars(_first: i64, argc: i64, argv: *const i64) {
     if argc < 1 || argv.is_null() {
         return;
     }
@@ -361,7 +368,11 @@ unsafe extern "C" fn host_putchars(argc: i64, argv: *const i64) {
         let mut guard = o.borrow_mut();
         let out = &mut *guard;
         for i in 0..argc {
-            out.push(arg_word(argv, argc, i) as u8);
+            let mut w = arg_word(argv, argc, i) as u64;
+            while w != 0 {
+                out.push(w as u8);
+                w >>= 8;
+            }
         }
     });
 }

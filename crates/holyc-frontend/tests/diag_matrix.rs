@@ -109,9 +109,12 @@ fn disposition(id: DiagId) -> Disposition {
         // -- Triggered by the M3 MIR-lowering suite -------------------------
         // The condition fires in the lowering pass (the frontend never
         // emits the T-class or the M3 const-eval condition itself).
-        DollarAddressConstrained | UnresolvedConstant => {
-            Disposition::Trigger(&["crates/holyc-mir/tests/lower.rs"])
-        }
+        DollarAddressConstrained
+        | UnresolvedConstant
+        | LoweringUnresolved
+        | VariadicExternAbi
+        | VariadicArgOverflow
+        | IndirectCallSignature => Disposition::Trigger(&["crates/holyc-mir/tests/lower.rs"]),
         // -- Deferred: no emitter in any current scope ---------------------
         OrgInFunAsm
         | MultipleOrg

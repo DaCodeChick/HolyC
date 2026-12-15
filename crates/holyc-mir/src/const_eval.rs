@@ -312,9 +312,12 @@ impl Engine<'_> {
                 BinOp::BitAnd => a & b,
                 BinOp::Or => a | b,
                 BinOp::Xor => a ^ b,
-                BinOp::Shl | BinOp::Shr if !(0..=63).contains(&b) => return None,
-                BinOp::Shl => a.wrapping_shl(b.unsigned_abs() as u32),
-                BinOp::Shr => a.wrapping_shr(b.unsigned_abs() as u32),
+                // The machine mask (the low six bits): the constant
+                // lane folds exactly what the runtime lanes compute
+                // (the reference's own constant folder applies its
+                // masked machine shift — the M3 audit's F-19).
+                BinOp::Shl => a.wrapping_shl((b as u64 & 63) as u32),
+                BinOp::Shr => a.wrapping_shr((b as u64 & 63) as u32),
                 BinOp::Pow if !(0..=64).contains(&b) => return None,
                 BinOp::Pow => {
                     let mut acc = 1i64;
@@ -331,7 +334,10 @@ impl Engine<'_> {
                 BinOp::GreaterEqu => i64::from(a >= b),
                 BinOp::AndAnd => i64::from(a != 0 && b != 0),
                 BinOp::OrOr => i64::from(a != 0 || b != 0),
-                BinOp::XorXor => i64::from((a == 0) == (b == 0)),
+                // The XOR of the truth bits — coherent with the
+                // runtime's logical `^^` (the reference runtime lane;
+                // the M3 audit's F-01).
+                BinOp::XorXor => i64::from((a != 0) ^ (b != 0)),
             })
         };
         let float = |a: f64, b: f64| -> Option<f64> {

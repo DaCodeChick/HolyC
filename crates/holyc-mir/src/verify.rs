@@ -10,8 +10,15 @@
 //!    instruction result in a *dominating* position, or the same block
 //!    earlier in program order;
 //! 4. every instruction result is distinct (single assignment);
-//! 5. arithmetic operands are words of the stated domain;
-//! 6. the entry block exists and every block is reachable from it.
+//! 5. operand domains hold — arithmetic operands are words of the
+//!    stated domain (constants included: an integer constant is never
+//!    a float operand and vice versa), address operands are pointers,
+//!    comparison domains match their operands, and storage slots are
+//!    in range;
+//! 6. the entry block exists and every block is reachable from it;
+//! 7. direct calls match their target's wire signature (argument count
+//!    and declared types), and a value return carries the function's
+//!    declared return type.
 //!
 //! The verifier is deliberately total: it never panics on input
 //! structure, it reports. A panic here would be a builder bug, and the
@@ -20,7 +27,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use crate::ir::{BlockId, InstrKind, Module, Term, Value};
+use crate::ir::{BlockId, CmpKind, InstrKind, Module, Term, Value};
 use crate::ty::{MirType, TypeCtx};
 
 /// One verifier finding.
@@ -76,9 +83,15 @@ fn verify_function(module: &Module, fi: usize, errors: &mut Vec<VerifyError>) {
             Term::Jump(t) => vec![*t],
             Term::Branch { then, els, .. } => vec![*then, *els],
             Term::Return { .. } => Vec::new(),
-            Term::Switch { cases, default, .. } => {
+            Term::Switch {
+                cases,
+                default,
+                next,
+                ..
+            } => {
                 let mut v: Vec<BlockId> = cases.iter().map(|c| c.2).collect();
                 v.extend(default.iter().copied());
+                v.push(*next);
                 v
             }
         };
@@ -168,13 +181,93 @@ fn verify_function(module: &Module, fi: usize, errors: &mut Vec<VerifyError>) {
         );
     }
 
-    // (5) operand domains.
+    // (5) operand domains + (7) call signatures and returns + storage.
     for (bi, b) in f.blocks.iter().enumerate() {
         for instr in &b.instrs {
             check_domains(&module.types, &f.vregs, &instr.kind, bi, &mut |msg| {
-                push(msg)
+                push(msg.clone())
             });
+            check_calls(module, &instr.kind, bi, &mut |msg| push(msg));
+            check_storage(module, fi, &instr.kind, bi, &mut |msg| push(msg));
         }
+        // A scalar value return carries the declared return type; a
+        // void (including hidden-sret) return carries none, and a
+        // small-class return rides its word bits (the documented
+        // value model — the word carries the class's bits). Falling
+        // off a value-returning function is legal (HC-FUN-21:
+        // undefined value, no diagnostic) — not a finding.
+        if let Term::Return { val: Some(v) } = &b.term
+            && matches!(module.types.get(f.ret), MirType::Int { .. } | MirType::F64)
+            && let Value::Reg(r) = *v
+            && !f.vregs.get(r.0 as usize).is_some_and(|(_, t)| *t == f.ret)
+        {
+            push(format!(
+                "block {bi}: return value type != function return type"
+            ));
+        }
+    }
+}
+
+/// (7) Direct calls match their target's wire signature: the argument
+/// count and the declared argument types (a wire-shape breach — a
+/// variadic-position miscalculation, a wrong ABI materialization — is
+/// caught here, never handed to the backend).
+fn check_calls(module: &Module, kind: &InstrKind, bi: usize, push: &mut dyn FnMut(String)) {
+    let InstrKind::Call {
+        target, args, sret, ..
+    } = kind
+    else {
+        return;
+    };
+    let crate::ir::CallTarget::Local(id) = target else {
+        return;
+    };
+    let Some(callee) = module.functions.get(id.index() as usize) else {
+        push(format!("block {bi}: call target function beyond the table"));
+        return;
+    };
+    // The hidden sret pointer (when present) is wire position 0.
+    let off = usize::from(sret.is_some());
+    if args.len() + off != callee.params.len() {
+        push(format!(
+            "block {bi}: call to {} passes {} arguments, signature has {}",
+            callee.name,
+            args.len() + off,
+            callee.params.len()
+        ));
+        return;
+    }
+    for (j, (_, t)) in args.iter().enumerate() {
+        if let Some(p) = callee.params.get(j + off)
+            && p.ty != *t
+        {
+            push(format!(
+                "block {bi}: call to {} argument {j} type mismatch",
+                callee.name
+            ));
+        }
+    }
+}
+
+/// (5) Storage accesses name declared slots (a frame-layout breach is
+/// caught here, never in the backend).
+fn check_storage(
+    module: &Module,
+    fi: usize,
+    kind: &InstrKind,
+    bi: usize,
+    push: &mut dyn FnMut(String),
+) {
+    let InstrKind::StorageAddr { slot } = kind else {
+        return;
+    };
+    let f = &module.functions[fi];
+    let ok = match slot {
+        crate::ir::StorageSlot::Param(p) => (*p as usize) < f.params.len(),
+        crate::ir::StorageSlot::Local(l) => (*l as usize) < f.locals.len(),
+    };
+    if !ok {
+        push(format!("block {bi}: storage slot out of range"));
     }
 }
 
@@ -183,9 +276,15 @@ fn block_successors(term: &Term) -> Vec<BlockId> {
         Term::Jump(t) => vec![*t],
         Term::Branch { then, els, .. } => vec![*then, *els],
         Term::Return { .. } => Vec::new(),
-        Term::Switch { cases, default, .. } => {
+        Term::Switch {
+            cases,
+            default,
+            next,
+            ..
+        } => {
             let mut v: Vec<BlockId> = cases.iter().map(|c| c.2).collect();
             v.extend(default.iter().copied());
+            v.push(*next);
             v
         }
     }
@@ -337,13 +436,27 @@ fn check_domains(
     bi: usize,
     push: &mut dyn FnMut(String),
 ) {
-    let ty_of = |v: Value| -> Option<crate::ty::TyId> {
+    // The register's type, or the constant's own lane (an integer
+    // constant is a word; a float constant is `f64`) — constants are
+    // never domain-free (the M3 audit's F-11).
+    let lane_of = |v: Value| -> Option<MirLane> {
         match v {
-            Value::Const(_) => None,
-            Value::Reg(r) => vregs.get(r.0 as usize).map(|(_, t)| *t),
+            Value::Const(crate::ir::Const::Int(_)) => Some(MirLane::Word),
+            Value::Const(crate::ir::Const::Float(_)) => Some(MirLane::Float),
+            Value::Reg(r) => {
+                let t = vregs.get(r.0 as usize)?.1;
+                match ctx.get(t) {
+                    MirType::F64 => Some(MirLane::Float),
+                    MirType::Ptr(_) | MirType::FunPtr => Some(MirLane::Ptr),
+                    MirType::Int { bits: 64, .. } => Some(MirLane::Word),
+                    MirType::Void | MirType::Struct(_) | MirType::Array { .. } => None,
+                    MirType::Int { .. } => Some(MirLane::Word),
+                }
+            }
         }
     };
-    let is_word = |v: Value| ty_of(v).is_none_or(|t| ctx.get(t).is_word());
+    let is_word = |v: Value| matches!(lane_of(v), Some(MirLane::Word) | Some(MirLane::Ptr));
+    let is_ptr = |v: Value| matches!(lane_of(v), Some(MirLane::Ptr));
     match kind {
         InstrKind::IntBin { lhs, rhs, .. } => {
             for v in [*lhs, *rhs] {
@@ -354,18 +467,63 @@ fn check_domains(
         }
         InstrKind::FloatBin { lhs, rhs, .. } => {
             for v in [*lhs, *rhs] {
-                let ok = ty_of(v).is_none_or(|t| *ctx.get(t) == MirType::F64);
-                if !ok {
+                if !matches!(lane_of(v), Some(MirLane::Float)) {
                     push(format!("block {bi}: float operand is not f64"));
                 }
             }
         }
         InstrKind::PtrBin { ptr, .. } => {
-            let ok = ty_of(*ptr).is_none_or(|t| matches!(ctx.get(t), MirType::Ptr(_)));
-            if !ok {
+            if !is_ptr(*ptr) {
                 push(format!("block {bi}: pointer operand is not a pointer"));
             }
         }
+        InstrKind::PtrDiff { lhs, rhs, .. } => {
+            for v in [*lhs, *rhs] {
+                if !is_ptr(v) {
+                    push(format!(
+                        "block {bi}: pointer difference operand is not a pointer"
+                    ));
+                }
+            }
+        }
+        InstrKind::Cmp {
+            kind: ck, lhs, rhs, ..
+        } => {
+            let ok = match ck {
+                CmpKind::Float => [
+                    matches!(lane_of(*lhs), Some(MirLane::Float)),
+                    matches!(lane_of(*rhs), Some(MirLane::Float)),
+                ]
+                .into_iter()
+                .all(|x| x),
+                CmpKind::Int { .. } => [is_word(*lhs), is_word(*rhs)].into_iter().all(|x| x),
+                CmpKind::Ptr => [is_ptr(*lhs), is_ptr(*rhs)].into_iter().all(|x| x),
+            };
+            if !ok {
+                push(format!("block {bi}: comparison operand domain mismatch"));
+            }
+        }
+        InstrKind::Load { ptr, .. } | InstrKind::Store { ptr, .. } => {
+            if !is_ptr(*ptr) {
+                push(format!("block {bi}: storage address is not a pointer"));
+            }
+        }
+        InstrKind::MemCpy { dst, src, .. } if !is_ptr(*dst) || !is_ptr(*src) => {
+            push(format!("block {bi}: memcpy operands are not pointers"));
+        }
         _ => {}
     }
+}
+
+/// The verifier's operand lanes (the representation the lowering must
+/// produce: pointers stay in the pointer domain, floats in `f64`,
+/// everything else in the 64-bit word domain).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MirLane {
+    /// The 64-bit integer word (including an integer constant).
+    Word,
+    /// The float domain (including a float constant).
+    Float,
+    /// The pointer domain.
+    Ptr,
 }

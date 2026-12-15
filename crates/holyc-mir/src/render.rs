@@ -279,13 +279,9 @@ fn render_instr(module: &Module, instr: &Instr, out: &mut String) {
                 .unwrap_or("?");
             let _ = write!(out, "addr global {name}");
         }
-        InstrKind::FuncAddr { fun } => {
-            let name = module
-                .functions
-                .get(*fun)
-                .map(|f| f.name.as_ref())
-                .unwrap_or("?");
-            let _ = write!(out, "addr func {name}");
+        InstrKind::FuncAddr { target } => {
+            let _ = write!(out, "addr func ");
+            render_call_target(target, module, out);
         }
     }
     let _ = writeln!(out);
@@ -318,6 +314,7 @@ fn render_term(term: &Term, module: &Module, out: &mut String) {
             val,
             cases,
             default,
+            next,
         } => {
             let _ = write!(out, "    switch {} [", render_value(*val));
             for (i, (lo, hi, b)) in cases.iter().enumerate() {
@@ -330,10 +327,31 @@ fn render_term(term: &Term, module: &Module, out: &mut String) {
             if let Some(d) = default {
                 let _ = write!(out, " default {}", id(*d));
             }
+            let _ = write!(out, " next {}", id(*next));
             let _ = writeln!(out);
         }
     }
     let _ = module; // module context reserved for type-annotated output
+}
+
+/// Renders a call target (shared by calls and function addresses).
+fn render_call_target(target: &CallTarget, module: &Module, out: &mut String) {
+    match target {
+        CallTarget::Local(id) => {
+            let name = module
+                .functions
+                .get(id.index() as usize)
+                .map(|f| f.name.as_ref())
+                .unwrap_or("?");
+            let _ = write!(out, "{name}");
+        }
+        CallTarget::Extern(name, variadic) => {
+            let _ = write!(out, "extern {name}");
+            if *variadic {
+                let _ = write!(out, " (...)");
+            }
+        }
+    }
 }
 
 const fn int_bin_ch(op: IntBinOp) -> &'static str {

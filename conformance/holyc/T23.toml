@@ -1,5 +1,7 @@
 # T23 — a switch with no matching case and no `default:` parses cleanly
-# (HC-STM-10); the runtime fall-through is M2.
+# (HC-STM-10). The runtime fall-through (resume after the switch) is
+# implemented at M3 (the MIR `switch` carries its resume block; probe
+# `nomatch2` + the exec-lane regression tests cover it).
 id = "T23"
 dialect = "holyC"
 kind = "unit"

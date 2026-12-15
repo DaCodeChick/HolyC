@@ -1,6 +1,8 @@
 # M3 Implementation Record — MIR + Native JIT (x86-64 & AArch64)
 
-Status: **complete, uncommitted, pending owner review** (2026-12-14).
+Status: **complete; independent audit remediated — see
+`research/notes/m3-audit-remediation.md`, which supersedes the inaccurate
+claims below (marked inline) and records every finding's disposition**.
 Base: accepted M2 commit `a86639227c8fc1b2dd0d21b743c02daac7f479f4`.
 This record is authoritative for M3; `research/notes/m3-plan.md` was the
 working scratch (kept for the Cranelift API-facts appendix).
@@ -33,9 +35,14 @@ records `CallSem` for statement-led implicit calls (`Print`/`PutChars`);
   divergence — folding wraps in the host too; regression-tested).
 - **ABI in the IR, not the backend**: >8-byte class returns are a hidden
   leading sret pointer with a void return; big-class *values* are addresses
-  (the caller's sret buffer); variadic calls pass only the hidden
-  `(argc, argv)` pair; variadic *declarations* keep the full wire shape plus
-  the pair. Codegen sees plain scalars and pointers.
+  (the caller's sret buffer); **correction (audit remediation, F-02/F-04)**:
+  the variadic wire is UNIFORM — the declared parameters ride their
+  positions, then the hidden `(argc, argv)` pair, for user variadic
+  functions, variadic externs, and direct or indirect calls alike; `argc`
+  counts every supplied argument and argv carries them all (named positions
+  included). The original record's "variadic calls pass only the pair" was
+  the convention gap the audit found (the callee signature could not match
+  the wire). Codegen sees plain scalars and pointers.
 - **`$$` patch points (V10)**: each use site pre-creates an 8-byte data cell
   declared as `import_function(ModuleRelocTarget::FunctionOffset(f, 0))` and
   written with `write_function_addr`; the cell resolves to the enclosing
@@ -56,8 +63,14 @@ records `CallSem` for statement-led implicit calls (`Print`/`PutChars`);
 1. **T5 deferred** (scalar sub-integer union view `q.i16[2]`): sema does not
    yet implement the scalar union view (HC-D006 today). Frontend gap;
    `conformance/holyc/T05.toml` is `status = "deferred"` with rationale.
-2. **T7 deferred** (range `case 1..3:`): the parser rejects the range form
-   (HC-D045 today). Same treatment in `T07.toml`.
+2. **T7** — *correction (audit remediation)*: the original deferral rationale
+   ("the parser rejects the range form") was inaccurate — the parser has
+   always supported the verified three-dot range (`Punct::Ellipsis`); what
+   blocked execution was the F-06 switch-body defect. The corpus test-case
+   document's two-dot spelling (`1..3`) is wrong versus the reference
+   (TK_ELLIPSIS required; `TK_DOT_DOT` never consumed), and the research
+   corpus is left untouched; the executable fixture uses the corrected
+   three-dot spelling and `T07.toml` is now `active`.
 3. **JIT without `is_pic`**: cranelift-jit 0.138 asserts PIC only for
    x86_64; the JIT session builds with frame pointers + alignment only.
    The `01` §13.8 PIC-on invariant applies to the AOT lane (M5), which must
@@ -67,11 +80,16 @@ records `CallSem` for statement-led implicit calls (`Print`/`PutChars`);
    x86-64) — matching native behavior; no trap-code → diagnostic mapping in
    the M3 JIT session (recorded; a trap-handler story belongs with M4+
    robustness work).
-5. **Variadic indirect calls**: the callee signature is opaque at the call
-   site; the hidden variadic pair is a recorded M3 limitation for indirect
-   calls (direct variadic extern calls are fully wired).
-6. **Big-class return through a function pointer**: sret for indirect calls
-   is a recorded limitation (direct sret calls are fully wired and tested).
+5. **Variadic indirect calls** — *correction (audit remediation, F-04)*:
+   no longer a limitation. The indirect ABI derives from the call site's
+   resolved `TypeDef::FunPtr` signature (return, parameters, variadic
+   marker); a non-FunPtr callee type is a controlled HC-C015 diagnostic,
+   never a guessed wire.
+6. **Big-class return through a function pointer** — *correction (audit
+   remediation, F-03)*: no longer a limitation. A >8-byte class return
+   through a function pointer materializes the hidden sret buffer at the
+   call site (the result is the buffer address); big-class parameters pass
+   pointers to the caller's copies.
 
 ## 4. Bugs found and fixed during implementation (all regression-tested)
 
@@ -165,6 +183,15 @@ duplicates; `pad`/`reserved` remain ordinary identifiers (variables,
 function names, parameters, member-vs-global namespace separation).
 
 ## 7. Known limitations (M3 boundary)
+
+*Corrections applied by the audit remediation (recorded in
+`m3-audit-remediation.md`): the variadic wire convention (uniform declared
+positions + hidden pair, `argc` counting every supplied argument), the
+indirect-call ABI (derived from the resolved FunPtr signature; HC-C015 for
+non-FunPtr), the switch-body lowering (by reference, never cloned), the
+no-default switch resume, the PutChars multi-character expansion, and the
+float-to-int indefinite result are all FIXED and regression-tested — the
+items below are the limitations that remain.*
 
 - Host `Print` implements the documented formatter subset; `%o`-adjacent
   host behaviors and StrPrint-shaped expectations remain untestable without

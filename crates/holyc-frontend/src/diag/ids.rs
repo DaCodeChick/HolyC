@@ -248,6 +248,23 @@ pub enum DiagId {
     /// identifiers are exempt: repeated declarations of either are the
     /// layout-control idiom, and both names remain ordinary identifiers.
     DuplicateMember,
+    /// An expression's semantic resolution is missing during MIR
+    /// lowering — an internal invariant violation, reported as a
+    /// controlled failure (implementation limitation).
+    LoweringUnresolved,
+    /// A call to a user-declared variadic external function: the
+    /// platform C variadic ABI is not materialized, so the call is
+    /// explicitly rejected rather than passed the hidden host shape
+    /// (implementation limitation; owner ruling).
+    VariadicExternAbi,
+    /// A variadic call supplies more arguments than the hidden argv
+    /// vector can hold (implementation limitation).
+    VariadicArgOverflow,
+    /// An indirect call whose callee type does not resolve to a
+    /// function-pointer signature: the ABI cannot be derived, so the
+    /// call is rejected rather than guessed (implementation
+    /// limitation).
+    IndirectCallSignature,
 }
 
 // One table defines each diagnostic's stable code, class, severity, message,
@@ -550,6 +567,18 @@ diagnostics! {
     StaticUnionUnsupported => code 33, class Compiler, severity Error,
         message "static unions are not supported by this compiler",
         condition "static inline union variable declaration (implementation limitation)";
+    LoweringUnresolved => code 12, class Compiler, severity Error,
+        message "expression could not be resolved during lowering",
+        condition "an expression's semantic resolution or a lowering internal invariant is missing — a controlled failure (the build fails on this diagnostic; the placeholder value never reaches a successful build)";
+    VariadicExternAbi => code 13, class Compiler, severity Error,
+        message "calling the variadic external function {} is not supported",
+        condition "a call to a user-declared variadic external function — the platform C variadic ABI is not materialized (owner ruling: genuine C variadics are explicitly rejected, never passed the hidden argc/argv shape); the embedder host services use the documented host convention";
+    VariadicArgOverflow => code 14, class Compiler, severity Error,
+        message "too many arguments for a variadic call (limit {})",
+        condition "the supplied argument count exceeds the hidden argv vector capacity (implementation limitation — the vector is a fixed-size frame slot)";
+    IndirectCallSignature => code 15, class Compiler, severity Error,
+        message "indirect call target has no resolvable signature",
+        condition "an indirect call whose callee type does not resolve to a function-pointer signature — the ABI cannot be derived, so the call is rejected rather than guessed (implementation limitation)";
 
     // ---- T-class: target/capability (HC-T001…) ----
     DollarAddressConstrained => code 1, class Target, severity Warning,

@@ -68,7 +68,9 @@ mod sem;
 mod symbols;
 mod ty;
 
-pub use builtins::{BUILTIN_FLOAT_CONSTS, IntrinsicSig, float_const};
+pub use builtins::{
+    BUILTIN_FLOAT_CONSTS, IMPLICIT_PRINT, IMPLICIT_PUTCHARS, IntrinsicSig, float_const,
+};
 pub use check::{Analysis, analyze};
 pub use constfold::Const;
 pub use sem::{
