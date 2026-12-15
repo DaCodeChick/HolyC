@@ -75,4 +75,12 @@ pub use ir::{
     PtrBinOp, StorageSlot, Term, VRegId, Value,
 };
 pub use ty::{FieldLayout, LowerTypeError, MirType, StructId, StructLayout, TyId, TypeCtx};
+
+/// The source-span identity carried by MIR instructions and globals.
+///
+/// MIR *consumes* spans as part of its own vocabulary (every `Instr`
+/// carries one), and the re-export lets consumers at layers that must
+/// not depend on the frontend crate directly (the codegen boundary,
+/// enforced by `workspace_boundaries`) name the type through MIR.
+pub use holyc_frontend::diag::Span;
 pub use verify::{VerifyError, verify};

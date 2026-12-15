@@ -209,6 +209,15 @@ impl TypeCtx {
         &self.types[id.0 as usize]
     }
 
+    /// The definition behind a type identity, or `None` when the
+    /// identity is not in this context's table (a dangling identity —
+    /// the checked counterpart of [`TypeCtx::get`], for consumers that
+    /// must stay total over external input such as the verifier).
+    #[must_use]
+    pub fn try_get(&self, id: TyId) -> Option<&MirType> {
+        self.types.get(id.0 as usize)
+    }
+
     /// Registers a published struct layout, returning its identity.
     pub fn add_struct(&mut self, layout: StructLayout) -> StructId {
         let id = StructId(self.structs.len() as u32);

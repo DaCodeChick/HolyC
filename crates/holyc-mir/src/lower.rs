@@ -73,8 +73,8 @@ use holyc_frontend::parser::ast::{
     self, AssignOp, BinOp, Block, Expr, ExprLit, Param, PostOp, Stmt, SwitchItem, UnOp,
 };
 use holyc_frontend::sema::{
-    Analysis, CallTarget as SemCallTarget, Const as SemConst, ExprSemId, Intrinsic, Linkage,
-    ResolvedIdent, SymId, TypeDef, TypeId,
+    Analysis, BUILTIN_TYPES, CallTarget as SemCallTarget, Const as SemConst, ExprSemId, Intrinsic,
+    Linkage, ResolvedIdent, Signedness, SymId, TypeDef, TypeId,
 };
 
 use crate::build::{FnBuilder, register_function};
@@ -593,7 +593,7 @@ fn lower_globals(cx: &mut Cx<'_, '_>) {
         if cx.module.globals_by_name.contains_key(&*name) {
             name = format!("{name}$g{gi}");
         }
-        let init = global_init(cx, ginit, gconst, gspan);
+        let init = global_init(cx, gt, ginit, gconst, gspan);
         cx.module.globals.push(Global {
             name: name.into(),
             ty,
@@ -606,9 +606,21 @@ fn lower_globals(cx: &mut Cx<'_, '_>) {
     }
 }
 
-/// One global's initializer image.
+/// One global's (or static local's) initializer image.
+///
+/// Brace-list initializers take the static-storage lane: the item list
+/// is flattened (nested lists in declaration order), the leaf count
+/// must match the declared aggregate's element count exactly (the
+/// reference consumes precisely the declared count — a mismatch is
+/// [`DiagId::InitializerCountMismatch`], never a silent truncation or a
+/// zero-filled tail), and every leaf is normalized to the declared
+/// element class (an integer constant into a float element becomes the
+/// converted float word; a float constant into an integer element
+/// truncates toward zero — the constant word always carries the
+/// element's own representation).
 fn global_init(
     cx: &mut Cx<'_, '_>,
+    ty_sem: TypeId,
     init: Option<&Expr>,
     init_const: Option<SemConst>,
     span: Span,
@@ -627,20 +639,12 @@ fn global_init(
     if let Expr::Lit(ExprLit::Str(s)) = init {
         return GlobalInit::Bytes(s.as_bytes().to_vec());
     }
-    // Item-list initializer: scalar arrays (nested aggregates are not
-    // part of the M3 constant lane).
-    if let Expr::InitList { items, .. } = init {
-        let mut words = Vec::with_capacity(items.len());
-        for item in items {
-            match cx.const_of(item) {
-                Some(c @ (Const::Int(_) | Const::Float(_))) => words.push(c),
-                _ => {
-                    cx.unresolved_constant(span);
-                    return GlobalInit::Zero;
-                }
-            }
-        }
-        return GlobalInit::Words(words);
+    // Brace-list initializer on an array: the static-storage constant
+    // lane (count-checked, flattened, element-class-normalized).
+    if let Expr::InitList { items, .. } = init
+        && matches!(cx.store().get(ty_sem), TypeDef::Array { .. })
+    {
+        return array_init(cx, ty_sem, items, span);
     }
     // The const-eval engine's obligation result (or a fresh
     // evaluation).
@@ -656,6 +660,96 @@ fn global_init(
             GlobalInit::Zero
         }
     }
+}
+
+/// The declared element count of an array type chain (the product of
+/// its dimensions), or `None` when any dimension is unresolved.
+fn array_capacity(store: &holyc_frontend::sema::TypeStore, ty: TypeId) -> Option<i64> {
+    let mut n = 1i64;
+    let mut cur = ty;
+    while let TypeDef::Array { elem, dim, .. } = store.get(cur) {
+        n = n.checked_mul(dim.as_ref().copied()?)?;
+        cur = *elem;
+    }
+    Some(n)
+}
+
+/// The leaf element type of an array type chain.
+fn array_elem(store: &holyc_frontend::sema::TypeStore, ty: TypeId) -> TypeId {
+    let mut cur = ty;
+    while let TypeDef::Array { elem, .. } = store.get(cur) {
+        cur = *elem;
+    }
+    cur
+}
+
+/// Whether a semantic type is a floating-point built-in.
+fn is_float_semantic(store: &holyc_frontend::sema::TypeStore, ty: TypeId) -> bool {
+    matches!(store.get(ty), TypeDef::Builtin(i)
+        if BUILTIN_TYPES[*i as usize].signedness == Signedness::Float)
+}
+
+/// The brace-list initializer of an array: flatten, count-check, and
+/// normalize to the declared element class (see [`global_init`]).
+fn array_init(cx: &mut Cx<'_, '_>, ty_sem: TypeId, items: &'_ [Expr], span: Span) -> GlobalInit {
+    let store = cx.store();
+    let capacity = array_capacity(store, ty_sem);
+    let elem_float = is_float_semantic(store, array_elem(store, ty_sem));
+    // Flatten the (possibly nested) item list in declaration order; a
+    // non-constant leaf is the recorded non-constant-initializer
+    // limitation (diagnosed, zero-initialized — never fabricated).
+    let mut words: Vec<Const> = Vec::new();
+    fn flatten(cx: &mut Cx<'_, '_>, items: &'_ [Expr], words: &mut Vec<Const>) -> bool {
+        for item in items {
+            match item {
+                Expr::InitList { items, .. } => {
+                    if !flatten(cx, items, words) {
+                        return false;
+                    }
+                }
+                other => match cx.const_of(other) {
+                    Some(c @ (Const::Int(_) | Const::Float(_))) => words.push(c),
+                    _ => return false,
+                },
+            }
+        }
+        true
+    }
+    if !flatten(cx, items, &mut words) {
+        cx.unresolved_constant(span);
+        return GlobalInit::Zero;
+    }
+    // The reference consumes exactly the declared element count; a
+    // mismatch (too many or too few items) is an error.
+    match capacity {
+        Some(n) if n as usize == words.len() => {}
+        _ => {
+            cx.diag(
+                DiagId::InitializerCountMismatch,
+                span,
+                vec![
+                    Arg::Int(words.len() as i64),
+                    Arg::Int(capacity.unwrap_or(0)),
+                ],
+            );
+            return GlobalInit::Zero;
+        }
+    }
+    // Normalize every word to the element class.
+    for w in &mut words {
+        *w = if elem_float {
+            Const::Float(match *w {
+                Const::Int(i) => i as f64,
+                Const::Float(f) => f,
+            })
+        } else {
+            Const::Int(match *w {
+                Const::Int(i) => i,
+                Const::Float(f) => f as i64,
+            })
+        };
+    }
+    GlobalInit::Words(words)
 }
 
 /// The wire parameter form of a semantic type's *value* domain:
@@ -1479,17 +1573,10 @@ impl<'m> FL<'m> {
             _ => return,
         };
         let ty = cx.mir_ty_or_diag(ty_sem, span);
-        let init = match &p.init {
-            Some(e) => match cx.const_of(e) {
-                Some(Const::Int(i)) => GlobalInit::Int(i),
-                Some(Const::Float(f)) => GlobalInit::Float(f),
-                None => {
-                    cx.unresolved_constant(span);
-                    GlobalInit::Zero
-                }
-            },
-            None => GlobalInit::Zero,
-        };
+        // The static-storage initializer lane (the same constant lane
+        // as globals, including the brace-list form and its count
+        // check — the reference's static locals take it too).
+        let init = global_init(cx, ty_sem, p.init.as_ref(), None, span);
         let gname = format!(
             "{}$s{}",
             p.name.as_ref().map(|n| &*n.name).unwrap_or(""),
@@ -1679,7 +1766,6 @@ impl<'m> FL<'m> {
                             span_of(e).unwrap_or_else(synthetic_span),
                         );
                     }
-                    let _ = &f_name;
                     // sema indexes its own function table (host
                     // services included); the MIR table holds bodies
                     // only, so the identity maps through the name.
@@ -1691,11 +1777,36 @@ impl<'m> FL<'m> {
                         // Bodyless target (extern/import): the
                         // declared external symbol — the embedder's
                         // symbol table resolves it. A function
-                        // address is never a fabricated null.
-                        None => CallTarget::Extern(f_name, false),
+                        // address is never a fabricated null. The
+                        // declaration's REAL variadic marker rides
+                        // the target (never a hardcoded flag), and a
+                        // user-declared variadic extern's address is
+                        // rejected with the same ruling as its call
+                        // sites (HC-C013, owner decision): otherwise
+                        // `fp = printf; fp(...)` would bypass the
+                        // restriction and hand the call to the
+                        // platform C ABI. The embedder host services
+                        // keep the documented convention.
+                        None => {
+                            let variadic = cx.analysis.functions()[fun].variadic;
+                            if variadic
+                                && *f_name != *holyc_frontend::sema::IMPLICIT_PRINT
+                                && *f_name != *holyc_frontend::sema::IMPLICIT_PUTCHARS
+                            {
+                                cx.diag(
+                                    DiagId::VariadicExternAbi,
+                                    span_of(e).unwrap_or_else(synthetic_span),
+                                    vec![Arg::Text(f_name.to_string())],
+                                );
+                            }
+                            CallTarget::Extern(f_name, variadic)
+                        }
                     };
-                    self.b
-                        .emit1(synthetic_span(), ptr, InstrKind::FuncAddr { target })
+                    self.b.emit1(
+                        span_of(e).unwrap_or_else(synthetic_span),
+                        ptr,
+                        InstrKind::FuncAddr { target },
+                    )
                 }
                 // A class or intrinsic name in value position: sema
                 // types the use `Error` (diagnosed); the placeholder
@@ -1755,6 +1866,13 @@ impl<'m> FL<'m> {
             }
             Expr::Index { base, index, .. } => {
                 let addr = self.index_addr(cx, base, index, &s);
+                if cx.is_array(s.ty) {
+                    // A multidimensional row: the array-typed index
+                    // result decays to its row address (the pointer
+                    // representation rule — an array's value form is
+                    // its storage address).
+                    return addr;
+                }
                 let elem = match cx.store().get(s.ty) {
                     TypeDef::Array { elem, .. } => *elem,
                     TypeDef::Ptr(p) => *p,
@@ -1995,12 +2113,21 @@ impl<'m> FL<'m> {
     /// Index address: base pointer + index × element size (the scaling
     /// factor is a semantic fact computed here).
     fn index_addr(&mut self, cx: &mut Cx<'_, '_>, base: &Expr, index: &Expr, s: &Sem) -> Value {
-        let elem = match cx.store().get(s.ty) {
-            TypeDef::Array { elem, .. } => *elem,
-            TypeDef::Ptr(p) => *p,
-            _ => s.ty,
+        // The stride is the *base's* element size — for a
+        // multidimensional array that is the whole row's size, not the
+        // innermost element's (the row is what the index steps over).
+        let elem_size = match cx.sem(base).map(|b| cx.store().get(b.ty)) {
+            Some(TypeDef::Array { elem, .. }) => cx.elem_size_semantic(*elem),
+            Some(TypeDef::Ptr(p)) => cx.elem_size_semantic(*p),
+            _ => {
+                let elem = match cx.store().get(s.ty) {
+                    TypeDef::Array { elem, .. } => *elem,
+                    TypeDef::Ptr(p) => *p,
+                    _ => s.ty,
+                };
+                cx.elem_size_semantic(elem)
+            }
         };
-        let elem_size = cx.elem_size_semantic(elem);
         let base_ptr = self.base_addr(cx, base);
         let idx = self.eval(cx, index);
         let off = self.scale(cx, idx, elem_size);
@@ -3136,7 +3263,7 @@ impl<'m> FL<'m> {
         // allocation: one instruction, one definition).
         let result = if ret_big || ret_void {
             self.b.emit(
-                synthetic_span(),
+                call_span,
                 InstrKind::Call {
                     target,
                     args: args_final,
@@ -3146,7 +3273,7 @@ impl<'m> FL<'m> {
             None
         } else {
             Some(self.b.emit1(
-                synthetic_span(),
+                call_span,
                 res_ty.expect("checked"),
                 InstrKind::Call {
                     target,

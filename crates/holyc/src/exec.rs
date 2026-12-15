@@ -128,7 +128,7 @@ fn exec_inner(name: &str, text: &str, dialect: Dialect, entry: Option<&str>) -> 
                 });
                 if lx.error_count() == 0 {
                     // 5. Verify, 6. codegen, 7. execute.
-                    fatal = run_jit(&module, entry).err();
+                    fatal = run_jit(name, &module, entry).err();
                 }
             }
         }
@@ -144,7 +144,11 @@ fn exec_inner(name: &str, text: &str, dialect: Dialect, entry: Option<&str>) -> 
 /// Returns `None` on success or `Some(rendered text)` for a controlled
 /// failure (a diagnostic identity for source-shape problems does not
 /// exist at this layer; the text names the construct).
-fn run_jit(module: &holyc_mir::ir::Module, entry: Option<&str>) -> Result<(), String> {
+fn run_jit(
+    file_name: &str,
+    module: &holyc_mir::ir::Module,
+    entry: Option<&str>,
+) -> Result<(), String> {
     // 5. MIR verification (a verifier breach is a compiler bug, not a
     //    user diagnostic — it fails the run with its text).
     let problems = holyc_mir::verify::verify(module);
@@ -172,6 +176,14 @@ fn run_jit(module: &holyc_mir::ir::Module, entry: Option<&str>) -> Result<(), St
     let mut jit = cranelift_jit::JITModule::new(builder);
     let lowered = lower_module(module, &mut jit, &target)
         .map_err(|e: CodegenError| format!("codegen: {e}"))?;
+    // The referenced extern symbols must resolve BEFORE the JIT enters
+    // its relocation path (which panics on an unresolvable import —
+    // the M3 closure audit's N-4): host services first (already
+    // registered above), then the platform's dynamic linker (the same
+    // lookup the JIT's own fallback performs at relocation time — an
+    // unavailable symbol is a controlled failure naming it and its use
+    // span, never a null address and never a panic).
+    precheck_externs(file_name, &lowered.required_externs)?;
     jit.finalize_definitions()
         .map_err(|e| format!("JIT finalize: {e}"))?;
 
@@ -204,6 +216,82 @@ fn run_jit(module: &holyc_mir::ir::Module, entry: Option<&str>) -> Result<(), St
     let entry_fn: extern "C" fn() = unsafe { std::mem::transmute(addr) };
     entry_fn();
     Ok(())
+}
+
+/// Pre-resolves the extern symbols the emitted code references: host
+/// services are already registered; the rest go through the platform
+/// dynamic linker (the JIT's own fallback lookup). An unavailable
+/// symbol fails the run with a controlled error naming it and its use
+/// span.
+fn precheck_externs(
+    file_name: &str,
+    required: &[holyc_codegen::codegen::RequiredExtern],
+) -> Result<(), String> {
+    for req in required {
+        // The embedder host services (registered in the session's
+        // symbol table above; `pow` is the lowering's libcall name).
+        if matches!(&*req.name, "Print" | "PutChars" | "pow") {
+            continue;
+        }
+        if !platform_symbol_available(&req.name) {
+            let at = req.span.as_ref().map_or(String::new(), |s| {
+                format!(
+                    " ({}:{}:{} — first use)",
+                    file_name, s.start.line, s.start.col
+                )
+            });
+            return Err(format!(
+                "unresolved external symbol '{}'{}: no host binding and the platform \
+                 dynamic linker cannot resolve it",
+                req.name, at
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the platform dynamic linker can resolve `name` — the same
+/// lookup the JIT session's relocation fallback performs, queried up
+/// front so an unavailable symbol is a controlled failure (never a
+/// null address, never a caught panic).
+///
+/// # Panics
+///
+/// Never: the lookup returns an option.
+#[cfg(unix)]
+fn platform_symbol_available(name: &str) -> bool {
+    use std::ffi::CString;
+    // SAFETY: `name` is a NUL-free source identifier; the CString is
+    // a valid C string; `dlsym` with the default-handle sentinel only
+    // reads the process's symbol tables and returns a pointer or
+    // null — no lifetime or alignment obligation beyond the valid
+    // C string (edition 2024 safe-extern shape below).
+    unsafe {
+        #[cfg(target_os = "macos")]
+        const RTLD_DEFAULT: *mut core::ffi::c_void = -2isize as *mut core::ffi::c_void;
+        // glibc's default-handle sentinel (the project's Linux
+        // verification target; musl shares the same value).
+        #[cfg(not(target_os = "macos"))]
+        const RTLD_DEFAULT: *mut core::ffi::c_void = core::ptr::null_mut();
+
+        unsafe extern "C" {
+            fn dlsym(handle: *mut core::ffi::c_void, symbol: *const i8) -> *mut core::ffi::c_void;
+        }
+        let Ok(cname) = CString::new(name) else {
+            return false;
+        };
+        !dlsym(RTLD_DEFAULT, cname.as_ptr()).is_null()
+    }
+}
+
+/// Non-unix hosts: no dynamic-linker pre-lookup is implemented; a
+/// program that references an external symbol fails with a controlled
+/// message (host services are unaffected — they never reach the
+/// linker).
+#[cfg(not(unix))]
+fn platform_symbol_available(name: &str) -> bool {
+    let _ = name;
+    false
 }
 
 /// The host [`TargetInfo`] for the JIT session (the triple is derived

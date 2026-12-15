@@ -187,7 +187,8 @@ deltas stubbed but untested (M6).
 
 ### M3 — MIR + JIT (x86-64 and AArch64)  **[P — revised by `05` Area 7]**
 
-> **DONE 2026-12-14** (uncommitted, pending owner review). Landed:
+> **DONE 2026-12-14** (landed as `48960b8`; audit remediation as
+> `0599b3a`). Landed:
 > MIR core + verify/render; three-way const-eval; full AST→MIR lowering
 > (truncate/extend word model, non-short-circuit logicals, sret/variadic
 > ABI materialization, `$$` patch points, top-level init F19);
@@ -224,7 +225,11 @@ deltas stubbed but untested (M6).
 > externs rejected HC-C013; host services keep the documented
 > convention) are recorded in `01` §8.1 / this file. **Self-hosting is
 > recorded as future work only** — no milestone claims it, and no
-> M3 deliverable depends on it.
+> M3 deliverable depends on it. Stage terminology (long-term direction,
+> not a claim): **Stage 0** is this Rust-hosted compiler; the first
+> HolyC-hosted compiler, whenever it is written, would itself be built
+> by Stage 0; only later stages (a HolyC compiler built by a HolyC
+> compiler) would *self-compile*.
 
 **Scope:** MIR construction (typed CFG **with spans**, explicit conversions
 per `01` §5.5, no-short-circuit lowering with the HC-EXP-16a guard comment,

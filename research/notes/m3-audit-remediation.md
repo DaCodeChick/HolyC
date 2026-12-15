@@ -7,15 +7,16 @@ suite did not cover the execution semantics that failed).
 
 This record documents, for every finding: the **disposition**, **root
 cause**, **fix**, **regression coverage**, **verification**, and remaining
-**limitations**. All changes are **uncommitted**, pending owner review.
+**limitations**. All changes were committed as `0599b3a` (the
+closure-round corrections follow in `m3-closure-remediation.md`).
 Scratch work-tracking lived in `research/notes/m3-audit-ledger.md` (kept as
 a working record).
 
 The audit's probes (~60 `.hc` programs) were re-run after remediation in
 **debug and release**, on the native aarch64 host and under **Rosetta 2**
-for x86-64 (labeled honestly: x86-64 codegen/JIT exercised via
-`arch -x86_64`, not native x86-64 hardware). Every probe now behaves as
-recorded below.
+for x86-64 **via Rosetta 2** (not native x86-64 hardware — the
+`arch -x86_64` lane exercises the x86-64 codegen/JIT under translation).
+Every probe now behaves as recorded below.
 
 ## 0. Owner decisions recorded (not invented here)
 
@@ -376,7 +377,7 @@ plus the exec-lane rejection tests.
 | `scripts/check-final-newline.sh` | clean (236 files) |
 | CLI (`--jit` top-level + `--entry`) | manual check, debug + release |
 | Audit probe battery (~60 probes) | all behave as recorded, debug + release |
-| x86_64 lane (`arch -x86_64`, **Rosetta 2** — not native x86 hardware) | `cargo test --workspace --locked`: **406 passed, 0 failed**; exec lane 7/7; probe battery spot-checked |
+| x86-64 lane (`arch -x86_64`, **via Rosetta 2** — not native x86-64 hardware) | `cargo test --workspace --locked`: **406 passed, 0 failed**; exec lane 7/7; probe battery spot-checked |
 | Reference repos / `research/` corpora | unchanged (read-only respected) |
 
 Test count: 378 (audit baseline) → **406** (+24 exec-lane regression tests
@@ -396,12 +397,18 @@ pinned to this remediation, +4 MIR lowering rejection tests).
    x86-64); the AOT lane at M5 keeps the `01` §13.8 invariant.
 6. Mixed scalar−pointer subtraction (e.g. `p[3]-p`) keeps word semantics;
    the result embeds a runtime address and is therefore not deterministic
-   across runs — excluded from pinned expectations (reference-shape edge,
-   recorded).
+   across runs — excluded from pinned expectations. The closure round
+   confirmed the reference behaves the same way: its binary-op lowering
+   converts to element units only for pointer−pointer subtraction (both
+   operands pointer-shaped); a scalar−pointer mixture is raw
+   address-embedded arithmetic there as well. The well-defined
+   pointer−pointer form (`(p+3)-p` → 3) is pinned by
+   `pointer_difference_is_elementwise`.
 7. T5 (scalar sub-integer union view) deferred as a frontend capability
    gap.
-8. x86-64 verification ran under Rosetta 2; native-x86 verification
-   remains outstanding (Q7-class runner gap — recorded, not claimed).
+8. x86-64 verification ran **via Rosetta 2** (not native x86-64
+   hardware); native-x86 verification remains outstanding (Q7-class
+   runner gap — recorded, not claimed).
 
 ## 7. What was explicitly NOT done
 
@@ -409,4 +416,5 @@ pinned to this remediation, +4 MIR lowering rejection tests).
   self-hosting, no multiple inheritance, no new direct dependencies
   (cranelift stays pinned `=0.138.1`; `holyc-runtime` dependency-free).
 - The research corpora and reference repositories were not modified.
-- Everything is **uncommitted**, pending owner review.
+- The remediation was committed as `0599b3a`; the closure round's
+corrections land separately (`m3-closure-remediation.md`).

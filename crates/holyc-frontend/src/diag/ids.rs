@@ -248,6 +248,19 @@ pub enum DiagId {
     /// identifiers are exempt: repeated declarations of either are the
     /// layout-control idiom, and both names remain ordinary identifiers.
     DuplicateMember,
+    /// A brace-list initializer on a local (automatic-storage) variable
+    /// (`HC-D071`): a language rule — brace-list initialization is a
+    /// static-storage form (globals, statics, class members); the
+    /// reference compiler's local-declaration lane parses the
+    /// initializer as a single expression, and `{` is not an expression
+    /// token in either reference parser.
+    LocalInitList,
+    /// An initializer list whose item count does not match the declared
+    /// aggregate (`HC-D072`): a language rule — the reference compiler
+    /// consumes exactly the declared element count and rejects any
+    /// remainder, so a mismatch is an error rather than a silently
+    /// truncated or zero-filled initialization.
+    InitializerCountMismatch,
     /// An expression's semantic resolution is missing during MIR
     /// lowering — an internal invariant violation, reported as a
     /// controlled failure (implementation limitation).
@@ -523,6 +536,12 @@ diagnostics! {
     DuplicateMember => code 70, class Language, severity Error,
         message "duplicate class member {}",
         condition "a class member re-declares a member name already present in the class or its base — a language rule (the reference compiler raises it); the `pad` and `reserved` identifiers are exempt (repeated declarations are the layout-control idiom — both names stay ordinary identifiers)";
+    LocalInitList => code 71, class Language, severity Error,
+        message "a brace-list initializer is a static-storage form; a local variable's initializer is a single expression",
+        condition "brace-list initializer on an automatic-storage (non-static) local variable — a language rule (brace lists are the global/static/class-member form; the reference parsers accept a single expression there)";
+    InitializerCountMismatch => code 72, class Language, severity Error,
+        message "initializer list supplies {} item(s); the declared aggregate holds {}",
+        condition "an initializer list's item count differs from the declared aggregate's element count (too many or too few — a language rule: the reference compiler consumes exactly the declared count)";
 
     // ---- C-class: compiler-original (HC-C001…) ----
     IncludeOpen => code 1, class Compiler, severity Error,
@@ -571,8 +590,8 @@ diagnostics! {
         message "expression could not be resolved during lowering",
         condition "an expression's semantic resolution or a lowering internal invariant is missing — a controlled failure (the build fails on this diagnostic; the placeholder value never reaches a successful build)";
     VariadicExternAbi => code 13, class Compiler, severity Error,
-        message "calling the variadic external function {} is not supported",
-        condition "a call to a user-declared variadic external function — the platform C variadic ABI is not materialized (owner ruling: genuine C variadics are explicitly rejected, never passed the hidden argc/argv shape); the embedder host services use the documented host convention";
+        message "using the variadic external function {} is not supported",
+        condition "a call to, or the address materialization of, a user-declared variadic external function — the platform C variadic ABI is not materialized (owner ruling: genuine C variadics are explicitly rejected, never passed the hidden argc/argv shape); taking the address and calling through a pointer is the same use and is rejected at the address site; the embedder host services use the documented host convention";
     VariadicArgOverflow => code 14, class Compiler, severity Error,
         message "too many arguments for a variadic call (limit {})",
         condition "the supplied argument count exceeds the hidden argv vector capacity (implementation limitation — the vector is a fixed-size frame slot)";

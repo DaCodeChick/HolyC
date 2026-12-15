@@ -168,6 +168,22 @@ pub struct Lowered {
     /// Per MIR global, its data declaration (index-aligned with
     /// `holyc_mir::ir::Module::globals`).
     pub globals: Vec<DataId>,
+    /// The extern symbols the emitted code actually references (a
+    /// call or an address materialization), in first-use order with
+    /// the first use's span — the driver resolves these BEFORE the
+    /// JIT enters its panic-on-unresolved relocation path (an unused
+    /// declaration is not required and stays legal).
+    pub required_externs: Vec<RequiredExtern>,
+}
+
+/// One extern symbol the emitted code references: its name and the
+/// span of its first use (for diagnostics).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequiredExtern {
+    /// The symbol name.
+    pub name: Box<str>,
+    /// The first use's source span, when the MIR carried one.
+    pub span: Option<holyc_mir::Span>,
 }
 
 /// One declared extern: its name, module identity, and the single
@@ -335,6 +351,9 @@ pub fn lower_module(
     }
 
     // ---- 5. Function bodies ------------------------------------------------
+    // The referenced-extern record (filled by the encoders below; the
+    // driver pre-resolves these before the JIT's relocation path).
+    let mut required_externs: Vec<RequiredExtern> = Vec::new();
     for (fi, f) in module.functions.iter().enumerate() {
         let mut ctx = cl.make_context();
         // The function's own wire signature (the declaration's shape).
@@ -350,6 +369,7 @@ pub fn lower_module(
             declared: &out.functions,
             param_count: f.params.len(),
             cells: cell_ranges[fi].clone().into_iter().peekable(),
+            required: &mut required_externs,
         };
         {
             let mut fb_ctx = FunctionBuilderContext::new();
@@ -364,6 +384,7 @@ pub fn lower_module(
         }
         cl.define_function(out.functions[fi], &mut ctx)?;
     }
+    out.required_externs = required_externs;
 
     Ok(out)
 }
@@ -447,9 +468,10 @@ fn cl_type(ty: TyId, types: &TypeCtx, ptr_ty: Type) -> Type {
 /// the M3 audit's F-08 wrote every word at the full 8 bytes).
 fn init_width(types: &TypeCtx, ty: TyId) -> usize {
     match types.get(ty) {
-        MirType::Array { elem, .. } => usize::try_from(types.size_of(*elem).unwrap_or(8))
-            .unwrap_or(8)
-            .clamp(1, 8),
+        // The *leaf* element's width: a nested array serializes one
+        // word per innermost element (an array of `U8[2]` stores
+        // single bytes, never the row's size).
+        MirType::Array { elem, .. } => init_width(types, *elem),
         MirType::Int { bits, .. } => usize::from(*bits / 8).clamp(1, 8),
         MirType::F64 => 8,
         _ => 8,
@@ -527,6 +549,21 @@ struct FnCoder<'a> {
     param_count: usize,
     /// The pre-created `$$` cells, consumed in emission order.
     cells: std::iter::Peekable<std::vec::IntoIter<DataId>>,
+    /// The module's referenced-extern record (shared across functions;
+    /// first use wins).
+    required: &'a mut Vec<RequiredExtern>,
+}
+
+impl RequiredExtern {
+    /// Records `name`'s first use at `span` (idempotent per name).
+    fn record(required: &mut Vec<RequiredExtern>, name: &str, span: holyc_mir::Span) {
+        if !required.iter().any(|r| *r.name == *name) {
+            required.push(RequiredExtern {
+                name: name.into(),
+                span: Some(span),
+            });
+        }
+    }
 }
 
 impl<'a> FnCoder<'a> {
@@ -909,6 +946,7 @@ impl<'a> FnCoder<'a> {
                         let e = self.externs.iter().find(|e| *e.name == **name).ok_or(
                             CodegenError::Unsupported("function address of an undeclared extern"),
                         )?;
+                        RequiredExtern::record(self.required, name, instr.span);
                         (e.id, e.sig.clone(), false)
                     }
                 };
@@ -1001,6 +1039,9 @@ impl<'a> FnCoder<'a> {
         args: &[(mir::Value, TyId)],
         sret: Option<&mir::Value>,
     ) -> Result<(), CodegenError> {
+        if let mir::CallTarget::Extern(name, _) = target {
+            RequiredExtern::record(self.required, name, instr.span);
+        }
         // The wire arguments in call order: the declared positions,
         // then (for a variadic callee) the hidden (argc, argv) pair —
         // one uniform shape for every target, so a symbol's address is

@@ -918,7 +918,7 @@ impl<'a> Analyzer<'a, '_> {
                 None => (false, false),
             };
             params.push(ParamType {
-                ty: self.decl_ty(&p.ty, &p.dims),
+                ty: self.decl_ty(&p.ty, &p.dims, None),
                 has_default,
                 default_is_lastclass: lastclass,
             });
@@ -936,14 +936,25 @@ impl<'a> Analyzer<'a, '_> {
     /// unspecified `[]` form (the M2 permissive rule: arbitrary
     /// dimension expressions are compile-time-executed by the language;
     /// M2 has no execution engine — the M3 const-eval subsumes this).
-    fn decl_ty(&mut self, ty: &'a Ty, dims: &'a [ArrayDim]) -> TypeId {
+    fn decl_ty(&mut self, ty: &'a Ty, dims: &'a [ArrayDim], init: Option<&'a Expr>) -> TypeId {
+        // `[]` dimension inference from a brace initializer (the
+        // reference counts the initializer's items and resizes the
+        // storage): supported when the declaration has a single
+        // dimension and it is the unspecified form.
+        let inferred = match (init, dims) {
+            (Some(Expr::InitList { items, .. }), [d]) if d.count.is_none() => {
+                Some(items.len() as i64)
+            }
+            _ => None,
+        };
         let mut result = self.resolve_ty(ty);
         for d in dims {
             let dim = d
                 .count
                 .as_ref()
                 .and_then(|e| self.fold(e))
-                .map(|c| c.as_int());
+                .map(|c| c.as_int())
+                .or(inferred);
             // An explicit dimension that does not fold is a deferred
             // const-eval obligation (M3): the interned type carries the
             // deferred identity, keeping such declarations distinct
@@ -1885,7 +1896,7 @@ impl<'a> Analyzer<'a, '_> {
                             );
                         }
                     }
-                    let ty = self.decl_ty(&p.ty, &p.dims);
+                    let ty = self.decl_ty(&p.ty, &p.dims, None);
                     // Recursive by-value containment — through array
                     // element chains and nested anonymous records —
                     // cannot terminate. Pointers and function pointers
@@ -2090,10 +2101,11 @@ impl<'a> Analyzer<'a, '_> {
             return;
         }
         // Array dimensions: an explicit non-positive dimension is an
-        // invalid size (HC-TYP-12); an unspecified dimension is fine.
+        // invalid size (HC-TYP-12); an unspecified dimension is fine
+        // (inferred from a brace initializer's item count).
         let ty = match &p.inline_class {
             Some(cd) => self.inline_var_ty(cd, p),
-            None => self.decl_ty(&p.ty, &p.dims),
+            None => self.decl_ty(&p.ty, &p.dims, p.init.as_ref()),
         };
         self.check_decl_dims(&p.dims, p.span);
         // Redefinition: an existing binding in the root scope. Built-in
@@ -2213,9 +2225,18 @@ impl<'a> Analyzer<'a, '_> {
             return;
         }
         self.check_decl_dims(&p.dims, p.span);
+        // Brace-list initialization is the static-storage form (the
+        // reference's local-declaration lane parses the initializer as
+        // a single expression): a brace list on an automatic local is
+        // a language rule, diagnosed at the initializer.
+        if !p.static_
+            && let Some(Expr::InitList { span, .. }) = p.init
+        {
+            self.diag(DiagId::LocalInitList, span, Vec::new());
+        }
         let ty = match &p.inline_class {
             Some(cd) => self.inline_var_ty(cd, p),
-            None => self.decl_ty(&p.ty, &p.dims),
+            None => self.decl_ty(&p.ty, &p.dims, p.init.as_ref()),
         };
         let id = self.push_symbol(Symbol::Var(VarSymbol {
             ty,

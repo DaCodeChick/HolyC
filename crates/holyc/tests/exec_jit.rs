@@ -469,3 +469,172 @@ fn switch_body_and_control_flow_mix() {
                U0 CF()\n{\n  \"fib=%d\\n\",Fib(13);\n  I64i d1=Add3(,5);\n  \"d1=%d\\n\",d1;\n  I64i i=3;\n  do { i--; } while (i>0);\n  \"i=%d\\n\",i;\n}\n";
     assert_eq!(run_ok("cf.hc", src, Some("CF")), "fib=233\nd1=15\ni=0\n");
 }
+
+// ---------------------------------------------------------------------------
+// M3 closure-remediation regressions (N-1 … N-4, N-2's lanes)
+// ---------------------------------------------------------------------------
+
+/// N-1: materializing a user-declared variadic extern's address is the
+/// same unsupported use as calling it — HC-C013 fires at the address
+/// site, never at a later indirect call through the pointer.
+#[test]
+fn variadic_extern_address_is_rejected() {
+    let src = "\nextern I64i printf(U8*, ...);\n\
+               U0 VA()\n{\n  I64i (*fp)(U8*, ...) = printf;\n  \"r=%d\\n\",fp(\"%d\\n\",42);\n}\n";
+    let run = exec_str("va.hc", src, Dialect::HolyC, Some("VA"));
+    assert_eq!(run.exit_code(), 1);
+    assert!(
+        run.diag_ids.iter().any(|id| id.contains("C013")),
+        "the variadic extern's address must carry HC-C013: {:?}",
+        run.diag_ids
+    );
+}
+
+/// N-1 (preserved forms): a function pointer to a user-defined HolyC
+/// variadic function is a first-class value — the indirect call rides
+/// the documented wire, and ordinary non-variadic externs keep
+/// resolving through the platform lookup.
+#[test]
+fn valid_function_pointer_forms_preserved() {
+    let src = "\nextern I64i abs(I64i);\n\
+               I64i tgt(I64i a, ...) { return a; }\n\
+               U0 VP()\n{\n  I64i (*fp)(I64i, ...) = tgt;\n  \"s=%d\\n\",fp(7,1,2,3);\n  \
+               I64i (*ap)(I64i) = abs;\n  \"v=%d\\n\",ap(-5);\n}\n";
+    assert_eq!(run_ok("vp.hc", src, Some("VP")), "s=7\nv=5\n");
+}
+
+/// N-2 (language rule, HC-D071): a brace-list initializer on an
+/// automatic local is rejected — brace lists are the static-storage
+/// form. The internal lowering invariant (HC-C012) must not fire.
+#[test]
+fn local_brace_init_is_a_language_rejection() {
+    let src = "\nU0 LB() { I64i a[3]={1,2,3}; \"x=%d\\n\",a[0]; }\n";
+    let run = exec_str("lb.hc", src, Dialect::HolyC, Some("LB"));
+    assert_eq!(run.exit_code(), 1);
+    assert!(
+        run.diag_ids.iter().any(|id| id.contains("D071")),
+        "the local brace list must carry HC-D071: {:?}",
+        run.diag_ids
+    );
+    assert!(
+        !run.diag_ids.iter().any(|id| id.contains("C012")),
+        "HC-C012 is the internal invariant, never this rejection: {:?}",
+        run.diag_ids
+    );
+}
+
+/// N-2: the static-storage brace-list lane — `[]` dimension inference,
+/// element widths and signedness, int/float element classes (each
+/// constant word normalized to the declared element class), and
+/// nested-array flattening.
+#[test]
+fn static_array_initializer_lanes() {
+    let src = "\nI64i inf[]={1,2,3};\n\
+               U8 b[4]={9,200,7,6};\n\
+               I8i c[2]={-1,127};\n\
+               F64 e[2]={1,2};\n\
+               I64i n[2][2]={{1,2},{3,4}};\n\
+               U0 SA()\n{\n  \"inf=%d %d\\n\",inf[0],inf[2];\n  \"b=%d %d\\n\",b[0],b[1];\n  \
+               \"c=%d %d\\n\",c[0],c[1];\n  \"e=%f %f\\n\",e[0],e[1];\n  \
+               \"n=%d %d %d %d\\n\",n[0][0],n[0][1],n[1][0],n[1][1];\n}\n";
+    assert_eq!(
+        run_ok("sa.hc", src, Some("SA")),
+        "inf=1 3\nb=9 200\nc=-1 127\ne=1 2\nn=1 2 3 4\n"
+    );
+}
+
+/// N-2 (HC-D072): an initializer list whose count differs from the
+/// declared aggregate (too many or too few) is an error — the storage
+/// is zeroed, never partially or silently filled.
+#[test]
+fn initializer_count_mismatch_rejected() {
+    let src = "\nI64i a[2]={1,2,3};\nU0 IC() { \"x=%d\\n\",a[0]; }\n";
+    let run = exec_str("ic.hc", src, Dialect::HolyC, Some("IC"));
+    assert_eq!(run.exit_code(), 1);
+    assert!(
+        run.diag_ids.iter().any(|id| id.contains("D072")),
+        "the excess list must carry HC-D072: {:?}",
+        run.diag_ids
+    );
+    let src = "\nI64i a[3]={1};\nU0 IC() { \"x=%d\\n\",a[0]; }\n";
+    let run = exec_str("ic2.hc", src, Dialect::HolyC, Some("IC"));
+    assert_eq!(run.exit_code(), 1);
+    assert!(
+        run.diag_ids.iter().any(|id| id.contains("D072")),
+        "the short list must carry HC-D072: {:?}",
+        run.diag_ids
+    );
+}
+
+/// N-2: a static local takes the same static-storage lane (brace list
+/// and `[]` inference), initialized once.
+#[test]
+fn static_local_array_initializer() {
+    let src = "\nU0 SL() { static I64i s[]={7,8}; \"s=%d %d\\n\",s[0],s[1]; }\n";
+    assert_eq!(run_ok("sl.hc", src, Some("SL")), "s=7 8\n");
+}
+
+/// N-3: the public verifier is total over malformed modules — the
+/// structured-error behaviour is asserted in `holyc-mir`'s
+/// `verify_malformed.rs`; this anchor records the closure item's
+/// identity in the end-to-end suite's documentation.
+const _N3_ANCHOR: &str =
+    "malformed modules verify without panicking (holyc-mir/tests/verify_malformed.rs)";
+
+/// N-4: a call to an extern the platform cannot resolve fails with a
+/// controlled error naming the symbol — never a JIT relocation panic
+/// and never a null address.
+#[test]
+fn unresolved_extern_is_controlled() {
+    let src = "\nextern I64i nosuchfn(I64i);\nU0 UE() { \"v=%d\\n\",nosuchfn(1); }\n";
+    let run = exec_str("ue.hc", src, Dialect::HolyC, Some("UE"));
+    assert_eq!(run.exit_code(), 1, "fatal: {:?}", run.fatal);
+    let fatal = run.fatal.expect("the run must fail with a fatal");
+    assert!(
+        fatal.contains("nosuchfn"),
+        "the fatal must name the symbol: {fatal}"
+    );
+}
+
+/// N-4 (preserved forms): an extern that is declared but never called
+/// stays legal (no resolution is required), and the host services keep
+/// resolving through the session's symbol table.
+#[test]
+fn unused_extern_declarations_stay_legal() {
+    let src = "\nextern I64i never_called(I64i);\nextern I64i also_never(I64i, I64i);\n\
+               U0 UD() { \"hi\\n\"; }\n";
+    assert_eq!(run_ok("ud.hc", src, Some("UD")), "hi\n");
+    // A platform-resolvable extern still links through the platform
+    // lookup (the precheck's positive path).
+    let src = "\nextern I64i abs(I64i);\nU0 UD2() { \"v=%d\\n\",abs(-5); }\n";
+    assert_eq!(run_ok("ud2.hc", src, Some("UD2")), "v=5\n");
+}
+
+/// O-8 (closure round): a `U0`-declared call in a value position has a
+/// **defined** value — 0 — never an undefined register (the reference
+/// declares the host print service `U0` too and leaves the value
+/// position untyped; ours fixes the value at 0 and records the choice).
+/// The auditor's nested shape (a host-service call feeding a variadic
+/// parameter's arithmetic) is pinned end to end.
+#[test]
+fn void_call_value_is_zero() {
+    let src = "\nU0 F() { \"f\\n\"; }\n\
+               U0 VC() { I64i x=F()+1; \"x=%d\\n\",x; }\n";
+    assert_eq!(run_ok("vc.hc", src, Some("VC")), "f\nx=1\n");
+    // The host service in the same position: defined 0, no diagnostic.
+    let src = "\nI64i F(I64i a, ...) { return a+Print(\"\",0); }\n\
+               U0 VC2() { \"x=%d\\n\",F(Print(\"inner %d\\n\",9),5,6); }\n";
+    assert_eq!(run_ok("vc2.hc", src, Some("VC2")), "inner 9\nx=0\n");
+}
+
+/// O-4 (closure round): pointer **difference** between two pointer
+/// forms is elementwise and deterministic (`(p+3)-p` = 3 — the same
+/// element-count conversion the reference's binary-op lowering makes).
+/// The mixed scalar−pointer shapes stay address-embedded in both
+/// implementations and are deliberately not pinned.
+#[test]
+fn pointer_difference_is_elementwise() {
+    let src = "\nU0 PD()\n{\n  I64i arr[4];\n  arr[0]=100; arr[3]=7;\n  \
+               I64i *p=arr;\n  \"d=%d\\n\",(p+3)-p;\n  \"d0=%d\\n\",p-p;\n}\n";
+    assert_eq!(run_ok("pd.hc", src, Some("PD")), "d=3\nd0=0\n");
+}

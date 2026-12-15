@@ -54,6 +54,18 @@ pub fn verify(module: &Module) -> Vec<VerifyError> {
                 func: name.clone(),
                 message: "return type not set".into(),
             });
+        } else if module.types.try_get(f.ret).is_none() {
+            // A dangling return identity (the module's type table was
+            // replaced or the identity came from another context):
+            // reported, never indexed.
+            errors.push(VerifyError {
+                func: name.clone(),
+                message: format!(
+                    "return type identity {} is not in the module's type table",
+                    f.ret.0
+                )
+                .into(),
+            });
         }
         if f.blocks.is_empty() {
             errors.push(VerifyError {
@@ -61,6 +73,21 @@ pub fn verify(module: &Module) -> Vec<VerifyError> {
                 message: "function has no blocks".into(),
             });
             continue;
+        }
+        if f.entry.0 as usize >= f.blocks.len() {
+            // An out-of-range entry (an identity smuggled from another
+            // builder context): the reachability walk would index past
+            // the table — reported, and the remaining structure checks
+            // still run.
+            errors.push(VerifyError {
+                func: name.clone(),
+                message: format!(
+                    "entry block {} is beyond the {} declared blocks",
+                    f.entry.0,
+                    f.blocks.len()
+                )
+                .into(),
+            });
         }
         verify_function(module, fi, &mut errors);
     }
@@ -102,24 +129,58 @@ fn verify_function(module: &Module, fi: usize, errors: &mut Vec<VerifyError>) {
         }
     }
 
-    // (6) reachability from the entry.
-    let mut reachable = vec![false; f.blocks.len()];
-    let mut work = vec![f.entry];
-    reachable[f.entry.0 as usize] = true;
-    while let Some(b) = work.pop() {
-        if b.0 as usize >= f.blocks.len() {
-            continue;
+    // (6) reachability from the entry (skipped — already reported by
+    // the caller — when the entry itself is out of range).
+    if (f.entry.0 as usize) < f.blocks.len() {
+        let mut reachable = vec![false; f.blocks.len()];
+        let mut work = vec![f.entry];
+        reachable[f.entry.0 as usize] = true;
+        while let Some(b) = work.pop() {
+            if b.0 as usize >= f.blocks.len() {
+                continue;
+            }
+            for t in block_successors(&f.blocks[b.0 as usize].term) {
+                if (t.0 as usize) < f.blocks.len() && !reachable[t.0 as usize] {
+                    reachable[t.0 as usize] = true;
+                    work.push(t);
+                }
+            }
         }
-        for t in block_successors(&f.blocks[b.0 as usize].term) {
-            if (t.0 as usize) < f.blocks.len() && !reachable[t.0 as usize] {
-                reachable[t.0 as usize] = true;
-                work.push(t);
+        for (bi, r) in reachable.iter().enumerate() {
+            if !r {
+                push(format!("block {bi} is not reachable from the entry"));
             }
         }
     }
-    for (bi, r) in reachable.iter().enumerate() {
-        if !r {
-            push(format!("block {bi} is not reachable from the entry"));
+
+    // (0) Type identities resolve in the module's table — checked
+    // first, so every later lookup may assume a resolvable identity
+    // (a dangling one is reported once per distinct identity, never
+    // indexed).
+    {
+        let mut seen: Vec<crate::ty::TyId> = Vec::new();
+        let report =
+            |t: crate::ty::TyId, seen: &mut Vec<crate::ty::TyId>, push: &mut dyn FnMut(String)| {
+                if module.types.try_get(t).is_none() && !seen.contains(&t) {
+                    seen.push(t);
+                    push(format!(
+                        "type identity {} is not in the module's type table",
+                        t.0
+                    ));
+                }
+            };
+        for p in &f.params {
+            report(p.ty, &mut seen, &mut |m| push(m));
+        }
+        for (_, t) in &f.vregs {
+            report(*t, &mut seen, &mut |m| push(m));
+        }
+        for b in &f.blocks {
+            for instr in &b.instrs {
+                for (_, t) in &instr.results {
+                    report(*t, &mut seen, &mut |m| push(m));
+                }
+            }
         }
     }
 
@@ -197,7 +258,10 @@ fn verify_function(module: &Module, fi: usize, errors: &mut Vec<VerifyError>) {
         // off a value-returning function is legal (HC-FUN-21:
         // undefined value, no diagnostic) — not a finding.
         if let Term::Return { val: Some(v) } = &b.term
-            && matches!(module.types.get(f.ret), MirType::Int { .. } | MirType::F64)
+            && matches!(
+                module.types.try_get(f.ret),
+                Some(MirType::Int { .. }) | Some(MirType::F64)
+            )
             && let Value::Reg(r) = *v
             && !f.vregs.get(r.0 as usize).is_some_and(|(_, t)| *t == f.ret)
         {
@@ -334,18 +398,20 @@ fn check_uses(
     let mut check = |v: Value| {
         if let Value::Reg(r) = v {
             let ri = r.0 as usize;
-            if ri < defined_by.len() {
-                if defined_by[ri].is_none() && !local_defs.contains(&ri) {
-                    push(format!("block {bi}: register {ri} used before definition"));
-                } else if let Some(db) = defined_by[ri]
-                    && db != usize::MAX
-                    && db != bi
-                    && !dom[bi].contains(&db)
-                {
-                    push(format!(
-                        "block {bi}: register {ri} used from non-dominating block {db}"
-                    ));
-                }
+            if ri >= defined_by.len() {
+                // A register identity beyond the table (a foreign
+                // context): reported, never indexed.
+                push(format!("block {bi}: register {ri} beyond the table"));
+            } else if defined_by[ri].is_none() && !local_defs.contains(&ri) {
+                push(format!("block {bi}: register {ri} used before definition"));
+            } else if let Some(db) = defined_by[ri]
+                && db != usize::MAX
+                && db != bi
+                && !dom[bi].contains(&db)
+            {
+                push(format!(
+                    "block {bi}: register {ri} used from non-dominating block {db}"
+                ));
             }
         }
     };
@@ -414,7 +480,11 @@ fn check_term_uses(
     let mut check = |v: Value| {
         if let Value::Reg(r) = v {
             let ri = r.0 as usize;
-            if ri < defined_by.len() && defined_by[ri].is_none() && !local_defs.contains(&ri) {
+            if ri >= defined_by.len() {
+                push(format!(
+                    "block {bi}: terminator uses register {ri} beyond the table"
+                ));
+            } else if defined_by[ri].is_none() && !local_defs.contains(&ri) {
                 push(format!(
                     "block {bi}: terminator uses register {ri} before definition"
                 ));
@@ -445,12 +515,14 @@ fn check_domains(
             Value::Const(crate::ir::Const::Float(_)) => Some(MirLane::Float),
             Value::Reg(r) => {
                 let t = vregs.get(r.0 as usize)?.1;
-                match ctx.get(t) {
-                    MirType::F64 => Some(MirLane::Float),
-                    MirType::Ptr(_) | MirType::FunPtr => Some(MirLane::Ptr),
-                    MirType::Int { bits: 64, .. } => Some(MirLane::Word),
-                    MirType::Void | MirType::Struct(_) | MirType::Array { .. } => None,
-                    MirType::Int { .. } => Some(MirLane::Word),
+                // A dangling type identity resolves to no lane (the
+                // domain verdict reports it; the lookup never indexes
+                // — the checked counterpart of `TypeCtx::get`).
+                match ctx.try_get(t) {
+                    Some(MirType::F64) => Some(MirLane::Float),
+                    Some(MirType::Ptr(_) | MirType::FunPtr) => Some(MirLane::Ptr),
+                    Some(MirType::Int { .. }) => Some(MirLane::Word),
+                    Some(MirType::Void | MirType::Struct(_) | MirType::Array { .. }) | None => None,
                 }
             }
         }

@@ -508,7 +508,7 @@ is *strengthened* by the reference's own host-interop mechanism: `_extern`/
    the same rules as compiled calls — internally consistent; divergence from
    the reference's internal ABI is documented (prebuilt TOSB/ZXE interop
    deferred, §8.3).
-8. **`interrupt`/`haserrcode`** (IRET-based, `OptPass789A.HC` ~380–420) are
+10. **`interrupt`/`haserrcode`** (IRET-based, `OptPass789A.HC` ~380–420) are
    x86 attribute-level; T-class diagnostic on AArch64.
 
 ### 8.2 Execution model: top-level auto-execution (F19) **[P — revised]**

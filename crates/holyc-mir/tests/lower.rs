@@ -379,6 +379,34 @@ fn unresolvable_global_initializer_diagnosed() {
 /// `DiagId::LoweringUnresolved` (HC-C012) are asserted below.
 const _MATRIX_ANCHOR_C01X: &str = "HC-C012 HC-C013 HC-C014 HC-C015";
 
+/// HC-D072 (`DiagId::InitializerCountMismatch`): the static-storage
+/// brace-list initializer is count-checked against the declared
+/// aggregate — too many or too few items are diagnosed (the reference
+/// consumes exactly the declared count), and the storage is zeroed
+/// rather than partially or silently filled.
+#[test]
+fn initializer_count_mismatch_is_rejected() {
+    // Too many items.
+    let ds = ids("I64i a[2]={1,2,3}; U0 R() { return a[0]; }");
+    assert!(
+        ds.contains(&DiagId::InitializerCountMismatch),
+        "HC-D072 must fire on an excess initializer list: {ds:?}"
+    );
+    // Too few items.
+    let ds = ids("I64i a[3]={1}; U0 R() { return a[0]; }");
+    assert!(
+        ds.contains(&DiagId::InitializerCountMismatch),
+        "HC-D072 must fire on a short initializer list: {ds:?}"
+    );
+    // An exact list (nested lists flatten to the declared count): no
+    // diagnostic.
+    let ds = ids("I64i m[2][2]={{1,2},{3,4}}; U0 R() { return m[0][0]; }");
+    assert!(
+        !ds.contains(&DiagId::InitializerCountMismatch),
+        "an exact nested initializer must not fire HC-D072: {ds:?}"
+    );
+}
+
 /// HC-C013 (`DiagId::VariadicExternAbi`): a call to a user-declared
 /// variadic external function is explicitly rejected — the platform C
 /// variadic ABI is not materialized, and the hidden host shape is never

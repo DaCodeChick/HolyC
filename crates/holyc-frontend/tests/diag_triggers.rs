@@ -144,3 +144,19 @@ fn assert_failed_trigger() {
     let ds = lex_ids_of("#assert x;\n");
     assert!(!ds.contains(&DiagId::AssertFailed), "{ds:?}");
 }
+
+/// HC-D071 (`LocalInitList`): a brace-list initializer on an
+/// automatic-storage local is a language rule (brace lists are the
+/// static-storage form). A static local takes the same list through
+/// the static-storage lane — no diagnostic.
+#[test]
+fn local_init_list_trigger() {
+    assert_emits("U0 f() { I64i a[2]={1,2}; }", DiagId::LocalInitList);
+    assert_emits("U0 f() { U8 b[]={'h','i'}; }", DiagId::LocalInitList);
+    // A static local keeps the static-storage form: no HC-D071.
+    let ds = ids_of("U0 f() { static I64i s[2]={1,2}; }");
+    assert!(!ds.contains(&DiagId::LocalInitList), "{ds:?}");
+    // A single-expression local initializer is untouched.
+    let ds = ids_of("U0 f() { I64i x=5; }");
+    assert!(!ds.contains(&DiagId::LocalInitList), "{ds:?}");
+}

@@ -106,6 +106,10 @@ fn disposition(id: DiagId) -> Disposition {
         AstDepthExceeded => Disposition::Trigger(&["crates/holyc-frontend/tests/ast_depth.rs"]),
         AssertFailed => Disposition::Trigger(&["crates/holyc-frontend/tests/diag_triggers.rs"]),
         DuplicateMember => Disposition::Trigger(&["crates/holyc-frontend/tests/member_names.rs"]),
+        // HC-D071 is a semantic-analysis rule (the analyzer's local
+        // declaration lane), so its identity trigger lives with the
+        // other sema-emitted conditions.
+        LocalInitList => Disposition::Trigger(&["crates/holyc-frontend/tests/diag_triggers.rs"]),
         // -- Triggered by the M3 MIR-lowering suite -------------------------
         // The condition fires in the lowering pass (the frontend never
         // emits the T-class or the M3 const-eval condition itself).
@@ -114,7 +118,11 @@ fn disposition(id: DiagId) -> Disposition {
         | LoweringUnresolved
         | VariadicExternAbi
         | VariadicArgOverflow
-        | IndirectCallSignature => Disposition::Trigger(&["crates/holyc-mir/tests/lower.rs"]),
+        | IndirectCallSignature
+        // HC-D072 fires in the lowering pass's static-storage
+        // initializer lane (the item count is checked against the
+        // declared aggregate there).
+        | InitializerCountMismatch => Disposition::Trigger(&["crates/holyc-mir/tests/lower.rs"]),
         // -- Deferred: no emitter in any current scope ---------------------
         OrgInFunAsm
         | MultipleOrg
