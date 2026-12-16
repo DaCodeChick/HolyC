@@ -15,6 +15,7 @@ use crate::ir::{
     Block, BlockId, FuncId, Instr, InstrKind, Local, MirFunction, Param, Term, VRegId, Value,
 };
 use crate::ty::TyId;
+use crate::verify::block_successors;
 
 /// Builds one MIR function.
 #[derive(Debug)]
@@ -80,16 +81,90 @@ impl FnBuilder {
 
     /// Consumes the builder, returning the function.
     ///
+    /// Unreachable blocks are **dropped** and every terminator edge
+    /// remapped: the lowering reserves placeholder blocks that no
+    /// control-flow edge can reach (a sub-switch porch's first-walk
+    /// placeholder, a `label:` never jumped to and never fallen into),
+    /// and unreachable code is unobservable — dropping it keeps the
+    /// function's semantics while satisfying the verifier's
+    /// reachability requirement. Blocks are only dropped when none of
+    /// their predecessors survive, so a reachable block's edges are
+    /// never rewritten.
+    ///
     /// # Panics
     ///
     /// Panics if a block was left without a terminator (the builder
     /// contract: every created block is terminated before `finish`).
-    pub fn finish(self) -> MirFunction {
+    pub fn finish(mut self) -> MirFunction {
         debug_assert!(
             self.open.is_empty(),
             "every block must be terminated before finish"
         );
+        self.compact_unreachable();
         self.func
+    }
+
+    /// Drops unreachable blocks and remaps the surviving terminators'
+    /// edges (see [`FnBuilder::finish`]).
+    fn compact_unreachable(&mut self) {
+        let count = self.func.blocks.len();
+        // Reachability from the entry over terminator edges; edges to
+        // out-of-range blocks are ignored here (the verifier reports
+        // them — lowering never produces one).
+        let mut reachable = vec![false; count];
+        let mut work = vec![BlockId(0)];
+        reachable[0] = true;
+        while let Some(b) = work.pop() {
+            for t in block_successors(&self.func.blocks[b.0 as usize].term) {
+                let ix = t.0 as usize;
+                if ix < count && !reachable[ix] {
+                    reachable[ix] = true;
+                    work.push(t);
+                }
+            }
+        }
+        if reachable.iter().all(|r| *r) {
+            return; // the common shape: nothing to do
+        }
+        // Old index → new index (dropped blocks map to themselves; no
+        // surviving edge targets one, so the value is never read).
+        let mut map = vec![0u32; count];
+        let mut kept = Vec::with_capacity(count);
+        for (old, block) in self.func.blocks.drain(..).enumerate() {
+            if !reachable[old] {
+                continue;
+            }
+            map[old] = kept.len() as u32;
+            kept.push(block);
+        }
+        self.func.blocks = kept;
+        for block in &mut self.func.blocks {
+            block.term = match std::mem::replace(&mut block.term, Term::Return { val: None }) {
+                Term::Jump(t) => Term::Jump(BlockId(map[t.0 as usize])),
+                Term::Branch { cond, then, els } => Term::Branch {
+                    cond,
+                    then: BlockId(map[then.0 as usize]),
+                    els: BlockId(map[els.0 as usize]),
+                },
+                Term::Switch {
+                    val,
+                    mut cases,
+                    default,
+                    next,
+                } => {
+                    for c in &mut cases {
+                        c.2 = BlockId(map[c.2.0 as usize]);
+                    }
+                    Term::Switch {
+                        val,
+                        cases,
+                        default: default.map(|d| BlockId(map[d.0 as usize])),
+                        next: BlockId(map[next.0 as usize]),
+                    }
+                }
+                r => r,
+            };
+        }
     }
 
     /// Creates a new open block **without switching** to it; returns

@@ -44,6 +44,7 @@ fn disposition(id: DiagId) -> Disposition {
         | DuplicateCase
         | DuplicateLabel
         | UndefinedLabel
+        | GotoIntoProtectedRegion
         | InvalidArraySize
         | PointerTooDeep
         | ExpectedType
@@ -114,6 +115,7 @@ fn disposition(id: DiagId) -> Disposition {
         // The condition fires in the lowering pass (the frontend never
         // emits the T-class or the M3 const-eval condition itself).
         DollarAddressConstrained
+        | LockCapabilityGated
         | UnresolvedConstant
         | LoweringUnresolved
         | VariadicExternAbi

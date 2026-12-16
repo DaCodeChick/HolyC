@@ -335,7 +335,9 @@ fn check_storage(
     }
 }
 
-fn block_successors(term: &Term) -> Vec<BlockId> {
+/// The terminator's successor blocks (shared with the builder's
+/// unreachable-block compaction).
+pub(crate) fn block_successors(term: &Term) -> Vec<BlockId> {
     match term {
         Term::Jump(t) => vec![*t],
         Term::Branch { then, els, .. } => vec![*then, *els],

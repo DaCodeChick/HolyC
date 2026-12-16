@@ -1,0 +1,15 @@
+# T10 — a switch case range wider than 0xFFFF is rejected (HC-STM-08).
+# `sema` kind: exact diagnostic identity + span (HC-D019 at the range).
+# The range check is a semantic-lane diagnostic, so the sema kind runs it.
+id = "T10"
+dialect = "holyC"
+kind = "sema"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/t10-range.hc"
+expect_exit = 1
+expect_diag = ["HC-D019"]
+# Span assertion (F8): the range is reported at the `...` expression,
+# line 8, column 21 of the fixture.
+expect_diag_spans = ["8:21"]

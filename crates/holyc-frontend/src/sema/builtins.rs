@@ -198,6 +198,19 @@ pub const IMPLICIT_PRINT: &str = "Print";
 /// The implicit char-led call target name.
 pub const IMPLICIT_PUTCHARS: &str = "PutChars";
 
+/// The exception `throw` surface (M4; the reference's `U0 throw(I64)`):
+/// raises the payload to the innermost installed protected region.
+pub const IMPLICIT_THROW: &str = "throw";
+
+/// The payload accessor `ExceptCh()` (M4): the running exception's
+/// character payload (0 when no exception is in flight).
+pub const IMPLICIT_EXCEPT_CH: &str = "ExceptCh";
+
+/// The caller-chain accessor `Caller(I64)` (M4; the reference's
+/// `U8 *Caller(I64 num)`): the return address `num` frames up the
+/// frame-pointer chain (0 when the chain ends).
+pub const IMPLICIT_CALLER: &str = "Caller";
+
 #[cfg(test)]
 mod tests {
     use super::*;

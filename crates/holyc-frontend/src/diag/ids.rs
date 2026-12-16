@@ -210,6 +210,9 @@ pub enum DiagId {
     /// A `$$` address value patched at function granularity because
     /// site-precise patching is unavailable for the construct.
     DollarAddressConstrained,
+    /// `lock{}` applies no LOCK prefixes on this target; the body's
+    /// semantics are unchanged (HC-STM-16, F18).
+    LockCapabilityGated,
 
     // ---- C-class: compiler-original ----
     /// An `#include` target could not be opened.
@@ -261,6 +264,14 @@ pub enum DiagId {
     /// remainder, so a mismatch is an error rather than a silently
     /// truncated or zero-filled initialization.
     InitializerCountMismatch,
+    /// A `goto` targeting a label defined inside a *deeper* protected
+    /// region than the `goto` site (`HC-D073`): jumping into a region
+    /// whose handler is not installed on the path would desynchronize
+    /// the handler stack from the region analysis (the target's exit
+    /// edges would untry handlers that were never installed there), so
+    /// the jump is rejected. Jumping *out* (or level) is sound: the
+    /// lowering untries the regions the `goto` exits.
+    GotoIntoProtectedRegion,
     /// An expression's semantic resolution is missing during MIR
     /// lowering — an internal invariant violation, reported as a
     /// controlled failure (implementation limitation).
@@ -542,6 +553,9 @@ diagnostics! {
     InitializerCountMismatch => code 72, class Language, severity Error,
         message "initializer list supplies {} item(s); the declared aggregate holds {}",
         condition "an initializer list's item count differs from the declared aggregate's element count (too many or too few — a language rule: the reference compiler consumes exactly the declared count)";
+    GotoIntoProtectedRegion => code 73, class Language, severity Error,
+        message "goto cannot jump into a protected region",
+        condition "a goto targeting a label defined inside a try body the goto site is not protected by (handler-stack synchronization rule: the target's exit edges would untry handlers the jump never installed)";
 
     // ---- C-class: compiler-original (HC-C001…) ----
     IncludeOpen => code 1, class Compiler, severity Error,
@@ -603,6 +617,9 @@ diagnostics! {
     DollarAddressConstrained => code 1, class Target, severity Warning,
         message "'$$' address patch is function-granular on this target",
         condition "'$$' used as a value where the patch-point mechanism resolves to the enclosing function's address rather than the exact use-site offset (capability-constrained; never silent)";
+    LockCapabilityGated => code 2, class Target, severity Warning,
+        message "`lock{}` applies no LOCK prefixes on this target; semantics unchanged",
+        condition "a `lock{}` block was compiled on a target without the LOCK-prefix capability (HC-STM-16/F18); the body is compiled with its ordinary semantics — the prefix class is x86-specific and this backend never emits it, and a generic mutex is never substituted";
 }
 
 #[cfg(test)]

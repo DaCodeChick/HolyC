@@ -16,6 +16,10 @@ path = "src/main.rs"
 holyc-frontend = { path = "../holyc-frontend" }
 holyc-mir = { path = "../holyc-mir" }
 holyc-codegen = { path = "../holyc-codegen" }
+# The freestanding runtime (zero dependencies, permissive license —
+# boundary-enforced): the exec lane registers its exception machinery
+# and owns the session-root boundary.
+holyc-runtime = { path = "../holyc-runtime" }
 # Pinned + M0-verified backend (research/notes/backend-verification.md).
 # The JIT session lands with M3; the dependencies are declared now so the
 # pin and the boundary/license rules are enforced from M0. The M3 exec

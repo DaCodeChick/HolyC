@@ -1,0 +1,14 @@
+// TZ-16 (ZealC differential seed, HC-STM-05/05a): a bare-case switch
+// without `end:` compiles cleanly — the group-less switch's closing `}`
+// is legal in both trees (Demo/NullCase.HC ships without `end:`; the
+// "Missing 'end'" error fires only for an open `start:` group).
+U0 TZ16(I64i x)
+{
+  I64i a;
+  switch (x)
+  {
+    case 1: a = 1;
+    case: a = 2;
+    default: a = 4;
+  }
+}

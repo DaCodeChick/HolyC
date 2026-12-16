@@ -1,12 +1,12 @@
-# T23 — a switch with no matching case and no `default:` parses cleanly
-# (HC-STM-10). The runtime fall-through (resume after the switch) is
-# implemented at M3 (the MIR `switch` carries its resume block; probe
-# `nomatch2` + the exec-lane regression tests cover it).
+# T23 — no matching case and no `default:` (HC-STM-10).
+# Execution gate (M4): execution resumes immediately after the switch.
 id = "T23"
 dialect = "holyC"
-kind = "unit"
+kind = "exec"
 targets = ["any"]
 evidence = "source-derived"
 status = "active"
 source = "fixtures/t23-switch-nomatch.hc"
+entry = "T23"
 expect_exit = 0
+expect_stdout = "after\n"

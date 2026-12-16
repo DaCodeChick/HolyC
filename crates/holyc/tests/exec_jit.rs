@@ -638,3 +638,274 @@ fn pointer_difference_is_elementwise() {
                I64i *p=arr;\n  \"d=%d\\n\",(p+3)-p;\n  \"d0=%d\\n\",p-p;\n}\n";
     assert_eq!(run_ok("pd.hc", src, Some("PD")), "d=3\nd0=0\n");
 }
+
+// ---------------------------------------------------------------------------
+// M4: switch completeness (HC-STM-05…11, 05a)
+// ---------------------------------------------------------------------------
+
+/// HC-STM-06: bare `case:` labels auto-number — the first bare case is 0,
+/// each subsequent bare case is one above the previous case's value; the
+/// counter continues from an explicit value or a range's upper bound.
+#[test]
+fn switch_nullcase_auto_numbers() {
+    let src = "\nU0 SNC()\n{\n  I64i i;\n  for (i=0;i<12;i++)\n    switch (i) {\n      \
+               case: \"a\"; break;\n      case: \"b\"; break;\n      \
+               case 10: \"j\"; break;\n      case: \"k\"; break;\n      \
+               default: \"d\"; break;\n    }\n  \"\\n\";\n}\n";
+    assert_eq!(run_ok("snc.hc", src, Some("SNC")), "abddddddddjk\n");
+}
+
+/// HC-STM-06/07: a bare case after a range continues from the range's
+/// (normalized) upper bound; reversed bounds normalize.
+#[test]
+fn switch_bare_case_continues_from_range() {
+    let src = "\nU0 BCR()\n{\n  I64i i;\n  for (i=5;i<9;i++)\n    switch (i) {\n      \
+               case 7...5: \"r\"; break;\n  // reversed bounds\n      \
+               case: \"s\"; break;\n    }\n  \"|\";\n}\n";
+    // i=5..7 → "r"; i=8 → prev is 7 → case 8 → "s".
+    assert_eq!(run_ok("bcr.hc", src, Some("BCR")), "rrrs|");
+}
+
+/// HC-STM-05a (original SubSwitch-shaped regression): a bare case runs
+/// without the group's epilogue; a grouped case's `break` lands on the
+/// `end:` block and falls through the epilogue. Mirrors the observable
+/// mechanism of the reference's `Demo/SubSwitch.HC` with original
+/// content: dispatch into a grouped case also runs the group's front
+/// porch (the reference `SUB_CALL`s it at every case entry).
+#[test]
+fn subswitch_epilogue_fallthrough() {
+    let src = "\nU0 SS()\n{\n  I64i i;\n  for (i=0;i<6;i++)\n    switch (i) {\n      \
+               case 0: \"zero \"; break;\n      case 2: \"two \"; break;\n      \
+               case 4: \"four \"; break;\n      start:\n        \"[\";\n        \
+               case 1: \"one\"; break;\n        case 3: \"three\"; break;\n        \
+               case 5: \"five\"; break;\n      end:\n        \"] \";\n        \
+               break;\n    }\n  \"\\n\";\n}\n";
+    assert_eq!(
+        run_ok("ss.hc", src, Some("SS")),
+        "zero [one] two [three] four [five] \n"
+    );
+}
+
+/// HC-STM-05a: nested `start:` groups — dispatch into a case of the inner
+/// group runs **every** open group's porch outermost-first; the inner
+/// group's `break` falls through the inner epilogue only.
+#[test]
+fn subswitch_nested_groups() {
+    let src = "\nU0 NG()\n{\n  I64i i;\n  for (i=0;i<3;i++)\n    switch (i) {\n      \
+               start:\n        \"A\";\n        case 1: \"1\"; break;\n        \
+               start:\n          \"B\";\n          case 2: \"2\"; break;\n        \
+               end:\n          \"b\";\n          break;\n      end:\n        \
+               \"a\";\n        break;\n    }\n  \"|\";\n}\n";
+    // i=0: no match, no default → nothing. i=1: A + 1 + outer epilogue
+    // a. i=2: A + B + 2 + inner epilogue b + (its `break` targets the
+    // outer group's `end:` — the group popped at `end:` restores the
+    // outer break scope, exactly as the reference's `head.last` does)
+    // + outer epilogue a.
+    assert_eq!(run_ok("ng.hc", src, Some("NG")), "A1aAB2ba|");
+}
+
+/// HC-STM-05a: fall-through into a group region runs the porch exactly
+/// once, then the case bodies chain (a fall-through into a *later*
+/// grouped case does not re-run the porch).
+#[test]
+fn subswitch_fallthrough_runs_porch_once() {
+    let src = "\nU0 SFT()\n{\n  I64i c=0;\n  I64i i=0;\n  switch (i) {\n    \
+               start:\n      c=c+1;\n      case 0: c=c+10;\n      \
+               case 1: c=c+100; break;\n    end:\n      break;\n  }\n  \
+               \"%d\\n\",c;\n}\n";
+    assert_eq!(run_ok("sft.hc", src, Some("SFT")), "111\n");
+}
+
+/// HC-STM-05a: a porch declaration's initializer executes once per porch
+/// execution (the reference calls the porch as a subroutine), and the
+/// declaration-alignment queue stays aligned with declarations that
+/// follow the switch.
+#[test]
+fn subswitch_porch_declaration_reruns() {
+    let src = "\nU0 SPD()\n{\n  I64i n=0;\n  I64i i;\n  for (i=0;i<3;i++) {\n    \
+               switch (i) {\n      case 9: break;\n      start:\n        \
+               I64i t=n+1;\n        n=t;\n        case 1: n=n+10; break;\n        \
+               case 2: n=n+20; break;\n      end:\n        break;\n    }\n    \
+               I64i z=100;\n    n=n+z-z;\n  }\n  \"%d\\n\",n;\n}\n";
+    // i=1: porch t=1,n=1 → case1 n=11. i=2: porch t=12,n=12 → case2 n=32.
+    assert_eq!(run_ok("spd.hc", src, Some("SPD")), "32\n");
+}
+
+/// HC-STM-05a: `default:` inside a group is dispatchable and its `break`
+/// targets the group's `end:` block.
+#[test]
+fn subswitch_default_in_group() {
+    let src = "\nU0 SDG()\n{\n  I64i i;\n  for (i=0;i<3;i++)\n    switch (i) {\n      \
+               start:\n        \"[\";\n        case 0: \"z\"; break;\n        \
+               default: \"o\"; break;\n      end:\n        \"]\";\n        break;\n    \
+               }\n  \"|\";\n}\n";
+    // i=0: case 0 (grouped) → porch + "z" → epilogue "]".
+    // i=1,2: default (grouped) → porch + "o" → epilogue "]".
+    assert_eq!(run_ok("sdg.hc", src, Some("SDG")), "[z][o][o]|");
+}
+
+// ---------------------------------------------------------------------------
+// M4: the exception model (HC-STM-12…15, HC-STM-17)
+// ---------------------------------------------------------------------------
+
+/// The core contract: `throw` selects the innermost installed region;
+/// the catch lane observes the payload via `ExceptCh()`; the try body's
+/// code after the throw never runs; and a caught exception terminates
+/// the enclosing function (the reference's catch-ends-in-RET).
+#[test]
+fn try_catch_payload_and_termination() {
+    let src = "\nU0 TC()\n{\n  \"a\";\n  try { \"b\"; throw('P'); \"c\"; }\n  \
+               catch { \"got:%c\\n\",ExceptCh(); }\n  \"d\";\n}\n";
+    // "b" runs before the throw; "c" never does; the catch terminates
+    // the function: "d" never prints.
+    assert_eq!(run_ok("tc.hc", src, Some("TC")), "abgot:P\n");
+}
+
+/// The normal path: a try body that does not throw runs the untry edge
+/// and execution continues after the statement — no stale handler is
+/// left behind (a later throw in the same function still finds the
+/// region it belongs to, and never an expired one).
+#[test]
+fn try_normal_path_continues() {
+    let src = "\nU0 TN()\n{\n  I64i x=0;\n  try { x=1; } catch { x=99; }\n  \
+               \"x=%d\\n\",x;\n  try { throw(7); } catch { \"caught:%d\\n\",ExceptCh(); }\n}\n";
+    assert_eq!(run_ok("tn.hc", src, Some("TN")), "x=1\ncaught:7\n");
+}
+
+/// Nested regions: the innermost installed region wins; a re-throw from
+/// the inner catch lane propagates to the outer region.
+#[test]
+fn nested_try_innermost_and_rethrow() {
+    let src = "\nU0 NT()\n{\n  try {\n    try { throw(1); }\n    \
+               catch { throw(2); }\n  }\n  catch { \"outer:%d\\n\",ExceptCh(); }\n}\n";
+    assert_eq!(run_ok("nt.hc", src, Some("NT")), "outer:2\n");
+}
+
+/// A `return` out of a protected region untries it (the reference's
+/// try_cnt rule): the next protected region in the caller installs and
+/// selects correctly — no expired handler is resumed.
+#[test]
+fn return_out_of_try_untries() {
+    let src = "\nI64i Maybe(I64i go)\n{\n  try { if (go) return 42; throw(5); }\n  \
+               catch { return 7; }\n}\n\
+               U0 RT()\n{\n  \"%d\\n\",Maybe(1);\n  \"%d\\n\",Maybe(0);\n  \
+               try { throw(9); } catch { \"late:%d\\n\",ExceptCh(); }\n}\n";
+    assert_eq!(run_ok("rt.hc", src, Some("RT")), "42\n7\nlate:9\n");
+}
+
+/// A `goto` out of a protected region untries the regions it exits; the
+/// function's later protected region still selects correctly.
+#[test]
+fn goto_out_of_try_untries() {
+    let src = "\nU0 GT()\n{\n  try { goto out; throw(3); } catch { \"bad\\n\"; }\n  \
+               out:\n  try { throw(4); } catch { \"ok:%d\\n\",ExceptCh(); }\n}\n";
+    assert_eq!(run_ok("gt.hc", src, Some("GT")), "ok:4\n");
+}
+
+/// A `break` out of a loop inside a protected region stays inside the
+/// region (no untry); the region's own exit edges remain sound.
+#[test]
+fn break_inside_try_stays_protected() {
+    let src = "\nU0 BT()\n{\n  I64i n=0;\n  try {\n    for (I64i i=0;i<3;i++) {\n      \
+               if (i==1) break;\n      n++;\n    }\n    throw('K');\n  }\n  \
+               catch { \"n=%d ch=%c\\n\",n,ExceptCh(); }\n}\n";
+    assert_eq!(run_ok("bt.hc", src, Some("BT")), "n=1 ch=K\n");
+}
+
+/// The `Caller(i)` advisory surface: inside a nested JIT call the
+/// frame-pointer chain is live, so `Caller(1)` is non-zero. (Advisory:
+/// the exact chain values are target-shaped; the contract checked here
+/// is liveness, per the M4 fixture plan.)
+#[test]
+fn caller_chain_advisory() {
+    let src = "\nU0 Up(I64i k)\n{\n  I64i a=Caller(k)(I64i);\n  \"up=%d\\n\",a != 0;\n}\n\
+               U0 CA()\n{\n  Up(1);\n  I64i z=Caller(0)(I64i);\n  \
+               \"self=%d\\n\",z != 0;\n}\n";
+    // The chain values are target-shaped; the advisory contract is
+    // liveness (both report a non-zero chain entry).
+    let out = run_ok("ca.hc", src, Some("CA"));
+    assert!(
+        out.contains("up=1") && out.contains("self=1"),
+        "out: {out:?}"
+    );
+}
+
+/// Repeated handling without stale state: a caught exception terminates
+/// its function (the reference's catch-ends-in-RET), so each throw runs
+/// in its own call — and the handler stack drains to zero between the
+/// calls (a stale handler would mis-select the next call's region).
+#[test]
+fn repeated_handling_no_stale_state() {
+    let src = "\nU0 One(I64i c)\n{\n  try { throw(c); } catch { \"%c\\n\",ExceptCh(); }\n}\n\
+               U0 RH()\n{\n  One(49); One(50); One(51); \"|\";\n}\n";
+    assert_eq!(run_ok("rh.hc", src, Some("RH")), "1\n2\n3\n|");
+}
+
+/// The unhandled boundary: a throw with no installed region resumes at
+/// the session root — the run fails with a controlled error naming the
+/// payload (never a Rust panic, never a jump into an expired frame).
+#[test]
+fn unhandled_throw_is_controlled_failure() {
+    let src = "\nU0 UH()\n{\n  throw(0xDEAD);\n  \"never\";\n}\n";
+    let run = holyc::exec::exec_str("uh.hc", src, Dialect::HolyC, Some("UH"));
+    assert_ne!(run.exit_code(), 0, "the run must fail: {:?}", run.output);
+    let fatal = run.fatal.expect("a fatal error names the exception");
+    assert!(fatal.contains("unhandled exception"), "fatal: {fatal}");
+    assert!(fatal.contains("dead"), "payload in the report: {fatal}");
+}
+
+/// HC-STM-16 / F18: `lock{}` is capability-gated — the LOCK-prefix
+/// class is x86-specific; this backend never emits it, so the block is
+/// diagnosed (HC-T002) and compiled with its ordinary semantics.
+#[test]
+fn lock_block_runs_with_ordinary_semantics() {
+    let src =
+        "\nU0 LF()\n{\n  I64i x = 5;\n  lock x += 3;\n  lock { x *= 2; }\n  \"x=%d\\n\", x;\n}\n";
+    assert_eq!(
+        run_ok("lock.hc", src, Some("LF")),
+        "x=16\n",
+        "lock is transparent"
+    );
+}
+
+/// HC-STM-18: forward and backward `goto` execution — a backward goto
+/// forms a loop; a forward goto skips the intervening statements.
+#[test]
+fn goto_forward_and_backward() {
+    let src = "\nU0 GF()\n{\n  I64i i = 0;\n\
+      again:\n  i += 1;\n  if (i < 4) goto again;\n\
+      \"i=%d\\n\", i;\n}\n";
+    assert_eq!(run_ok("gf.hc", src, Some("GF")), "i=4\n");
+    let fwd = "\nU0 G2()\n{\n  I64i a = 1;\n  goto end;\n  a = 99;\n\
+      end:\n  \"a=%d\\n\", a;\n}\n";
+    assert_eq!(run_ok("g2.hc", fwd, Some("G2")), "a=1\n");
+}
+
+/// HC-STM-19: labels are function-scoped — the same label name in two
+/// functions resolves independently; a label inside a nested block is
+/// a legal `goto` target from the enclosing function body.
+#[test]
+fn goto_labels_are_function_scoped() {
+    let src = "\nU0 L1() { here: \"one\\n\"; return; }\n\
+      U0 L2() { here: \"two\\n\"; return; }\n\
+      U0 LM()\n{\n  L1();\n  L2();\n  I64i x = 0;\n  if (!x) goto inner;\n  x = 99;\n\
+      {\n    inner: x = 7;\n  }\n\
+      \"x=%d\\n\", x;\n}\n";
+    // The guarded `goto inner` is a forward level jump INTO the block:
+    // x is 0 at the guard, the jump lands on `inner:`, and the block's
+    // `x = 7` runs. The same label name in L1/L2 resolves
+    // independently (function scope).
+    assert_eq!(run_ok("lm.hc", src, Some("LM")), "one\ntwo\nx=7\n");
+}
+
+/// M3 backlog F-C: a multidimensional declaration's leading `[]`
+/// infers from the initializer's row count (row-major flattening):
+/// `I64i m[][2] = { {1,2}, {3,4} };` is `m[2][2]` with `m[0][1] == 2`
+/// and `m[1][0] == 3`. Record-typed aggregates stay a controlled
+/// failure (backlog item — never silent under-initialization).
+#[test]
+fn multidimensional_leading_dim_infers_from_rows() {
+    let src = "I64i m[][2] = { {1,2}, {3,4} };\n\
+               U0 MD()\n{\n  \"a=%d b=%d\\n\", m[0][1], m[1][0];\n}\n";
+    assert_eq!(run_ok("md.hc", src, Some("MD")), "a=2 b=3\n");
+}

@@ -1,10 +1,13 @@
-# T8 — bare `case:` auto-numbering parses cleanly (HC-STM-06, HC-STM-05).
-# `unit` kind: parse-only, expects a clean parse (exit 0).
+# T8 — bare `case:` auto-numbering (HC-STM-06, HC-STM-05).
+# Execution gate (M4): the JIT runs the auto-numbering switch and the
+# captured output pins the numbering (a/b, default fill, j at 10, k at 11).
 id = "T8"
 dialect = "holyC"
-kind = "unit"
+kind = "exec"
 targets = ["any"]
 evidence = "source-derived"
 status = "active"
 source = "fixtures/t08-nullcase.hc"
+entry = "T8"
 expect_exit = 0
+expect_stdout = "abddddddddjk\n"

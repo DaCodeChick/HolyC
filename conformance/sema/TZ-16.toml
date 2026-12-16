@@ -1,0 +1,13 @@
+# TZ-16 (ZealC differential seed): a bare-case switch without `end:`
+# compiles cleanly (HC-STM-05/05a — the group-less switch's `}` is legal
+# in both trees; audit-pass correction of the earlier "Missing 'end'"
+# expectation).
+id = "TZ-16"
+dialect = "zealc"
+kind = "sema"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/tz16-bare.zc"
+expect_exit = 0
+expect_diag = []

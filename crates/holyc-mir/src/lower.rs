@@ -97,6 +97,11 @@ pub const INIT_FUNC_NAME: &str = "__holyc_init";
 /// The host float-power service name (recorded host service; the
 /// driver supplies `pow` to the JIT resolver, AOT links libm).
 const HOST_POW: &str = "pow";
+/// The runtime's protected-region entry (assembly symbol; the session
+/// registers it — M4 exception model).
+const HC_TRY_BEGIN: &str = "hc_try_begin";
+/// The runtime's protected-region exit (pops the innermost handler).
+const HC_UNTRY: &str = "hc_untry";
 
 /// The span of synthetic (non-source) artifacts: a nominal location —
 /// synthetic nodes carry no source position, and the span never anchors
@@ -144,11 +149,20 @@ pub struct Cx<'a, 'm> {
     func_ids: HashMap<Box<str>, FuncId>,
     /// Static-local name counter (unique mangled names).
     static_ctr: usize,
+    /// Diagnostic-muting depth. Sub-switch porch re-lowerings re-emit
+    /// conditions the first walk already diagnosed (the porch statements
+    /// are lowered once per entry stub); the counter suppresses the
+    /// duplicates without dropping any first-pass diagnostic.
+    muted: usize,
 }
 
 impl<'a, 'm> Cx<'a, 'm> {
-    /// Emits a diagnostic.
+    /// Emits a diagnostic (suppressed while [`Cx::muted`] is nonzero —
+    /// sub-switch porch re-lowerings only).
     fn diag(&mut self, id: DiagId, span: Span, args: Vec<Arg>) {
+        if self.muted > 0 {
+            return;
+        }
         (self.sink)(Diagnostic::new(id, Some(span), args));
     }
 
@@ -404,6 +418,7 @@ pub fn lower(
         global_sym: HashMap::new(),
         func_ids: HashMap::new(),
         static_ctr: 0,
+        muted: 0,
     };
     lower_module(&mut cx);
     cx.module
@@ -694,7 +709,16 @@ fn is_float_semantic(store: &holyc_frontend::sema::TypeStore, ty: TypeId) -> boo
 fn array_init(cx: &mut Cx<'_, '_>, ty_sem: TypeId, items: &'_ [Expr], span: Span) -> GlobalInit {
     let store = cx.store();
     let capacity = array_capacity(store, ty_sem);
-    let elem_float = is_float_semantic(store, array_elem(store, ty_sem));
+    let leaf = array_elem(store, ty_sem);
+    let elem_float = is_float_semantic(store, leaf);
+    // Record-typed elements are outside the recorded scalar static lane
+    // (the word-level flattening below counts leaf constants, not
+    // record aggregates): a controlled failure rather than silent
+    // under-initialization (M4 backlog — record-aggregate initializers).
+    if matches!(store.get(leaf), TypeDef::Class(_) | TypeDef::Array { .. }) {
+        cx.unresolved_constant(span);
+        return GlobalInit::Zero;
+    }
     // Flatten the (possibly nested) item list in declaration order; a
     // non-constant leaf is the recorded non-constant-initializer
     // limitation (diagnosed, zero-initialized — never fabricated).
@@ -774,10 +798,25 @@ struct FL<'m> {
     local_slots: HashMap<SymId, u32>,
     /// Static-local symbol → module global index.
     static_globals: HashMap<SymId, usize>,
-    /// Break targets (loops and switches).
-    breaks: Vec<BlockId>,
+    /// Break targets (loops and switches), each paired with the
+    /// protected-region depth at which the enclosing loop/switch was
+    /// opened (the break's exit-edge untry count).
+    breaks: Vec<(BlockId, u32)>,
+    /// Protected-region nesting depth currently being lowered: every
+    /// exit edge out of a protected region (fall-through, `return`,
+    /// `break`, `goto`) untries that many innermost handlers before
+    /// leaving, so no installed handler outlives its region.
+    protects: u32,
+    /// Protected-region depth at which each label name is defined
+    /// (goto exit-edge analysis; forward `goto`s resolve against this).
+    label_depths: HashMap<Box<str>, u32>,
     /// Resolved labels → reserved blocks.
     labels: HashMap<Box<str>, BlockId>,
+    /// True while re-lowering a sub-switch porch into an entry stub: a
+    /// `label:` statement inside the porch must target its already-lowered
+    /// block without re-activating it (the block's code exists from the
+    /// first walk).
+    rewalk: bool,
     /// Label blocks activated by their `label:` statement.
     label_active: Vec<BlockId>,
     /// Hidden variadic argv buffer local index (created on first use).
@@ -881,7 +920,10 @@ fn lower_function(cx: &mut Cx<'_, '_>, fun: usize, id: FuncId) -> MirFunction {
         local_slots: HashMap::new(),
         static_globals: HashMap::new(),
         breaks: Vec::new(),
+        protects: 0,
+        label_depths: HashMap::new(),
         labels: HashMap::new(),
+        rewalk: false,
         label_active: Vec::new(),
         argv_local: None,
         sret_param,
@@ -963,6 +1005,7 @@ fn lower_function(cx: &mut Cx<'_, '_>, fun: usize, id: FuncId) -> MirFunction {
 
     // Label blocks (pre-created so `goto` can target any label; an
     // unactivated label block gets a deterministic epilogue).
+    fl.label_depths = collect_label_depths(body);
     for lname in collect_labels(body) {
         let bid = fl.b.reserve_block();
         fl.labels.insert(lname, bid);
@@ -972,16 +1015,28 @@ fn lower_function(cx: &mut Cx<'_, '_>, fun: usize, id: FuncId) -> MirFunction {
     fl.lower_block(cx, body);
 
     // Fall-off-the-end (HC-FUN-21: no diagnostic — the value of a
-    // value-returning function that falls off is undefined).
+    // value-returning function that falls off is undefined; the zero
+    // word is the deterministic stand-in, and the codegen contract
+    // requires a signature-matching return).
+    let is_void = matches!(cx.module.types.get(fl.b.func().ret), MirType::Void);
+    let zero_ret = || {
+        if is_void {
+            Term::Return { val: None }
+        } else {
+            Term::Return {
+                val: Some(Value::Const(Const::Int(0))),
+            }
+        }
+    };
     if !fl.b.is_sealed(fl.b.cur_block()) {
-        fl.b.terminate(Term::Return { val: None });
+        fl.b.terminate(zero_ret());
     }
     // Unactivated label blocks: deterministic epilogue return.
     let reserved: Vec<BlockId> = fl.labels.values().copied().collect();
     for bid in reserved {
         if !fl.label_active.contains(&bid) {
             fl.b.activate(bid);
-            fl.b.terminate(Term::Return { val: None });
+            fl.b.terminate(zero_ret());
         }
     }
 
@@ -989,6 +1044,70 @@ fn lower_function(cx: &mut Cx<'_, '_>, fun: usize, id: FuncId) -> MirFunction {
     func.name = name;
     let _ = id;
     func
+}
+
+/// Protected-region depth at which each label in the body is defined.
+/// The `goto` exit-edge analysis: a `goto` from a deeper protected
+/// region untries the regions it exits before jumping (and sema
+/// rejects `goto`s *into* a deeper region, HC-D073).
+fn collect_label_depths(body: &Block) -> HashMap<Box<str>, u32> {
+    fn walk_list(stmts: &[Stmt], depth: u32, out: &mut HashMap<Box<str>, u32>) {
+        for s in stmts {
+            walk(s, depth, out);
+        }
+    }
+    fn walk(s: &Stmt, depth: u32, out: &mut HashMap<Box<str>, u32>) {
+        match s {
+            Stmt::Label { label, .. } => {
+                out.entry(label.name.clone()).or_insert(depth);
+            }
+            Stmt::Block(b) => walk_list(&b.stmts, depth, out),
+            Stmt::If { then, els, .. } => {
+                walk(then, depth, out);
+                if let Some(e) = els {
+                    walk(e, depth, out);
+                }
+            }
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Lock { body, .. } => {
+                walk(body, depth, out);
+            }
+            Stmt::For {
+                init, body, update, ..
+            } => {
+                if let Some(i) = init {
+                    walk(i, depth, out);
+                }
+                if let Some(u) = update {
+                    walk(u, depth, out);
+                }
+                walk(body, depth, out);
+            }
+            Stmt::Switch(sw) => {
+                for item in &sw.items {
+                    let stmts = match item {
+                        SwitchItem::Code { stmts, .. }
+                        | SwitchItem::Case { stmts, .. }
+                        | SwitchItem::NullCase { stmts, .. }
+                        | SwitchItem::Default { stmts, .. }
+                        | SwitchItem::Start { stmts, .. } => stmts,
+                        SwitchItem::End { .. } => continue,
+                    };
+                    walk_list(stmts, depth, out);
+                }
+            }
+            // The protected body sits one handler deeper; the catch
+            // lane runs under the outer protection.
+            Stmt::Try { body, catch, .. } => {
+                walk(body, depth + 1, out);
+                walk(catch, depth, out);
+            }
+            Stmt::FunDecl(_) | Stmt::ClassDecl(_) | Stmt::Extern(_) => {}
+            _ => {}
+        }
+    }
+    let mut out = HashMap::new();
+    walk_list(&body.stmts, 0, &mut out);
+    out
 }
 
 /// Collects the function body's label names (declaration order,
@@ -1066,7 +1185,10 @@ fn lower_init(cx: &mut Cx<'_, '_>) -> MirFunction {
         local_slots: HashMap::new(),
         static_globals: HashMap::new(),
         breaks: Vec::new(),
+        protects: 0,
+        label_depths: HashMap::new(),
         labels: HashMap::new(),
+        rewalk: false,
         label_active: Vec::new(),
         argv_local: None,
         sret_param: None,
@@ -1138,8 +1260,21 @@ impl<'m> FL<'m> {
     fn lower_stmt_seq(&mut self, cx: &mut Cx<'_, '_>, stmts: &[Stmt]) {
         for s in stmts {
             if self.b.is_sealed(self.b.cur_block()) {
-                if let Stmt::VarDecl(p) = s {
-                    self.declare(cx, p);
+                match s {
+                    Stmt::VarDecl(p) => self.declare(cx, p),
+                    // A label is a jump target even where the fall-through
+                    // path is dead (`goto L; dead; L:`): activate its
+                    // reserved block so the jump lands on the label's
+                    // body instead of the epilogue (HC-STM-18).
+                    Stmt::Label { label, .. } if !self.rewalk => {
+                        if let Some(t) = self.labels.get(&label.name).copied() {
+                            self.b.activate(t);
+                            if !self.label_active.contains(&t) {
+                                self.label_active.push(t);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 continue;
             }
@@ -1202,7 +1337,7 @@ impl<'m> FL<'m> {
                     els: exit,
                 });
                 self.b.activate(body_b);
-                self.breaks.push(exit);
+                self.breaks.push((exit, self.protects));
                 self.lower_stmt(cx, body);
                 self.breaks.pop();
                 if !self.b.is_sealed(self.b.cur_block()) {
@@ -1216,7 +1351,7 @@ impl<'m> FL<'m> {
                 let exit = self.b.new_block();
                 self.close_to(body_b);
                 self.b.activate(body_b);
-                self.breaks.push(exit);
+                self.breaks.push((exit, self.protects));
                 self.lower_stmt(cx, body);
                 self.breaks.pop();
                 if !self.b.is_sealed(self.b.cur_block()) {
@@ -1260,7 +1395,7 @@ impl<'m> FL<'m> {
                             els: exit,
                         });
                         self.b.activate(body_b);
-                        self.breaks.push(exit);
+                        self.breaks.push((exit, self.protects));
                         self.lower_stmt(cx, body);
                         self.breaks.pop();
                         if !self.b.is_sealed(self.b.cur_block()) {
@@ -1276,7 +1411,7 @@ impl<'m> FL<'m> {
                     None => {
                         self.close_to(body_b);
                         self.b.activate(body_b);
-                        self.breaks.push(exit);
+                        self.breaks.push((exit, self.protects));
                         self.lower_stmt(cx, body);
                         self.breaks.pop();
                         if !self.b.is_sealed(self.b.cur_block()) {
@@ -1292,31 +1427,68 @@ impl<'m> FL<'m> {
                 self.b.activate(exit);
             }
             Stmt::Switch(sw) => self.lower_switch(cx, sw),
-            Stmt::Break { .. } => {
-                if let Some(t) = self.breaks.last().copied() {
+            Stmt::Break { span, .. } => {
+                if let Some((t, d0)) = self.breaks.last().copied() {
+                    // Exit-edge soundness: leaving (depth - d0) protected
+                    // regions untries that many innermost handlers before
+                    // the jump.
+                    self.untry_exit(*span, self.protects - d0);
                     self.b.terminate(Term::Jump(t));
                 }
                 // No target: sema diagnosed `BreakNotAllowed`.
             }
-            Stmt::Goto { label, .. } => {
+            Stmt::Goto { label, span } => {
                 if let Some(t) = self.labels.get(&label.name).copied() {
+                    // Exit-edge soundness: a `goto` leaving protected
+                    // regions untries the regions it exits (sema rejects
+                    // `goto`s *into* a deeper protected region, so the
+                    // difference is never negative).
+                    let d0 = self.label_depths.get(&*label.name).copied().unwrap_or(0);
+                    self.untry_exit(*span, self.protects.saturating_sub(d0));
                     self.b.terminate(Term::Jump(t));
                 }
                 // No target: sema diagnosed `UndefinedLabel`.
             }
             Stmt::Label { label, .. } => {
-                if self.b.is_sealed(self.b.cur_block()) {
+                let Some(t) = self.labels.get(&label.name).copied() else {
+                    return;
+                };
+                if self.rewalk {
+                    // A porch re-lowering targets the label's existing
+                    // block; re-activating it would open an already
+                    // sealed block for emission. The stub falls
+                    // through with a jump when its block is open.
+                    if !self.b.is_sealed(self.b.cur_block()) {
+                        self.b.terminate(Term::Jump(t));
+                    }
                     return;
                 }
-                if let Some(&t) = self.labels.get(&label.name) {
-                    self.b.terminate(Term::Jump(t));
+                if self.b.is_sealed(self.b.cur_block()) {
+                    // Unreachable code before the label (`goto L; dead;
+                    // L:`): the label is still reachable through the
+                    // earlier jump — open its reserved block as the
+                    // emission point so the fall-through path lands on
+                    // the label's body (HC-STM-18).
                     self.b.activate(t);
                     if !self.label_active.contains(&t) {
                         self.label_active.push(t);
                     }
+                    return;
+                }
+                // Ordinary flow: the preceding block rejoins the label
+                // with a jump; emission continues in the label block.
+                self.b.terminate(Term::Jump(t));
+                self.b.activate(t);
+                if !self.label_active.contains(&t) {
+                    self.label_active.push(t);
                 }
             }
-            Stmt::Return { value, .. } => {
+            Stmt::Return { value, span } => {
+                // Exit-edge soundness: a `return` out of protected
+                // regions untries every region it exits (the reference's
+                // try_cnt rule), so no installed handler points at a
+                // frame the return discards.
+                self.untry_exit(*span, self.protects);
                 let term = match (value, self.sret_param) {
                     (Some(v), Some(_)) => {
                         // sret function: copy into the caller's buffer.
@@ -1331,21 +1503,18 @@ impl<'m> FL<'m> {
                 };
                 self.b.terminate(term);
             }
-            Stmt::Lock { span, .. } => {
-                // `lock` is capability-gated (M4, HC-STM-16).
-                cx.diag(
-                    DiagId::FeatureNotImplemented,
-                    *span,
-                    vec![Arg::Text("lock".to_string())],
-                );
+            Stmt::Lock { body, span } => {
+                // HC-STM-16 / F18: the LOCK-prefix class is
+                // capability-gated. This backend has no x86 LOCK
+                // prefixes to apply (and never assumes x86), so the
+                // block is diagnosed once and compiled with its
+                // ordinary semantics — a generic mutex is never
+                // substituted for the prefix class.
+                cx.diag(DiagId::LockCapabilityGated, *span, Vec::new());
+                self.lower_stmt(cx, body);
             }
-            Stmt::Try { span, .. } => {
-                // Library-level exceptions land with M4.
-                cx.diag(
-                    DiagId::FeatureNotImplemented,
-                    *span,
-                    vec![Arg::Text("try/catch".to_string())],
-                );
+            Stmt::Try { body, catch, span } => {
+                self.lower_try(cx, body, catch, *span);
             }
             Stmt::Asm(a) => {
                 // Inline asm lands with M7.
@@ -1361,17 +1530,34 @@ impl<'m> FL<'m> {
         }
     }
 
-    /// A `switch`: case intervals, positional fall-through chaining,
-    /// `break` to the exit, and the documented no-match semantics
-    /// (resume after the switch when nothing matches and there is no
-    /// `default`).
+    /// A `switch`: case intervals (bare `case:` labels auto-number per
+    /// HC-STM-06), positional fall-through chaining, `break` targeting
+    /// (a `start:` group's `end:` block or the switch exit), and the
+    /// documented no-match semantics (resume after the switch when
+    /// nothing matches and there is no `default`).
+    ///
+    /// `start:`/`end:` sub-switch groups (HC-STM-05a) are desugared to
+    /// the reference's observable mechanism: a group's front porch
+    /// executes exactly once per entry into the group region —
+    /// dispatch into a grouped case runs the porches of **all** open
+    /// groups outermost-first (the reference emits a `SUB_CALL` to each
+    /// open `lb_start` at every case entry), while fall-through into the
+    /// group region runs only the porches opened since the previous
+    /// item (the reference's `JMP fwd` guards skip the earlier porch
+    /// text). A `break` inside a grouped case lands on the group's
+    /// `end:` block and falls through the epilogue.
+    ///
+    /// Each porch is lowered once into a never-chained placeholder
+    /// block (keeping the declaration-alignment queue in the analysis's
+    /// order) and re-lowered into every entry stub. A re-lowering
+    /// re-splices the porch's declaration symbols onto the alignment
+    /// queue, so initializers execute once per porch execution — the
+    /// reference's call model — without cloning any AST.
     fn lower_switch(&mut self, cx: &mut Cx<'_, '_>, sw: &ast::Switch) {
         let val = self.eval(cx, &sw.value);
         let exit = self.b.new_block();
 
-        // Classify items and evaluate labels up front (the constant
-        // lane: analysis-folded labels, obligation results, or the
-        // engine).
+        // ---- Pass 1: classify items and evaluate labels. ----
         enum Lab {
             /// Unlabeled code (or a degraded label): no match target.
             Code,
@@ -1380,11 +1566,16 @@ impl<'m> FL<'m> {
             /// The `default:` target.
             Default,
         }
-        let mut labs = Vec::new();
+        let mut labs: Vec<Lab> = Vec::with_capacity(sw.items.len());
+        // The previous case's last value: a bare `case:` continues from
+        // it (HC-STM-06 — the same rule the semantic pass applies).
+        let mut prev_case: Option<i64> = None;
         for item in &sw.items {
             match item {
-                SwitchItem::Code { .. } => labs.push(Lab::Code),
-                SwitchItem::Case { lo, hi, span, .. } => {
+                ast::SwitchItem::Code { .. }
+                | ast::SwitchItem::Start { .. }
+                | ast::SwitchItem::End { .. } => labs.push(Lab::Code),
+                ast::SwitchItem::Case { lo, hi, span, .. } => {
                     let a = self.case_label(cx, lo, *span);
                     let b = match hi {
                         Some(h) => self.case_label(cx, h, *span),
@@ -1395,47 +1586,145 @@ impl<'m> FL<'m> {
                             // Reversed bounds normalize (HC-STM-07).
                             let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
                             labs.push(Lab::Case(lo, hi));
+                            prev_case = Some(hi);
                         }
                         // An unresolvable label degrades the item to
                         // unlabeled code (diagnosed) — never a
-                        // fabricated label.
+                        // fabricated label. The bare-case counter keeps
+                        // its last resolved value.
                         _ => labs.push(Lab::Code),
                     }
                 }
-                SwitchItem::NullCase { .. } => {
-                    // Bare `case:` auto-numbering is M4 switch
-                    // completeness work.
-                    cx.diag(
-                        DiagId::FeatureNotImplemented,
-                        sw.span,
-                        vec![Arg::Text("bare case labels".to_string())],
-                    );
-                    labs.push(Lab::Code);
+                ast::SwitchItem::NullCase { .. } => {
+                    // Bare `case:`: 0 for the first, one plus the
+                    // previous value thereafter (HC-STM-06).
+                    let v = match prev_case {
+                        Some(p) => p.checked_add(1),
+                        None => Some(0),
+                    };
+                    match v {
+                        Some(v) => {
+                            labs.push(Lab::Case(v, v));
+                            prev_case = Some(v);
+                        }
+                        // Unreachable after the semantic pass's range
+                        // protocol; degrade rather than fabricate.
+                        None => {
+                            cx.unresolved_constant(sw.span);
+                            labs.push(Lab::Code);
+                        }
+                    }
                 }
-                SwitchItem::Default { .. } => labs.push(Lab::Default),
-                SwitchItem::Start { .. } => {
-                    // `start:`/`end:` sub-switches are M4.
-                    cx.diag(
-                        DiagId::FeatureNotImplemented,
-                        sw.span,
-                        vec![Arg::Text("switch start:/end:".to_string())],
-                    );
-                    labs.push(Lab::Code);
-                }
-                SwitchItem::End { .. } => labs.push(Lab::Code),
+                ast::SwitchItem::Default { .. } => labs.push(Lab::Default),
             }
         }
 
-        // One block per item (the fall-through chain).
-        let mut blocks = Vec::with_capacity(labs.len());
-        let mut cases = Vec::new();
+        // ---- Pass 2: group structure (HC-STM-05a). ----
+        let n = sw.items.len();
+        /// One `start:` group's static facts.
+        struct Group<'x> {
+            /// The front-porch statements (`start:` up to the next
+            /// label keyword).
+            porch: &'x [Stmt],
+            /// The index of the group's `end:` item.
+            end_idx: usize,
+            /// The declaration symbols the first porch walk consumed
+            /// (re-spliced on every re-lowering).
+            porch_decls: Vec<SymId>,
+        }
+        let mut groups: Vec<Group<'_>> = Vec::new();
+        // Per item: the group indices open at its position
+        // (outermost first) — the dispatch stub's porch set.
+        let mut open_at: Vec<Vec<usize>> = vec![Vec::new(); n];
+        // Per item: the porches opened by the run of `start:` items
+        // immediately preceding it — the fall-through stub's porch set.
+        let mut fall_at: Vec<Vec<usize>> = vec![Vec::new(); n];
+        // Per `start:` item index: its group index.
+        let mut group_at: Vec<Option<usize>> = vec![None; n];
+        // The open-group stack during the structural walk.
+        let mut open: Vec<usize> = Vec::new();
+        for (i, item) in sw.items.iter().enumerate() {
+            match item {
+                ast::SwitchItem::Start { stmts, .. } => {
+                    groups.push(Group {
+                        porch: stmts,
+                        end_idx: usize::MAX,
+                        porch_decls: Vec::new(),
+                    });
+                    let g = groups.len() - 1;
+                    group_at[i] = Some(g);
+                    open.push(g);
+                }
+                ast::SwitchItem::End { .. } => {
+                    // The parser guarantees a matching open group
+                    // (`MissingSwitchEnd` otherwise).
+                    if let Some(g) = open.pop() {
+                        groups[g].end_idx = i;
+                    }
+                }
+                _ => {
+                    open_at[i] = open.clone();
+                    // The contiguous run of `start:` items immediately
+                    // before this item (outermost first).
+                    let mut run = Vec::new();
+                    let mut j = i;
+                    while j > 0 && matches!(sw.items[j - 1], ast::SwitchItem::Start { .. }) {
+                        j -= 1;
+                        if let Some(g) = group_at[j] {
+                            run.push(g);
+                        }
+                    }
+                    fall_at[i] = run;
+                }
+            }
+        }
+
+        // ---- Pass 3: blocks, dispatch targets, entry stubs. ----
+        let mut blocks = Vec::with_capacity(n);
+        for _ in 0..n {
+            blocks.push(self.b.reserve_block());
+        }
+        let mut cases: Vec<(i64, i64, BlockId)> = Vec::new();
         let mut default = None;
-        for lab in &labs {
-            let bid = self.b.reserve_block();
-            blocks.push(bid);
+        // Per grouped labeled item: `(dispatch stub, fall-through stub)`;
+        // the two are shared when the porch sets coincide.
+        let mut stubs: Vec<Option<(BlockId, Option<BlockId>)>> = vec![None; n];
+        for (i, lab) in labs.iter().enumerate() {
+            let grouped = !open_at[i].is_empty();
             match lab {
-                Lab::Case(lo, hi) => cases.push((*lo, *hi, bid)),
-                Lab::Default => default = Some(bid),
+                Lab::Case(lo, hi) => {
+                    let stub = self.b.reserve_block();
+                    let fall = if grouped && !fall_at[i].is_empty() {
+                        if fall_at[i] == open_at[i] {
+                            None // one stub serves both edges
+                        } else {
+                            Some(self.b.reserve_block())
+                        }
+                    } else {
+                        None
+                    };
+                    if grouped {
+                        stubs[i] = Some((stub, fall));
+                    }
+                    let target = if grouped { stub } else { blocks[i] };
+                    cases.push((*lo, *hi, target));
+                }
+                Lab::Default => {
+                    let stub = self.b.reserve_block();
+                    let fall = if grouped && !fall_at[i].is_empty() {
+                        if fall_at[i] == open_at[i] {
+                            None
+                        } else {
+                            Some(self.b.reserve_block())
+                        }
+                    } else {
+                        None
+                    };
+                    if grouped {
+                        stubs[i] = Some((stub, fall));
+                    }
+                    default = Some(if grouped { stub } else { blocks[i] });
+                }
                 Lab::Code => {}
             }
         }
@@ -1449,30 +1738,118 @@ impl<'m> FL<'m> {
             next: exit,
         });
 
-        // Lower each item's statements **by reference** — the semantic
-        // table is keyed by the analysis's expression identities, so a
-        // cloned statement tree would lose every resolution (the M3
-        // audit's F-06). Fall through to the next block (or the exit
-        // after the last).
-        self.breaks.push(exit);
+        // ---- Pass 4: lower each item's statements by reference. ----
         for (i, item) in sw.items.iter().enumerate() {
-            let bid = blocks[i];
-            self.b.activate(bid);
-            let stmts: &[Stmt] = match item {
-                SwitchItem::Code { stmts, .. }
-                | SwitchItem::Case { stmts, .. }
-                | SwitchItem::NullCase { stmts, .. }
-                | SwitchItem::Default { stmts, .. }
-                | SwitchItem::Start { stmts, .. } => stmts,
-                SwitchItem::End { .. } => &[],
-            };
-            self.lower_stmt_seq(cx, stmts);
-            if !self.b.is_sealed(self.b.cur_block()) {
-                let next = blocks.get(i + 1).copied().unwrap_or(exit);
-                self.b.terminate(Term::Jump(next));
+            match item {
+                ast::SwitchItem::Start { .. } => {
+                    // The first porch walk keeps the declaration queue
+                    // aligned with the analysis's order; the emitted
+                    // block is a never-chained placeholder (the
+                    // reference's porch text is jumped over at runtime).
+                    let g = group_at[i].expect("start item has a group");
+                    let end_blk = blocks[groups[g].end_idx];
+                    self.breaks.push((end_blk, self.protects));
+                    self.b.activate(blocks[i]);
+                    let snap: Vec<SymId> = self.decl_fifo.iter().copied().collect();
+                    self.lower_stmt_seq(cx, groups[g].porch);
+                    let consumed = snap.len() - self.decl_fifo.len();
+                    groups[g].porch_decls = snap[..consumed].to_vec();
+                    self.breaks.pop();
+                    if !self.b.is_sealed(self.b.cur_block()) {
+                        self.b.terminate(Term::Return { val: None });
+                    }
+                }
+                _ => {
+                    self.b.activate(blocks[i]);
+                    // `break`: the innermost open group's `end:` block
+                    // (the group break lands there and falls through the
+                    // epilogue), else the switch exit.
+                    let brk = match open_at[i].last() {
+                        Some(&g) => blocks[groups[g].end_idx],
+                        None => exit,
+                    };
+                    self.breaks.push((brk, self.protects));
+                    let stmts: &[Stmt] = match item {
+                        ast::SwitchItem::Code { stmts, .. }
+                        | ast::SwitchItem::Case { stmts, .. }
+                        | ast::SwitchItem::NullCase { stmts, .. }
+                        | ast::SwitchItem::Default { stmts, .. }
+                        | ast::SwitchItem::Start { stmts, .. } => stmts,
+                        ast::SwitchItem::End { .. } => &[],
+                    };
+                    self.lower_stmt_seq(cx, stmts);
+                    self.breaks.pop();
+                    if !self.b.is_sealed(self.b.cur_block()) {
+                        // Fall through to the next item's region: past
+                        // any `start:` items (their text is never
+                        // chained) to the first executable target — the
+                        // fall-through stub when a group region opens
+                        // here, else the next item's block.
+                        let mut k = i + 1;
+                        let target = loop {
+                            if k >= n {
+                                break exit;
+                            }
+                            if !matches!(sw.items[k], ast::SwitchItem::Start { .. }) {
+                                let Some((disp, fall)) = stubs[k] else {
+                                    break blocks[k];
+                                };
+                                if let Some(f) = fall {
+                                    break f;
+                                }
+                                if fall_at[k] == open_at[k] && !open_at[k].is_empty() {
+                                    break disp;
+                                }
+                                break blocks[k];
+                            }
+                            k += 1;
+                        };
+                        self.b.terminate(Term::Jump(target));
+                    }
+                }
             }
         }
-        self.breaks.pop();
+
+        // ---- Pass 5: the porch entry stubs. ----
+        // Diagnostics for the porch statements were emitted by the first
+        // walk; the re-lowerings would duplicate them, so the pass runs
+        // muted. Extern-symbol recording stays idempotent.
+        cx.muted += 1;
+        for (i, entry) in stubs.iter().enumerate() {
+            let Some((stub, fall)) = *entry else {
+                continue;
+            };
+            // The dispatch stub runs every open group's porch; the
+            // fall-through stub runs only the porches opened since the
+            // previous item (shared with the dispatch stub when the two
+            // porch sets coincide).
+            let mut pairs = vec![(stub, open_at[i].as_slice())];
+            if let Some(f) = fall {
+                pairs.push((f, fall_at[i].as_slice()));
+            }
+            for (bid, porch_set) in pairs {
+                self.b.activate(bid);
+                for &g in porch_set {
+                    // Re-splice the porch's declaration symbols: the
+                    // initializers execute once per porch execution (the
+                    // reference calls the porch as a subroutine).
+                    for sym in groups[g].porch_decls.iter().rev() {
+                        self.decl_fifo.push_front(*sym);
+                    }
+                    let end_blk = blocks[groups[g].end_idx];
+                    self.breaks.push((end_blk, self.protects));
+                    self.rewalk = true;
+                    self.lower_stmt_seq(cx, groups[g].porch);
+                    self.rewalk = false;
+                    self.breaks.pop();
+                }
+                if !self.b.is_sealed(self.b.cur_block()) {
+                    self.b.terminate(Term::Jump(blocks[i]));
+                }
+            }
+        }
+        cx.muted -= 1;
+
         self.b.activate(exit);
     }
 
@@ -2346,14 +2723,23 @@ impl<'m> FL<'m> {
         };
         let lhs_ptr = ls.as_ref().and_then(ptr_elem);
         let rhs_ptr = rs.as_ref().and_then(ptr_elem);
+        // Element-unit conversion rules (the reference's `PrsAddOp`,
+        // byte-identical across TempleOS/ZealOS):
+        // - Addition scales in both operand directions (a scalar offset
+        //   carries element units).
+        // - Subtraction converts to element units **only** for
+        //   pointer−pointer; a scalar-mixed subtraction is the raw
+        //   word path in the reference too (address-embedded result,
+        //   no element conversion) — it falls through to integer
+        //   arithmetic below (M3 backlog F-A / O-4).
         match (op, lhs_ptr, rhs_ptr) {
-            (BinOp::Add | BinOp::Sub, Some(elem), None) => {
+            (BinOp::Add, Some(elem), None) => {
                 let off = self.scale(cx, rv, elem);
-                return self.ptr_bin_op(cx, op == BinOp::Add, lv, off);
+                return self.ptr_bin_op(cx, true, lv, off);
             }
-            (BinOp::Add | BinOp::Sub, None, Some(elem)) => {
+            (BinOp::Add, None, Some(elem)) => {
                 let off = self.scale(cx, lv, elem);
-                return self.ptr_bin_op(cx, op == BinOp::Add, rv, off);
+                return self.ptr_bin_op(cx, true, rv, off);
             }
             (BinOp::Sub, Some(elem), Some(_)) => {
                 let w = cx.module.types.intern(MirType::Int {
@@ -2576,6 +2962,97 @@ impl<'m> FL<'m> {
                 off,
             },
         )
+    }
+
+    /// Emits the exit-edge untry calls: leaving `count` protected
+    /// regions pops that many innermost handlers (each `hc_untry` pops
+    /// exactly one), so no installed handler outlives its region.
+    fn untry_exit(&mut self, span: Span, count: u32) {
+        for _ in 0..count {
+            self.b.emit(
+                span,
+                InstrKind::Call {
+                    target: CallTarget::Extern(HC_UNTRY.into(), false),
+                    args: Vec::new(),
+                    sret: None,
+                },
+            );
+        }
+    }
+
+    /// Lowers `try body catch` — the reference's protected-region shape
+    /// (`PrsTryBlk`), adapted to the marker-return runtime contract
+    /// (HC-STM-12…15):
+    ///
+    /// ```text
+    ///        m = hc_try_begin()
+    ///        branch m != 0 -> catch, else -> body
+    ///  body: <body>; fall-through -> untry
+    /// untry: hc_untry(); -> after
+    /// catch: <catch>; Return   (a caught exception terminates the
+    ///                            enclosing function — the reference's
+    ///                            catch ends in RET)
+    /// after:
+    /// ```
+    ///
+    /// The body lowers with the protection depth raised (its exit edges
+    /// untry); the catch lane lowers under the *outer* protection (this
+    /// region's handler was popped at throw-selection time).
+    fn lower_try(&mut self, cx: &mut Cx<'_, '_>, body: &Stmt, catch: &Stmt, span: Span) {
+        let try_b = self.b.reserve_block();
+        let catch_b = self.b.reserve_block();
+        let untry_b = self.b.reserve_block();
+        let after_b = self.b.reserve_block();
+
+        let i64t = ty_i64(&mut cx.module.types);
+        let m = self.b.emit1(
+            span,
+            i64t,
+            InstrKind::Call {
+                target: CallTarget::Extern(HC_TRY_BEGIN.into(), false),
+                args: Vec::new(),
+                sret: None,
+            },
+        );
+        self.b.terminate(Term::Branch {
+            cond: m,
+            then: catch_b,
+            els: try_b,
+        });
+
+        // The protected body: one more handler installed on this path.
+        self.protects += 1;
+        self.b.activate(try_b);
+        self.lower_stmt(cx, body);
+        if !self.b.is_sealed(self.b.cur_block()) {
+            self.b.terminate(Term::Jump(untry_b));
+        }
+        self.protects -= 1;
+
+        // Normal-exit edge: pop the handler before leaving the region.
+        self.b.activate(untry_b);
+        self.untry_exit(span, 1);
+        self.b.terminate(Term::Jump(after_b));
+
+        // Catch lane (outer protection): the reference's catch ends in
+        // RET — a caught exception terminates the enclosing function.
+        // A word-returning function returns the zero word (the
+        // reference leaves the register undefined; zero is the
+        // deterministic stand-in, and the codegen contract requires a
+        // signature-matching return).
+        self.b.activate(catch_b);
+        self.lower_stmt(cx, catch);
+        if !self.b.is_sealed(self.b.cur_block()) {
+            let ret = self.b.func().ret;
+            let val = if matches!(cx.module.types.get(ret), MirType::Void) {
+                None
+            } else {
+                Some(Value::Const(Const::Int(0)))
+            };
+            self.b.terminate(Term::Return { val });
+        }
+
+        self.b.activate(after_b);
     }
 
     /// Float power: the host's C `pow` (recorded host service).

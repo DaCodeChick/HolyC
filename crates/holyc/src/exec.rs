@@ -173,6 +173,22 @@ fn run_jit(
     builder.symbol("Print", host_print as *const u8);
     builder.symbol("PutChars", host_putchars as *const u8);
     builder.symbol("pow", host_pow as *const u8);
+    // The M4 exception model: the runtime's machinery resolves through
+    // this session's symbol table (the assembly entries directly — no
+    // Rust wrapper may sit on a path a resume must rejoin).
+    builder.symbol("hc_try_begin", holyc_runtime::except::symbols::try_begin());
+    builder.symbol("hc_untry", holyc_runtime::except::symbols::untry());
+    builder.symbol("throw", holyc_runtime::except::symbols::throw());
+    builder.symbol("Caller", holyc_runtime::except::symbols::caller());
+    builder.symbol("ExceptCh", holyc_runtime::except::symbols::except_ch());
+    // Session isolation: each run starts from a clean exception state
+    // (no handler/payload/root leakage across sessions or threads).
+    holyc_runtime::session_reset();
+    // The unhandled-throw boundary: a throw no protected region handles
+    // resumes at the session root, which reports through this hook and
+    // fails the run with a controlled error (never a Rust panic, never
+    // a jump into an expired frame).
+    holyc_runtime::set_unhandled_hook(Some(host_unhandled));
     let mut jit = cranelift_jit::JITModule::new(builder);
     let lowered = lower_module(module, &mut jit, &target)
         .map_err(|e: CodegenError| format!("codegen: {e}"))?;
@@ -214,8 +230,59 @@ fn run_jit(
     // SAFETY: the transmute itself is the unsafe step (a raw code
     // address to a callable fn pointer), justified above.
     let entry_fn: extern "C" fn() = unsafe { std::mem::transmute(addr) };
+    // The session-root boundary: the entry frame is captured (raw
+    // assembly symbol — the capture must be called directly from the
+    // frame a resume must rejoin, so no wrapper intervenes) and
+    // installed as the unhandled-throw resume target. An unhandled
+    // throw therefore unwinds to *this* frame, reports through the
+    // hook, and the run ends with a controlled error.
+    // SAFETY: `root_slot` is a live local for the remainder of this
+    // frame; the capture writes the ABI callee-saved set into it.
+    let (root_slot, resumed) = {
+        let mut s = holyc_runtime::CtxSlot::default();
+        // SAFETY: the symbol resolves to the session's capture assembly
+        // (linked from the runtime crate); the pointer is called with
+        // the captured ABI contract — directly from this frame (the
+        // frame a resume must rejoin), so no wrapper intervenes.
+        let capture: unsafe extern "C" fn(*mut holyc_runtime::CtxSlot) -> i64 =
+            unsafe { std::mem::transmute(holyc_runtime::except::symbols::ctx_capture()) };
+        // SAFETY: `s` is a live local for the whole block.
+        let m = unsafe { capture(&mut s) };
+        (s, m)
+    };
+    // An unhandled throw resumed at the root: the capture call returns
+    // the marker in *this* frame (the hook already reported the
+    // payload). Fail the run with a controlled error — never re-enter
+    // the entry, never unwind further.
+    if resumed != 0 {
+        let (ch, callers, _, _) = holyc_runtime::state_snapshot();
+        holyc_runtime::root_clear();
+        return Err(format!(
+            "unhandled exception (ch={ch:#x}); caller chain: {callers:?}"
+        ));
+    }
+    holyc_runtime::root_install(&root_slot);
     entry_fn();
+    // Clear the root after the run: a later session must never resume
+    // into this (now expired) frame.
+    holyc_runtime::root_clear();
     Ok(())
+}
+
+/// The unhandled-throw boundary report (installed for the session):
+/// surfaces the payload and the captured caller chain as a controlled
+/// diagnostic string on the run's error channel. The hook receives the
+/// payload and the captured caller addresses directly (the runtime
+/// publishes them before invoking the hook).
+extern "C" fn host_unhandled(ch: i64, callers: *const i64, count: usize) {
+    let chain: Vec<i64> = if callers.is_null() || count == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: the runtime passes a live `count`-element array for
+        // the duration of the call.
+        unsafe { std::slice::from_raw_parts(callers, count).to_vec() }
+    };
+    eprintln!("HolyC: unhandled exception (ch={ch:#x}); caller chain: {chain:?}");
 }
 
 /// Pre-resolves the extern symbols the emitted code references: host
@@ -230,7 +297,17 @@ fn precheck_externs(
     for req in required {
         // The embedder host services (registered in the session's
         // symbol table above; `pow` is the lowering's libcall name).
-        if matches!(&*req.name, "Print" | "PutChars" | "pow") {
+        if matches!(
+            &*req.name,
+            "Print"
+                | "PutChars"
+                | "pow"
+                | "hc_try_begin"
+                | "hc_untry"
+                | "throw"
+                | "Caller"
+                | "ExceptCh"
+        ) {
             continue;
         }
         if !platform_symbol_available(&req.name) {

@@ -14,7 +14,7 @@ are the plan of record for review.
 | M1 | Lexer & parser (HolyC) | tokens, directives, full grammar with quirks → AST | HC-LEX-01…31 golden; parser snapshots |
 | M2 | Semantic analysis | scopes, permissive types, layout, functions, diagnostics registry | HC-TYP/HC-FUN/HC-EXP (semantics)/HC-ERR; per-condition registry triggers |
 | M3 | MIR + JIT (x86-64 **and AArch64**) | lowering, const-eval, Cranelift JIT, host ABI, top-level init execution | T1–T7 subset + T24, HC-EXP-16a execution, HC-STM basic execution — both targets |
-| M4 | Control flow & exceptions | goto, library-level try/catch/throw (`SysTry`/`SysUntry` + runtime KExcept semantics), switch completeness, lock | T8–T23 execution; HC-STM-05…16, 19, 05a; TZ-16 |
+| M4 | Control flow & exceptions | goto, library-level try/catch/throw (`SysTry`/`SysUntry` + runtime KExcept semantics), switch completeness, lock | T8–T23 execution; HC-STM-05…16, 19, 05a; TZ-16 — **implemented 2026-12-15, uncommitted pending owner review** (results in `research/notes/m4-implementation.md`; acceptance: AArch64 450/450, x86-64 via Rosetta 2 450/450) |
 | M5 | AOT + cross-target parity | object emission, system linking, `#ifaot/#ifjit`, parity hardening | T-suite parity JIT vs AOT on both targets |
 | M6 | ZealC dialect | DialectSpec, PopCount, decimal-only, extensions, wording deltas | TZ-01…22; ZC-DIFF-01…16 coverage; differential suite |
 | M7 | Inline asm (x86-64) | `holy-asm`, island integration, quirk fidelity | ZC-INS-01…09; U3/U10 byte goldens; doc-10 examples |

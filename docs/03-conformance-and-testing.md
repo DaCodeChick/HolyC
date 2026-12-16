@@ -42,7 +42,7 @@ IDs directly so every failing test points at a cited requirement.
 | HC-FUN-01…21 + 22 (03/17 amended) | functions, default args (incl. non-trailing/empty slots), linkage, **intern-bound register/flag builtins** | M2–M3 |
 | HC-ERR-01…03 + registry conditions | diagnostics | M2 (golden), ongoing |
 | HC-ARC-* / §2 no-gating note | runtime/OS/arch boundary behavior | M3+ (gating) |
-| T1–T23 | minimal executable test cases (T8/T9/T10 post-audit; T23 added) | M3–M4 execution gates |
+| T1–T23 | minimal executable test cases (T8/T9/T10 post-audit; T23 added; M4: T8/T23 are execution gates, T10 runs in the `sema` lane — the range check is a semantic diagnostic) | M3–M4 execution gates |
 | TZ-01…TZ-22 | dialect-contrast cases | M6 |
 | ZC-DIFF-01…16 | dialect delta catalogue | M6 (each DIFF gets ≥1 test) |
 | ZC-INS-01…09 | inline-asm opcode deltas, U3/U10 quirks | M7 (byte-level goldens) |
@@ -88,6 +88,10 @@ corpus's ⚠ marker in metadata.
   `--dialect`, `--target`; aggregates per-milestone gate reports; deterministic
   output ordering; JSON report artifact for CI.
 - **Fixtures**: minimal original programs (like T1–T23), never OS source.
+- **M4 additions**: T10 (`sema` lane, HC-D019 at the range span), T25
+  (advisory `Caller(i)` exec fixture — liveness only, addresses never
+  pinned), TZ-16/TZ-16b (ZealC differential seeds: bare-case switch
+  without `end:` compiles; unclosed `start:` raises HC-D021).
   Each fixture cites its requirement ID in a header comment.
 - **Differential harness**: runs the `both`-dialect tests twice and diffs
   against an expected-deltas list derived from `zealc/02` (ZC-DIFF catalogue);

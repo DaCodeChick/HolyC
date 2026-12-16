@@ -1,0 +1,12 @@
+# TZ-16b (ZealC differential seed): a `start:` group left open at the
+# switch's `}` raises the "Missing 'end'" error (HC-D021) in both trees
+# (HC-STM-05a).
+id = "TZ-16b"
+dialect = "zealc"
+kind = "sema"
+targets = ["any"]
+evidence = "source-derived"
+status = "active"
+source = "fixtures/tz16-start.zc"
+expect_exit = 1
+expect_diag = ["HC-D021"]

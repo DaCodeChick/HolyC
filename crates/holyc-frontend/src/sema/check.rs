@@ -37,7 +37,9 @@ use crate::parser::ast::{
     self, ArrayDim, Bind, Block, ClassDecl, ClassKind, ClassMember, Expr, ExternDecl, ExternItem,
     FunDecl, FunFlags, FunSig, Ident, Stmt, SwitchItem, Ty, TyBase, Unit,
 };
-use crate::sema::builtins::{self, IMPLICIT_PRINT, IMPLICIT_PUTCHARS};
+use crate::sema::builtins::{
+    self, IMPLICIT_CALLER, IMPLICIT_EXCEPT_CH, IMPLICIT_PRINT, IMPLICIT_PUTCHARS, IMPLICIT_THROW,
+};
 use crate::sema::constfold::{self, Const};
 use crate::sema::sem::{
     CallSem, CallTarget, ClassLayoutState, ConvKind, Conversion, Deferred, DimState, ExprSem,
@@ -473,10 +475,74 @@ fn no_span() -> crate::diag::Span {
 struct FunCtx {
     /// Label names defined in the body (duplicate detection).
     labels: HashMap<Box<str>, ()>,
-    /// `goto` targets pending resolution at body end.
-    gotos: Vec<(Box<str>, crate::diag::Span)>,
+    /// Protected-region depth at which each label is defined (the
+    /// HC-D073 `goto`-into-a-protected-region check).
+    label_depths: HashMap<Box<str>, u32>,
+    /// `goto` targets pending resolution at body end, each with the
+    /// protected-region depth at the `goto` site.
+    gotos: Vec<(Box<str>, crate::diag::Span, u32)>,
+    /// The protected-region nesting depth currently being analyzed.
+    try_depth: u32,
     /// The function's declared return type (`return` conversions).
     ret: TypeId,
+}
+
+/// Records the protected-region depth of every label in the body (the
+/// HC-D073 analysis). The protected body sits one handler deeper; the
+/// catch lane runs under the outer protection.
+fn collect_label_depths(
+    stmts: &[crate::parser::ast::Stmt],
+    depth: u32,
+    out: &mut HashMap<Box<str>, u32>,
+) {
+    use crate::parser::ast::{Stmt, SwitchItem};
+    for s in stmts {
+        match s {
+            Stmt::Label { label, .. } => {
+                out.entry(label.name.clone()).or_insert(depth);
+            }
+            Stmt::Block(b) => collect_label_depths(&b.stmts, depth, out),
+            Stmt::If { then, els, .. } => {
+                collect_label_depths(core::slice::from_ref(then), depth, out);
+                if let Some(e) = els {
+                    collect_label_depths(core::slice::from_ref(e), depth, out);
+                }
+            }
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Lock { body, .. } => {
+                collect_label_depths(core::slice::from_ref(body), depth, out);
+            }
+            Stmt::For {
+                init, body, update, ..
+            } => {
+                if let Some(i) = init {
+                    collect_label_depths(core::slice::from_ref(i), depth, out);
+                }
+                if let Some(u) = update {
+                    collect_label_depths(core::slice::from_ref(u), depth, out);
+                }
+                collect_label_depths(core::slice::from_ref(body), depth, out);
+            }
+            Stmt::Switch(sw) => {
+                for item in &sw.items {
+                    let stmts = match item {
+                        SwitchItem::Code { stmts, .. }
+                        | SwitchItem::Case { stmts, .. }
+                        | SwitchItem::NullCase { stmts, .. }
+                        | SwitchItem::Default { stmts, .. }
+                        | SwitchItem::Start { stmts, .. } => stmts,
+                        SwitchItem::End { .. } => continue,
+                    };
+                    collect_label_depths(stmts, depth, out);
+                }
+            }
+            Stmt::Try { body, catch, .. } => {
+                collect_label_depths(core::slice::from_ref(body), depth + 1, out);
+                collect_label_depths(core::slice::from_ref(catch), depth, out);
+            }
+            Stmt::FunDecl(_) | Stmt::ClassDecl(_) | Stmt::Extern(_) => {}
+            _ => {}
+        }
+    }
 }
 
 /// The semantic analyzer for one unit.
@@ -807,6 +873,47 @@ impl<'a> Analyzer<'a, '_> {
         // `U0 Print(U8 *, ...)` and `U0 PutChars(I64, ...)`.
         self.declare_implicit_fun(IMPLICIT_PRINT, self.ty_u8ptr);
         self.declare_implicit_fun(IMPLICIT_PUTCHARS, self.ty_i64);
+        // The M4 exception-model surfaces (resolved through the session's
+        // symbol table like the `Print`/`PutChars` host services):
+        // `U0 throw(I64)`, `I64 ExceptCh()`, `U8 *Caller(I64)`.
+        self.declare_exception_fun(IMPLICIT_THROW, self.ty_u0, Some(("ch", self.ty_i64)));
+        self.declare_exception_fun(IMPLICIT_EXCEPT_CH, self.ty_i64, None);
+        self.declare_exception_fun(IMPLICIT_CALLER, self.ty_u8ptr, Some(("num", self.ty_i64)));
+    }
+
+    /// Declares one exception-model builtin (`throw`/`ExceptCh`/
+    /// `Caller`): a plain (non-variadic) external-shape declaration
+    /// whose resolution is the embedder's (the session registers the
+    /// runtime symbols).
+    fn declare_exception_fun(&mut self, name: &str, ret: TypeId, param: Option<(&str, TypeId)>) {
+        let idx = self.functions.len();
+        let params = match param {
+            Some((pname, pty)) => vec![FunParam {
+                name: Some(Box::from(pname)),
+                ty: pty,
+                ty_name: None,
+                has_default: false,
+                default_is_lastclass: false,
+                default_expr: None,
+            }],
+            None => Vec::new(),
+        };
+        self.functions.push(FunInfo {
+            name: Box::from(name),
+            // Built-in declarations have no source span; the driver's
+            // diagnostics never anchor to them.
+            span: no_span(),
+            ret,
+            params,
+            variadic: false,
+            flags: FunFlags::default(),
+            linkage: Linkage::Extern,
+            body: None,
+            has_body: false,
+            intern_opcode: None,
+        });
+        let id = self.push_symbol(Symbol::Fun(idx));
+        self.scopes[0].bind(Box::from(name), id);
     }
 
     /// Declares one implicit-call builtin function (`Print`/`PutChars`)
@@ -940,9 +1047,19 @@ impl<'a> Analyzer<'a, '_> {
         // `[]` dimension inference from a brace initializer (the
         // reference counts the initializer's items and resizes the
         // storage): supported when the declaration has a single
-        // dimension and it is the unspecified form.
+        // dimension and it is the unspecified form. For a
+        // multidimensional declaration the *leading* `[]` is inferred
+        // from the row count when every later dimension is fixed
+        // (row-major flattening: each top-level brace item is one
+        // row — `P arr[][2] = { {1,2}, {3,4} }` infers 2 rows; M3
+        // backlog F-C).
         let inferred = match (init, dims) {
             (Some(Expr::InitList { items, .. }), [d]) if d.count.is_none() => {
+                Some(items.len() as i64)
+            }
+            (Some(Expr::InitList { items, .. }), [first, rest @ ..])
+                if first.count.is_none() && !rest.is_empty() =>
+            {
                 Some(items.len() as i64)
             }
             _ => None,
@@ -1138,7 +1255,7 @@ impl<'a> Analyzer<'a, '_> {
                         vec![Arg::Text(label.name.to_string())],
                     );
                 } else if let Some(ctx) = self.fctx.as_mut() {
-                    ctx.gotos.push((label.name.clone(), *span));
+                    ctx.gotos.push((label.name.clone(), *span, ctx.try_depth));
                 }
             }
             Stmt::Return { value, .. } => {
@@ -1157,7 +1274,16 @@ impl<'a> Analyzer<'a, '_> {
             }
             Stmt::Lock { body, .. } => self.stmt(body, top),
             Stmt::Try { body, catch, .. } => {
+                // The protected body runs one handler deeper; the catch
+                // lane runs under the outer protection (its handler was
+                // popped at throw-selection time).
+                if let Some(ctx) = self.fctx.as_mut() {
+                    ctx.try_depth += 1;
+                }
                 self.stmt(body, top);
+                if let Some(ctx) = self.fctx.as_mut() {
+                    ctx.try_depth -= 1;
+                }
                 self.stmt(catch, top);
             }
             Stmt::Asm(_) => {
@@ -2411,7 +2537,13 @@ impl<'a> Analyzer<'a, '_> {
     fn fun_body(&mut self, fun_idx: usize, body: &'a Block) {
         let outer = self.fctx.replace(FunCtx {
             labels: HashMap::new(),
+            label_depths: {
+                let mut m = HashMap::new();
+                collect_label_depths(&body.stmts, 0, &mut m);
+                m
+            },
             gotos: Vec::new(),
+            try_depth: 0,
             ret: self.functions[fun_idx].ret,
         });
         let outer_fun = self.cur_fun.replace(fun_idx);
@@ -2504,10 +2636,20 @@ impl<'a> Analyzer<'a, '_> {
         // reference emits none; M2 must not invent one.
         // `goto` resolution against the body's label set.
         if let Some(ctx) = self.fctx.take() {
-            for (label, span) in ctx.gotos {
+            for (label, span, depth) in ctx.gotos {
                 if !ctx.labels.contains_key(&*label) {
                     self.diag(
                         DiagId::UndefinedLabel,
+                        span,
+                        vec![Arg::Text(label.to_string())],
+                    );
+                } else if let Some(&d0) = ctx.label_depths.get(&*label)
+                    && d0 > depth
+                {
+                    // HC-D073: the target label sits inside a protected
+                    // region the `goto` site is not part of.
+                    self.diag(
+                        DiagId::GotoIntoProtectedRegion,
                         span,
                         vec![Arg::Text(label.to_string())],
                     );

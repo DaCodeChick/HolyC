@@ -29,15 +29,16 @@
 //! # Planned contents (later milestones, documented here so the boundary
 //! # is reviewable now)
 //!
-//! - Library-level KExcept-compatible exception machinery (M4): per-host-
-//!   thread task state, handler queue, setjmp-style context switch
-//!   implemented as **whole-function assembly per target** — a Rust `asm!`
-//!   block gets a compiler-created stack frame that corrupts the captured
-//!   SP on resume (M0-verified lesson,
-//!   `research/notes/backend-verification.md` §4.8).
 //! - `PopCount` fallbacks and other `_intern`-bound helpers as the
 //!   capability table requires.
 //! - `_start`/startup shims for AOT images and the JIT host-hook ABI.
 
 #![no_std]
 #![deny(rust_2018_idioms)]
+
+pub mod except;
+
+pub use except::{
+    CtxSlot, HC_CTX_WORDS, TASK_EXCEPT_CALLERS, root_clear, root_install, session_reset,
+    set_unhandled_hook, state_snapshot,
+};

@@ -1,0 +1,13 @@
+# T25 — advisory `Caller(i)` fixture: the chain walk's deterministic
+# observables (liveness of in-range indices; the entry's own return
+# address for 0). Address values are never pinned (target/build shaped).
+id = "T25"
+dialect = "holyC"
+kind = "exec"
+targets = ["any"]
+evidence = "advisory (permissive choice recorded)"
+status = "active"
+source = "fixtures/t25-caller-advisory.hc"
+entry = "T25"
+expect_exit = 0
+expect_stdout = "k=1 live=1\nk=0 live=1\n"

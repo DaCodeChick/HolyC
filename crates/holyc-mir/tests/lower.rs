@@ -357,6 +357,90 @@ fn dollar_address_warns_at_every_use() {
     );
 }
 
+/// HC-T002 (`DiagId::LockCapabilityGated`): `lock{}` is diagnosed once
+/// and compiled with its ordinary semantics (HC-STM-16).
+#[test]
+fn lock_warns_and_stays_transparent() {
+    let src = "
+        I64i F()
+        {
+            I64i x = 5;
+            lock x += 3;
+            return x;
+        }
+    ";
+    let ds = ids(src);
+    assert!(
+        ds.contains(&DiagId::LockCapabilityGated),
+        "HC-T002 must fire on the lock block: {ds:?}"
+    );
+}
+
+/// M3 backlog F-A / O-4 (address-independent shape contract): the
+/// element-unit conversion applies **only** to pointer−pointer
+/// subtraction (`PtrDiff`); addition scales in both operand
+/// directions; a scalar-mixed subtraction stays on the raw word path
+/// (no `PtrDiff`, no element-scale constant) — the reference's
+/// `PrsAddOp` behaves identically.
+#[test]
+fn subtraction_conversion_shape_is_pointer_pointer_only() {
+    // Pointer−pointer: the element-count form.
+    let (_, m) = build("I64i F(I64i *p) { return (p+3)-p; }");
+    let kinds: Vec<String> = m.functions[0]
+        .blocks
+        .iter()
+        .flat_map(|b| b.instrs.iter())
+        .map(|i| format!("{:?}", i.kind))
+        .collect();
+    assert!(
+        kinds.iter().any(|k| k.contains("PtrDiff")),
+        "pointer−pointer subtraction must lower to PtrDiff: {kinds:?}"
+    );
+    // Scalar−pointer and pointer−scalar: the raw word path — no
+    // PtrDiff and no element-size scale anywhere in the function.
+    for src in [
+        "I64i F(I64i *p) { return p-3; }",
+        "I64i F(I64i *p) { return 3-p; }",
+    ] {
+        let (_, m) = build(src);
+        let kinds: Vec<String> = m.functions[0]
+            .blocks
+            .iter()
+            .flat_map(|b| b.instrs.iter())
+            .map(|i| format!("{:?}", i.kind))
+            .collect();
+        assert!(
+            !kinds.iter().any(|k| k.contains("PtrDiff")),
+            "scalar-mixed subtraction must stay raw: {src} ⇒ {kinds:?}"
+        );
+        assert!(
+            !kinds.iter().any(|k| k.contains("Const(Int(8))")
+                || k.contains("Const(Int(16))")
+                || k.contains("Const(Int(4))")),
+            "scalar-mixed subtraction must carry no element-scale constant: {src} ⇒ {kinds:?}"
+        );
+    }
+    // Addition scales in both directions (pointer+scalar and scalar+pointer).
+    for src in [
+        "I64i *F(I64i *p) { return p+3; }",
+        "I64i *F(I64i *p) { return 3+p; }",
+    ] {
+        let (_, m) = build(src);
+        let kinds: Vec<String> = m.functions[0]
+            .blocks
+            .iter()
+            .flat_map(|b| b.instrs.iter())
+            .map(|i| format!("{:?}", i.kind))
+            .collect();
+        assert!(
+            kinds
+                .iter()
+                .any(|k| k.contains("PtrAdd") || k.contains("Ptr")),
+            "addition must use the pointer domain in both directions: {src} ⇒ {kinds:?}"
+        );
+    }
+}
+
 /// HC-C010 (`DiagId::UnresolvedConstant`): a global initializer that
 /// cannot be resolved at compile time is diagnosed; the initializer is
 /// never fabricated.

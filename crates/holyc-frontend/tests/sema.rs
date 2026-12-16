@@ -672,6 +672,16 @@ fn labels() {
     );
     // A `goto` at file scope has no function to resolve against.
     expect_ids("goto anywhere;", &[DiagId::UndefinedLabel]);
+    // HC-D073: a `goto` cannot jump into a deeper protected region.
+    expect_ids(
+        "U0 f(I64i x) { try { in: x = 1; } catch { goto in; } }",
+        &[DiagId::GotoIntoProtectedRegion],
+    );
+    // A level `goto` (out of the region) is sound: the lowering untries.
+    expect_ids(
+        "U0 f(I64i x) { try { x = 1; } catch { } out: return; }",
+        &[],
+    );
 }
 
 /// HC-STM-06/08/09: switch case values, ranges, duplicates, null cases.

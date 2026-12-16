@@ -301,6 +301,7 @@ dependencies = [
  "holyc-codegen",
  "holyc-frontend",
  "holyc-mir",
+ "holyc-runtime",
  "thiserror",
 ]
 

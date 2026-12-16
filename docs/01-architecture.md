@@ -80,7 +80,7 @@ their *expectations* remain Source-derived (not experimentally verified —
  │ SEMA       scopes, symbol tables, permissive types & layout (F4/F5),       │
  │            function signatures & default args (incl. non-trailing),        │
  │            extern/import/_extern/_import/_intern, label tables,            │
- │            diagnostic emission (74-condition registry, F17)               │
+ │            diagnostic emission (85-condition registry, F17)               │
  └──────────────────────────────────┬─────────────────────────────────────────┘
                                     ▼
  ┌──────────────────────────────── holyc-mir ─────────────────────────────────┐
@@ -122,7 +122,7 @@ takes a `DialectSpec` (compile-time constant table) and a `CompilerOptions`
 | Kind | Contents | Mechanism |
 |------|----------|-----------|
 | Dialect constants | default source extensions (`HC`/`DD` vs `ZC`/`DD`; module ext `BIN`→`ZXE`, deferred), `PTR_STARS_NUM` 4 vs 3 (F13), extra builtins (ZealC: `PopCount`, F12) | `DialectSpec` table |
-| Diagnostic templates | all 74 registry conditions (64 Language + 10 Compiler; the historical "82" was the M0 seed survey figure; retired codes 9/16/33/67/68 stay reserved — 67/68 were M2 return-value warnings the audit retired as invented conditions) identical; ZealC `#assert`/paren warnings append file:line; paren-warning pluralization (F17, ZC-DIFF-09/10) | per-dialect message table keyed by condition ID |
+| Diagnostic templates | all 85 registry conditions (68 Language + 15 Compiler + 2 Target; the historical "82" was the M0 seed survey figure; retired codes 9/16/33/67/68 stay reserved — 67/68 were M2 return-value warnings the audit retired as invented conditions; M4 added HC-D073 `GotoIntoProtectedRegion` and HC-T002 `LockCapabilityGated`) identical; ZealC `#assert`/paren warnings append file:line; paren-warning pluralization (F17, ZC-DIFF-09/10) | per-dialect message table keyed by condition ID |
 | Compiler options | `OPTf_*` sets renumbered (ZC-DIFF-02); `--decimal-only` (ZealC-documented, default off; HolyC tree lacks the flag — exposing it for both is additive and non-breaking, F13) | `CompilerOptions` + per-dialect default/acceptance table |
 
 Deliberately **not** dialect-switched: grammar, precedence, layout rules,
@@ -210,7 +210,11 @@ is an ordinary HolyC function with default args; the compiler only wraps
 `try {A} catch {B}` with `SysTry(catch_start, untry_start)` / `SysUntry()`
 calls around addressable label positions and forces locals to memory
 (HC-STM-13). Native unwinding (DWARF/Win64 tables) would be *less* faithful
-and is not needed. Design **[P]**:
+and is not needed. Design **[P]** — **implemented at M4** (the calls are
+the runtime's `hc_try_begin`/`hc_untry`; the mechanism is whole-function
+assembly per target in `holyc-runtime`, with the ABI callee-saved restore
+set and the exit-edge untry discipline; see
+`research/notes/m4-implementation.md`):
 
 - **Compiler job (small):** emit the `SysTry`/`SysUntry` calls with catch and
   untry label addresses; place the blocks; mark locals spilled; lower

@@ -1,0 +1,10 @@
+// TZ-16b (ZealC differential seed, HC-STM-05a): a `start:` group left
+// open at the switch's `}` is the "Missing 'end'" error in both trees.
+U0 TZ16B(I64i x)
+{
+  switch (x)
+  {
+    start:
+    case 1: "a\n";
+  }
+}

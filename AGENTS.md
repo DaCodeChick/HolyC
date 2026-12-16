@@ -44,6 +44,16 @@ and operating system.
   `research/` corpora that quote them are never modified. Corrections to the
   research corpus are recorded in implementation notes, not applied to it.
 
+## Test execution rules
+
+- **30-second idle ceiling.** Any test that idles without a result past
+  30 seconds must be reconsidered (the test or the code under test is
+  defective — hangs are findings, not noise) or skipped with the reason
+  recorded. Never leave a hung test running: kill it, isolate the
+  hanging case, and fix or defer it explicitly. When running suites
+  locally, wrap them in a watchdog (e.g. a `timeout`-style wrapper) so a
+  hang cannot consume the session.
+
 ## Formatting rules
 
 ### Final newline (repository-wide)
